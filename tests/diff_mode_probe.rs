@@ -338,6 +338,76 @@ fn a_horizontal_wheel_scrolls_only_the_unwrapped_code(cx: &mut TestAppContext) {
     );
 }
 
+/// The head explains the body: the counts beside the path are the document's
+/// own, so they cannot describe a different patch than the rows below them, and
+/// the path has a button because it is the one thing a person copies out of a
+/// diff.
+#[gpui_kit::gpui::test]
+fn the_head_counts_the_patch_and_copies_its_path(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let store = seeded_store(cx, scratch("head-counts"));
+    let patch_store = store.clone();
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+    inject_patch(vcx, &patch_store);
+
+    // The fixture changes one line for another: +1 and −1, and the head draws
+    // both rather than a `+1 −1`-shaped summary of nothing.
+    let added = vcx
+        .debug_bounds("diff-added")
+        .expect("the head counts the additions");
+    let removed = vcx
+        .debug_bounds("diff-removed")
+        .expect("the head counts the deletions");
+    assert!(
+        added.origin.x < removed.origin.x,
+        "additions come before deletions: {added:?} vs {removed:?}"
+    );
+
+    let copy = vcx
+        .debug_bounds("diff-copy-path")
+        .expect("the head copies the path");
+    assert!(
+        copy.origin.x > removed.origin.x,
+        "the copy button trails the counts: {copy:?} vs {removed:?}"
+    );
+
+    click(vcx, "diff-copy-path");
+    let copied = vcx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some(FILE_PATH),
+        "the button copies the path, not the patch"
+    );
+}
+
+/// A binary or mode-only file has no patch to count, so the head must draw no
+/// counts at all rather than `+0 −0`.
+#[gpui_kit::gpui::test]
+fn a_patchless_file_shows_no_counts(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let store = seeded_store(cx, scratch("head-empty"));
+    let patch_store = store.clone();
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+    inject_patch_text(vcx, &patch_store, "");
+
+    assert!(
+        vcx.debug_bounds("diff-added").is_none(),
+        "no count without a patch"
+    );
+    assert!(
+        vcx.debug_bounds("diff-removed").is_none(),
+        "no count without a patch"
+    );
+    assert!(
+        vcx.debug_bounds("diff-copy-path").is_some(),
+        "the path is still worth copying"
+    );
+}
+
 fn scroll(
     vcx: &mut gpui::VisualTestContext,
     at: gpui::Point<gpui::Pixels>,

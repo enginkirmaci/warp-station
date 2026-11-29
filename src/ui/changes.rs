@@ -1431,6 +1431,21 @@ impl ChangesView {
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
         let has_patch = merge_file.is_none() && matches!(patch, Some(patch) if !patch.is_empty());
+        // The head's counts come from the kit's own parse, and the body's
+        // renderer parses through the same cache, so the numbers can never
+        // disagree with the rows below them.
+        let counts = patch
+            .filter(|patch| !patch.is_empty())
+            .map(warpui_kit_diff::DiffDocument::parse)
+            .filter(|document| !document.truncated)
+            .map(|document| {
+                document
+                    .files
+                    .iter()
+                    .fold((0u32, 0u32), |(added, removed), file| {
+                        (added + file.added, removed + file.removed)
+                    })
+            });
         let body: gpui::AnyElement = match merge_file.as_ref() {
             Some(file) => merge_conflict_state(file, self.store.clone()),
             None => match patch {
@@ -1495,6 +1510,62 @@ impl ChangesView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(path.to_string()),
+                    )
+                    .children(counts.map(|(added, removed)| {
+                        // The counts sit beside the path, never in place of it:
+                        // a `+12 −3` alone leaves the reader guessing which
+                        // file it describes.
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(theme::text_muted())
+                            .children((added > 0).then(|| {
+                                div()
+                                    .debug_selector(|| "diff-added".to_string())
+                                    .text_color(theme::SUCCESS_BRIGHT)
+                                    .child(format!("+{added}"))
+                            }))
+                            .children((removed > 0).then(|| {
+                                div()
+                                    .debug_selector(|| "diff-removed".to_string())
+                                    .text_color(theme::DANGER)
+                                    .child(format!("−{removed}"))
+                            }))
+                    }))
+                    .child(
+                        // The path is the one thing a person copies out of this
+                        // pane, and selecting it by drag is fiddly beside the
+                        // body's own drag selection.
+                        div()
+                            .id("diff-copy-path")
+                            .debug_selector(|| "diff-copy-path".into())
+                            .a11y_button("Copy file path")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p_1()
+                            .flex()
+                            .items_center()
+                            .hover(|d| d.bg(theme::raised()))
+                            .on_click({
+                                let path = path.to_string();
+                                let store = self.store.clone();
+                                move |_, _, cx: &mut gpui::App| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        path.clone(),
+                                    ));
+                                    store.update(cx, |store, cx| {
+                                        store.notify_success("Path copied");
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(icon(
+                                "icons/icon-copy.svg",
+                                px(theme::icon_small()),
+                                theme::text_muted(),
+                            )),
                     )
                     .child(
                         div()
