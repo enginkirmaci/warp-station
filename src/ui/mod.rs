@@ -70,6 +70,7 @@ pub fn danger_button(
 }
 
 use crate::theme;
+use warpui_kit_core::controls;
 
 // ---- tooltips --------------------------------------------------------------
 // The family tooltip paints the shared palette, which this app no longer uses;
@@ -380,37 +381,78 @@ fn plain_button(
 
 /// The design's primary button: the one `accent` fill a view carries, with
 /// `on-accent` text.
+///
+/// A pass-through to [`controls::button`] with
+/// `BtnKind::Primary(accent)`, so Warp Station's primaries and the family's are
+/// one shape. The wrapper keeps this app's probe selector on the button's own
+/// element and keeps its old contract — a disabled primary wires no action —
+/// where the kit leaves the handler to the caller.
 pub fn primary_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     enabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
+    primary_button_inner(id, label, enabled, None, on_click)
+}
+
+/// [`primary_button`] for a verb that opens something elsewhere, carrying the
+/// design's 16 px leading glyph at `on_accent` — the same slot the menus use.
+pub fn primary_button_icon(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    glyph: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    primary_button_inner(
+        id,
+        label,
+        enabled,
+        Some(crate::ui::icon(
+            glyph,
+            px(theme::icon_small()),
+            theme::on_accent(),
+        )),
+        on_click,
+    )
+}
+
+fn primary_button_inner(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    glyph: Option<gpui::Svg>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
     let id = id.into();
-    let label = label.into();
     let selector = id.to_string();
+    let press = move |event: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+        // the kit keeps the handler wired at half opacity; this app's
+        // primaries have always ignored the press while disabled
+        if enabled {
+            on_click(event, window, cx);
+        }
+    };
+    let kind = controls::BtnKind::Primary(theme::on_accent());
+    let accent = theme::accent();
+    let text_size = theme::font_control();
+    let button = match glyph {
+        Some(glyph) => controls::button_with_icon(
+            id,
+            label,
+            kind,
+            accent,
+            text_size,
+            enabled,
+            controls::ButtonIcon(glyph.into_any_element()),
+            press,
+        ),
+        None => controls::button(id, label, kind, accent, text_size, enabled, press),
+    };
     div()
-        .id(id)
         .debug_selector(move || selector.clone())
-        .a11y_button(label.clone())
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(theme::accent_hover()))
-                .on_click(on_click)
-        })
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .h(warpui_kit_core::shell::control_height())
-        .px_3()
-        .rounded(px(6.))
-        .bg(theme::accent())
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::on_accent())
-        .when(!enabled, |d| d.opacity(0.45))
-        .child(label)
+        .child(button)
         .into_any_element()
 }
 

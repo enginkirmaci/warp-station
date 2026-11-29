@@ -1128,7 +1128,7 @@ impl SettingsPage {
                         "set-notify-unfocused",
                         "Only while unfocused",
                         "settings-row-Only while unfocused".to_string(),
-                        "Nothing reaches the desktop while a Warp Station window has focus",
+                        "Nothing reaches the desktop while a Warp Station window has focus.",
                         self.notify_only_unfocused,
                         false,
                         cx.listener(|this, _, _, cx| {

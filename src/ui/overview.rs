@@ -21,7 +21,7 @@ use warp_station_core::rel_time;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::AppSettings;
 use warp_station_core::terminal;
-use warpui_kit_core::motion;
+use warpui_kit_core::{motion, shell};
 
 /// The open "⋯" menu: the repo it opened on, because a moved selection closes
 /// it and it must never act on another one, and whether Remove took its first
@@ -940,7 +940,9 @@ fn status_section(
         .text_ellipsis()
         .child(last_commit);
 
-    card(section_title("Status".to_string()))
+    shell::card()
+        .pb_2()
+        .child(shell::card_head("Status"))
         .child(fact("Branch", branch_line))
         .child(fact("Sync", sync))
         .child(fact("Last commit", last_commit_line))
@@ -1055,7 +1057,9 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
                 )),
         );
     }
-    card(section_title("Open in".to_string()))
+    shell::card()
+        .pb_2()
+        .child(shell::card_head("Open in"))
         .child(grid)
         .into_any_element()
 }
@@ -1067,40 +1071,6 @@ type Action = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>;
 fn open_tab(entities: &Entity<Store>, tab: WorkspaceTab) -> Action {
     let target = entities.clone();
     Box::new(move |_, _, cx| target.update(cx, |s, cx| s.open_detail_tab(tab, cx)))
-}
-
-/// A card: the base surface on the detail's panel, its head on top.
-pub(crate) fn card(head: gpui::Div) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .pb_2()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::surface())
-        .child(head)
-}
-
-/// A card's head: its title in sentence case.
-pub(crate) fn section_title(label: String) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .min_h(px(44.))
-        .px_4()
-        .mb_1()
-        .border_b_1()
-        .border_color(theme::border_light())
-        .child(
-            div()
-                .text_size(px(theme::font_name()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(label),
-        )
 }
 
 /// The Overview's first card: one row per thing that wants a person, and
@@ -1440,7 +1410,9 @@ fn needs_you_section(
         );
     }
 
-    card(section_title("Needs you".to_string()))
+    shell::card()
+        .pb_2()
+        .child(shell::card_head("Needs you"))
         .child(rows)
         .into_any_element()
 }
@@ -1651,8 +1623,10 @@ fn details_section(store: &Store) -> Option<AnyElement> {
             }));
 
     Some(
-        card(section_title("Details".to_string()))
+        shell::card()
+            .pb_2()
             .debug_selector(|| "insp-details".into())
+            .child(shell::card_head("Details"))
             .child(grid)
             .child(topics)
             .into_any_element(),

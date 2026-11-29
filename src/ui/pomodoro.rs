@@ -372,7 +372,7 @@ impl Render for PomodoroPage {
                             .debug_selector(|| "pomodoro-empty".into())
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
-                            .child("No session yet."),
+                            .child("No session yet"),
                     )
                     .child(
                         div()

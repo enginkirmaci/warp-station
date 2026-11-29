@@ -1168,7 +1168,7 @@ fn no_match(query: &str, cx: &mut Context<ItemListView>) -> gpui::AnyElement {
                 .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
-                .child("No issues match"),
+                .child("No issues match."),
         )
         .child(
             div()

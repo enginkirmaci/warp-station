@@ -103,14 +103,20 @@ impl Render for IssueDetailView {
             )
             .child(state_pill(state, closed))
             .child(div().flex_1())
-            .child(primary_button("issue-open", "Open on GitHub", {
-                let url = url.clone();
-                move |_, _, _| {
-                    if !url.is_empty() {
-                        let _ = warp_station_core::terminal::open_url(&url);
+            .child(crate::ui::primary_button_icon(
+                "issue-open",
+                "Open on GitHub",
+                "icons/icon-open-in-new.svg",
+                true,
+                {
+                    let url = url.clone();
+                    move |_, _, _| {
+                        if !url.is_empty() {
+                            let _ = warp_station_core::terminal::open_url(&url);
+                        }
                     }
-                }
-            }));
+                },
+            ));
 
         let head = div()
             .flex_shrink_0()
@@ -310,7 +316,7 @@ fn thread(issue: &GitHubIssue, cx: &Context<IssueDetailView>) -> AnyElement {
                 .debug_selector(|| "issue-no-comments".into())
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .child("No comments yet."),
+                .child("No comments yet"),
         );
     }
     for (ix, comment) in issue.comments.iter().enumerate() {
@@ -358,38 +364,5 @@ fn state_pill(state: &str, closed: bool) -> AnyElement {
         .text_color(color)
         .child(icon("icons/icon-issue.svg", px(theme::icon_tiny()), color))
         .child(state.to_string())
-        .into_any_element()
-}
-
-/// The one filled action a detail carries.
-fn primary_button(
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .flex_shrink_0()
-        .h(px(shell::CONTROL_HEIGHT))
-        .px_3()
-        .rounded(px(6.))
-        .bg(theme::accent())
-        .flex()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::on_accent())
-        .hover(|s| s.bg(theme::accent_hover()))
-        .on_click(on_click)
-        .child(icon(
-            "icons/icon-open-in-new.svg",
-            px(theme::icon_small()),
-            theme::on_accent(),
-        ))
-        .child(label)
         .into_any_element()
 }

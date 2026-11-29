@@ -474,7 +474,7 @@ pub struct Store {
     /// in-flight background search.
     search_generation: u32,
     /// True while the debounced global search is running (the popup shows a
-    /// hint instead of a stale "No matches.").
+    /// hint instead of a stale "No matches").
     pub global_search_pending: bool,
     /// Cross-repo ripgrep hits for the current search term (rendered after
     /// the repo/note rows); empty when the term is short or the feature is off.

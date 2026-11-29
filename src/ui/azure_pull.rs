@@ -15,7 +15,7 @@ use crate::ui::file_tree;
 use crate::ui::markdown as md;
 use crate::ui::pull_request::{
     Shape, avatar, comment_card, menu_divider, menu_item, menu_shell, plain_button,
-    plain_button_in, plural, primary_button_in, source_tag, split_button,
+    plain_button_in, plural, source_tag, split_button,
 };
 use crate::ui::{A11y, icon, resize};
 use gpui::prelude::*;
@@ -602,11 +602,10 @@ impl AzurePullView {
                 // the split's menu.
                 let store_click = self.store.clone();
                 let reviewer = pull.me.clone();
-                primary_button_in(
+                crate::ui::primary_button(
                     "azure-autocomplete",
                     "Set auto-complete",
                     !acting && reviewer.is_some(),
-                    Shape::Left,
                     move |_, _, cx| {
                         if let Some(reviewer) = reviewer.clone() {
                             store_click.update(cx, |store, cx| {
@@ -850,7 +849,7 @@ impl AzurePullView {
 
         let mut body = div().px_4().py_2().flex().flex_col();
         if pull.reviewers.is_empty() && !self.reviewer_menu {
-            body = body.child(note_line("No reviewers yet."));
+            body = body.child(note_line("No reviewers yet"));
         }
         let required: Vec<_> = pull.reviewers.iter().filter(|r| r.required).collect();
         let optional: Vec<_> = pull.reviewers.iter().filter(|r| !r.required).collect();
@@ -1082,34 +1081,15 @@ impl AzurePullView {
             );
         }
 
-        div()
+        // the design's one card, at the kit's 44-high head
+        shell::card()
             .debug_selector(|| "azure-pull-reviewers-card".into())
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::hairline())
-            .bg(theme::surface())
             .overflow_hidden()
-            .flex()
-            .flex_col()
             .child(
-                div()
-                    .h(px(40.))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(theme::row_line())
+                shell::card_head("Reviewers")
                     .child(
                         div()
-                            .flex_1()
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("Reviewers"),
-                    )
-                    .child(
-                        div()
+                            .flex_shrink_0()
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
                             .child(format!(
@@ -1919,7 +1899,7 @@ fn description_card(pull: &AzurePull) -> AnyElement {
             .p_4()
             .text_size(px(theme::font_meta()))
             .text_color(theme::text_muted())
-            .child("No description.")
+            .child("No description")
             .into_any_element(),
     };
     card("azure-pull-description", "Description", "", body)
@@ -1951,11 +1931,10 @@ impl AzurePullView {
                     window,
                     cx,
                 ))
-                .child(div().flex().justify_end().child(primary_button_in(
+                .child(div().flex().justify_end().child(crate::ui::primary_button(
                     "azure-comment-post",
                     "Comment",
                     sendable,
-                    Shape::Whole,
                     move |_, _, cx| {
                         let text = body.clone();
                         store.update(cx, |store, cx| {
@@ -1976,7 +1955,7 @@ fn threads_card(threads: &[AzureThread], cx: &mut Context<AzurePullView>) -> Any
             div()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .child("No comments yet."),
+                .child("No comments yet"),
         );
     }
     for (ix, thread) in threads.iter().enumerate() {
@@ -2035,44 +2014,26 @@ fn threads_card(threads: &[AzureThread], cx: &mut Context<AzurePullView>) -> Any
         .into_any_element()
 }
 
+/// The design's one card: the kit's `shell::card` behind the probe selector,
+/// its head the kit's 44-high `card_head`. The caller's `trailing` word rides
+/// the head at the meta step, dimmed.
 fn card(
     selector: &'static str,
     title: &'static str,
     trailing: &'static str,
     body: AnyElement,
 ) -> AnyElement {
-    div()
-        .debug_selector(move || selector.into())
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::surface())
+    shell::card()
+        .debug_selector(move || selector.to_string())
         .overflow_hidden()
-        .flex()
-        .flex_col()
         .child(
-            div()
-                .h(px(40.))
-                .px_4()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(theme::row_line())
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(theme::font_heading()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
-                        .child(trailing),
-                ),
+            shell::card_head(title).child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child(trailing),
+            ),
         )
         .child(body)
         .into_any_element()

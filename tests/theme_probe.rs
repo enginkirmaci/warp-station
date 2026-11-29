@@ -60,3 +60,24 @@ fn the_kit_theme_carries_the_family_faces(cx: &mut TestAppContext) {
         ));
     });
 }
+
+/// The title bar is chrome, not a fixed box: it follows the text size the way
+/// `shell::title_bar()` does. Station's own constant used to stay 46 px at
+/// every size, so at Larger its bar was 11.5 px short of the family's.
+#[gpui_kit::gpui::test]
+fn the_titlebar_follows_the_text_size(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    assert_eq!(
+        warp_station::theme::titlebar_h(),
+        warpui_kit_core::shell::scaled(warpui_kit_core::shell::TITLE_BAR_HEIGHT),
+        "the bar is the kit's height at the live factor"
+    );
+
+    // Larger is 1.25, and the family's bar there is 57.5 px
+    cx.update(|_| {
+        warpui_kit_core::fonts::set_font_scale(Some(warpui_kit_core::fonts::FONT_LARGER))
+    });
+    assert_eq!(warp_station::theme::titlebar_h(), 57.5);
+    // Leave the process on Normal for any later test in this binary.
+    cx.update(|_| warpui_kit_core::fonts::set_font_scale(None));
+}

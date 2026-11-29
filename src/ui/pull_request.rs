@@ -907,44 +907,24 @@ impl PullRequestView {
                 div()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_muted())
-                    .child("No comments yet."),
+                    .child("No comments yet"),
             );
         }
 
         let store = self.store.clone();
         let body = self.comment.read(cx).value().trim().to_string();
         let sendable = !body.is_empty();
-        let composer = div()
-            .flex()
-            .flex_col()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::hairline())
-            .bg(theme::card())
+        // the design's one card, its head the kit's 44-high card_head
+        let composer = shell::card()
             .overflow_hidden()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .h(px(40.))
-                    .border_b_1()
-                    .border_color(theme::row_line())
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("Add a comment"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::font_meta()))
-                            .text_color(theme::text_muted())
-                            .child("Plain text"),
-                    ),
+                shell::card_head("Add a comment").child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_muted())
+                        .child("Plain text"),
+                ),
             )
             .child(
                 div()
@@ -953,7 +933,7 @@ impl PullRequestView {
                     .flex_col()
                     .gap_2()
                     .child(field::area("pull-comment-field", &self.comment, window, cx))
-                    .child(div().flex().justify_end().child(primary_button(
+                    .child(div().flex().justify_end().child(crate::ui::primary_button(
                         "pull-comment",
                         "Comment",
                         sendable,
@@ -2481,18 +2461,12 @@ fn head_actions(
         } else if pull.is_draft {
             let this_click = this.clone();
             let store_click = store.clone();
-            primary_button_in(
-                "pull-ready",
-                "Ready for review",
-                !busy,
-                Shape::Left,
-                move |_, _, cx| {
-                    store_click.update(cx, |store, cx| {
-                        store.act_on_pull(PullAction::Ready, cx);
-                    });
-                    this_click.update(cx, |_, cx| cx.notify());
-                },
-            )
+            crate::ui::primary_button("pull-ready", "Ready for review", !busy, move |_, _, cx| {
+                store_click.update(cx, |store, cx| {
+                    store.act_on_pull(PullAction::Ready, cx);
+                });
+                this_click.update(cx, |_, cx| cx.notify());
+            })
         } else {
             let store_click = store.clone();
             let armed = merge_armed;
@@ -2700,7 +2674,7 @@ fn description_card(pull: &GitHubPull) -> AnyElement {
             .p_4()
             .text_size(px(theme::font_meta()))
             .text_color(theme::text_muted())
-            .child("No description.")
+            .child("No description")
             .into_any_element()
     } else {
         div()
@@ -2713,31 +2687,11 @@ fn description_card(pull: &GitHubPull) -> AnyElement {
             ))
             .into_any_element()
     };
-    div()
+    // the design's one card, at the kit's 44-high head
+    shell::card()
         .debug_selector(|| "pull-description".into())
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::card())
         .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .h(px(40.))
-                .px_4()
-                .flex()
-                .items_center()
-                .border_b_1()
-                .border_color(theme::row_line())
-                .child(
-                    div()
-                        .text_size(px(theme::font_heading()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Description"),
-                ),
-        )
+        .child(shell::card_head("Description"))
         .child(body)
         .into_any_element()
 }
@@ -2751,7 +2705,7 @@ fn reviewer_card(pull: &GitHubPull) -> AnyElement {
                 .py_2()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .child("No reviewers yet."),
+                .child("No reviewers yet"),
         );
     }
     if !pull.requested_reviewers.is_empty() {
@@ -2783,38 +2737,18 @@ fn reviewer_card(pull: &GitHubPull) -> AnyElement {
             }),
         ));
     }
-    div()
+    // the design's one card, at the kit's 44-high head
+    shell::card()
         .debug_selector(|| "pull-reviewers-card".into())
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::card())
         .overflow_hidden()
-        .flex()
-        .flex_col()
         .child(
-            div()
-                .h(px(40.))
-                .px_4()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(theme::row_line())
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(theme::font_heading()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Reviewers"),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
-                        .child(format!("{} required", pull.requested_reviewers.len())),
-                ),
+            shell::card_head("Reviewers").child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{} required", pull.requested_reviewers.len())),
+            ),
         )
         .child(body)
         .into_any_element()
@@ -2947,44 +2881,26 @@ pub(crate) fn source_tag(label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+/// The design's one card: the kit's `shell::card` behind the probe selector,
+/// its head the kit's 44-high `card_head`. The caller's `trailing` word rides
+/// the head at the meta step, dimmed.
 fn card(
     selector: &'static str,
     title: &'static str,
     trailing: &'static str,
     body: AnyElement,
 ) -> AnyElement {
-    div()
-        .debug_selector(move || selector.into())
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::card())
+    shell::card()
+        .debug_selector(move || selector.to_string())
         .overflow_hidden()
-        .flex()
-        .flex_col()
         .child(
-            div()
-                .h(px(40.))
-                .px_4()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(theme::row_line())
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(theme::font_heading()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
-                        .child(trailing),
-                ),
+            shell::card_head(title).child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child(trailing),
+            ),
         )
         .child(body)
         .into_any_element()
@@ -3106,46 +3022,30 @@ pub(crate) fn comment_card(
         .gap_3()
         .child(avatar(author, 32.))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .rounded(px(8.))
-                .bg(theme::card())
-                .border_1()
-                .border_color(theme::hairline())
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .h(px(40.))
-                        .border_b_1()
-                        .border_color(theme::row_line())
-                        .child(
+            div().flex_1().min_w_0().child(
+                // the design's one card: the author on the kit's 44-high head,
+                // the comment's words in its body
+                shell::card()
+                    .overflow_hidden()
+                    .child(
+                        shell::card_head(author.to_string()).child(
                             div()
-                                .text_size(px(theme::font_body()))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(author.to_string()),
-                        )
-                        .child(
-                            div()
+                                .flex_shrink_0()
                                 .text_size(px(theme::font_meta()))
                                 .text_color(theme::text_muted())
                                 .child(verb),
                         ),
-                )
-                .child(warpui_kit_core::text_menu::attach(
-                    gpui::ElementId::Name(format!("pull-comment-menu-{ix}").into()),
-                    div().p_4().child(md::text_view_markdown(
-                        gpui::ElementId::Name(format!("pull-comment-{ix}").into()),
-                        SharedString::from(text.to_string()),
+                    )
+                    .child(warpui_kit_core::text_menu::attach(
+                        gpui::ElementId::Name(format!("pull-comment-menu-{ix}").into()),
+                        div().p_4().child(md::text_view_markdown(
+                            gpui::ElementId::Name(format!("pull-comment-{ix}").into()),
+                            SharedString::from(text.to_string()),
+                        )),
+                        focus,
+                        Some("Ctrl C".into()),
                     )),
-                    focus,
-                    Some("Ctrl C".into()),
-                )),
+            ),
         )
         .into_any_element()
 }
@@ -3218,52 +3118,6 @@ pub(crate) fn plain_button_in(
         })
         .when(!enabled, |d| d.opacity(0.45))
         .child(icon(icon_path, px(theme::icon_small()), theme::text_dim()))
-        .child(label)
-        .into_any_element()
-}
-
-/// The one filled action.
-pub(crate) fn primary_button(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    primary_button_in(id, label, enabled, Shape::Whole, on_click)
-}
-
-pub(crate) fn primary_button_in(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    shape: Shape,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let mut button = div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .flex_shrink_0()
-        .h(px(shell::CONTROL_HEIGHT))
-        .px_3()
-        .bg(theme::accent())
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::on_accent());
-    button = match shape {
-        Shape::Whole => button.rounded(px(6.)),
-        Shape::Left => button.rounded_l(px(6.)),
-    };
-    button
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(theme::accent_hover()))
-                .on_click(on_click)
-        })
-        .when(!enabled, |d| d.opacity(0.45))
         .child(label)
         .into_any_element()
 }

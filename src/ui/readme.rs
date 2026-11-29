@@ -7,9 +7,9 @@ use crate::store::Store;
 use crate::theme;
 use crate::ui::A11y;
 use crate::ui::icon;
-use crate::ui::overview::{card, section_title};
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px, relative};
+use warpui_kit_core::shell;
 use warpui_kit_markdown::LiveEditorState;
 
 use crate::ui::markdown as md;
@@ -344,9 +344,11 @@ impl Render for ReadmeView {
                 )
             });
 
-        card(section_title("README".to_string()).child(actions))
+        // the design's one card; its head carries the wand's actions
+        shell::card()
             .debug_selector(|| "readme-card".into())
             .w_full()
+            .child(shell::card_head("README").child(actions))
             .child(pane)
     }
 }

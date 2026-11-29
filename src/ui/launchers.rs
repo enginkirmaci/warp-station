@@ -58,7 +58,7 @@ impl Launch {
             Launch::Cli { argv, terminal_exe } => {
                 terminal::launch_argv_in_terminal(folder, argv, terminal_exe)
             }
-            Launch::MissingModel { name } => Err(format!("No {name} model — set it in Settings")),
+            Launch::MissingModel { name } => Err(format!("No {name} model — set it in Settings.")),
             Launch::Folder => terminal::open_folder(folder),
             Launch::Terminal { terminal_exe } => terminal::open_terminal(folder, terminal_exe),
             Launch::Notes {

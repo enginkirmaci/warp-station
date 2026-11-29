@@ -26,8 +26,13 @@ pub fn apply_kit_theme(cx: &mut gpui::App) {
 // Shared chrome sizes. Views and the window position their overlays from
 // these, so a change here keeps menus and popups anchored.
 
-/// Custom titlebar height (window buttons + search field live here).
-pub const TITLEBAR_H: f32 = warpui_kit_core::shell::TITLE_BAR_HEIGHT;
+/// Custom titlebar height at the live text size (window buttons + search
+/// field live here). It is a function, not a constant, because the kit's
+/// `shell::title_bar()` scales its own bar with `shell::scaled`; a constant
+/// left Station's bar at 46 px while the family's grew.
+pub fn titlebar_h() -> f32 {
+    warpui_kit_core::shell::scaled(warpui_kit_core::shell::TITLE_BAR_HEIGHT)
+}
 
 /// The mark that opens an empty page — a README that does not exist yet. At 30
 /// it reads as the page's illustration rather than as a label glyph, which is

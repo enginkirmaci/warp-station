@@ -295,7 +295,7 @@ fn titlebar_bar_is_a_full_width_drag_surface(cx: &mut TestAppContext) {
         .expect("titlebar drag surface");
     assert_eq!(bar.origin, gpui::point(gpui::px(0.), gpui::px(0.)));
     assert_eq!(bar.size.width, gpui::px(1280.));
-    assert_eq!(bar.size.height, gpui::px(warp_station::theme::TITLEBAR_H));
+    assert_eq!(bar.size.height, gpui::px(warp_station::theme::titlebar_h()));
     // the controls ride above the drag hitbox and stay where they were
     for selector in [
         "titlebar-brand",

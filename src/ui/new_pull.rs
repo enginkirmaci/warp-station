@@ -10,9 +10,7 @@
 
 use crate::store::{ReviewerCandidate, Store};
 use crate::theme;
-use crate::ui::pull_request::{
-    Shape, plural, primary_button_in, short_sha, source_tag, split_button,
-};
+use crate::ui::pull_request::{plural, short_sha, source_tag, split_button};
 use crate::ui::{A11y, icon};
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Window, div, px};
@@ -757,7 +755,8 @@ impl NewPullView {
                 .child(label)
                 .into_any_element()
         } else {
-            primary_button_in("new-pull-create", label, !over_limits, Shape::Left, create)
+            // the design's one primary; the split wrapper rounds its left corners
+            crate::ui::primary_button("new-pull-create", label, !over_limits, create)
         };
 
         div()

@@ -125,7 +125,7 @@ impl Render for AzureView {
                 // no source has answered yet: an enabled one is still on its
                 // way, and a disabled pair has nothing to wait for
                 if azure_enabled || github_enabled {
-                    "No activity loaded yet — the pass fills after the scan settles".into()
+                    "No activity loaded yet — the pass fills after the scan settles.".into()
                 } else {
                     "GitHub and Azure DevOps are both turned off — turn one on in Settings to see its runs."
                         .into()
@@ -690,9 +690,15 @@ impl AzureView {
             .child(state_pill(&run));
         let url = run.url.clone().unwrap_or_default();
         if !url.is_empty() {
-            title_row = title_row.child(primary_button("run-open", "Open run", move |_, _, _| {
-                let _ = warp_station_core::terminal::open_url(&url);
-            }));
+            title_row = title_row.child(crate::ui::primary_button_icon(
+                "run-open",
+                "Open run",
+                "icons/icon-open-in-new.svg",
+                true,
+                move |_, _, _| {
+                    let _ = warp_station_core::terminal::open_url(&url);
+                },
+            ));
         }
 
         let branch = run.display_branch();
@@ -823,7 +829,7 @@ fn no_runs_note(azure: bool, github: bool) -> AnyElement {
                 .text_size(px(theme::font_body()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_dim())
-                .child("Nothing has run yet"),
+                .child("Nothing has run yet."),
         )
         .child(
             div()
@@ -1278,7 +1284,7 @@ fn log_card(log: &str) -> AnyElement {
                     .py_3()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_muted())
-                    .child("No log for this run."),
+                    .child("No log for this run"),
             )
             .into_any_element();
     }
@@ -1388,39 +1394,6 @@ fn empty_state(text: String) -> gpui::AnyElement {
         .text_size(px(theme::font_body()))
         .text_color(theme::text_faint())
         .child(text)
-        .into_any_element()
-}
-
-/// The one filled action: a run's "Open run".
-fn primary_button(
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .flex_shrink_0()
-        .h(px(shell::CONTROL_HEIGHT))
-        .px_3()
-        .rounded(px(6.))
-        .bg(theme::accent())
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::on_accent())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::accent_hover()))
-        .on_click(on_click)
-        .child(icon(
-            "icons/icon-open-in-new.svg",
-            px(theme::icon_small()),
-            theme::on_accent(),
-        ))
-        .child(label)
         .into_any_element()
 }
 

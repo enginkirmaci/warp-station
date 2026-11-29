@@ -514,7 +514,7 @@ impl MainWindow {
             .id("running-panel")
             .debug_selector(|| "running-panel".into())
             .absolute()
-            .top(px(theme::TITLEBAR_H))
+            .top(px(theme::titlebar_h()))
             .right(px(12.))
             .w(px(380.))
             .occlude()
@@ -633,7 +633,7 @@ impl MainWindow {
             .id("wand-queue-panel")
             .debug_selector(|| "wand-queue-panel".into())
             .absolute()
-            .top(px(theme::TITLEBAR_H))
+            .top(px(theme::titlebar_h()))
             .right(px(12.))
             .w(px(360.))
             .occlude()
@@ -1257,14 +1257,14 @@ impl MainWindow {
         };
         if hits.is_empty() && code_hits.is_empty() {
             // the popup shows a footer while focused; a hint beats a stale
-            // "No matches." during the debounced background search — either
+            // "No matches" during the debounced background search — either
             // half of it (repo/note or the ripgrep sweep)
             return Some(
                 div()
                     .id("search-popup")
                     .debug_selector(|| "search-popup".into())
                     .absolute()
-                    .top(px(theme::TITLEBAR_H))
+                    .top(px(theme::titlebar_h()))
                     .left(px(left))
                     .w(px(SEARCH_W))
                     .occlude()
@@ -1279,7 +1279,7 @@ impl MainWindow {
                     .child(if pending || code_searching {
                         "Searching…"
                     } else {
-                        "No matches."
+                        "No matches"
                     })
                     .into_any_element(),
             );
@@ -1465,7 +1465,7 @@ impl MainWindow {
             .id("search-popup")
             .debug_selector(|| "search-popup".into())
             .absolute()
-            .top(px(theme::TITLEBAR_H))
+            .top(px(theme::titlebar_h()))
             .left(px(left))
             .w(px(SEARCH_W))
             .occlude()
@@ -1889,7 +1889,7 @@ impl MainWindow {
                     )),
             );
         div()
-            .h(px(theme::TITLEBAR_H))
+            .h(px(theme::titlebar_h()))
             .flex()
             .flex_none()
             .items_center()
@@ -1976,10 +1976,10 @@ impl MainWindow {
                                     shell::app_link(
                                         "notes-toggle",
                                         about::AppId::Notes,
-                                        "Open warp-notes",
+                                        "Open Warp Notes",
                                     )
                                     .when(show_tooltips, |d| {
-                                        d.tooltip(crate::ui::tooltip_text("Open warp-notes"))
+                                        d.tooltip(crate::ui::tooltip_text("Open Warp Notes"))
                                     })
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.launch_notes(None, cx)),
@@ -1991,10 +1991,10 @@ impl MainWindow {
                                     shell::app_link(
                                         "agent-toggle",
                                         about::AppId::Agent,
-                                        "Open warp-agent",
+                                        "Open Warp Agent",
                                     )
                                     .when(show_tooltips, |d| {
-                                        d.tooltip(crate::ui::tooltip_text("Open warp-agent"))
+                                        d.tooltip(crate::ui::tooltip_text("Open Warp Agent"))
                                     })
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {

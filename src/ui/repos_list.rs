@@ -183,11 +183,11 @@ fn empty_list(store: &Store) -> gpui::AnyElement {
     let text = if store.scanning {
         "Scanning folders…"
     } else if filtered {
-        "No repositories match the current filter"
+        "No repositories match the current filter."
     } else if has_folders {
         "No repositories found under the scan folders"
     } else {
-        "No scan folders yet — add a repository to start"
+        "No scan folders yet — add a repository to start."
     };
     div()
         .debug_selector(|| "repos-empty".into())

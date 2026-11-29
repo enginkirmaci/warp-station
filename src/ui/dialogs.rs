@@ -169,6 +169,18 @@ fn dialog_footer() -> gpui::Div {
         .border_color(theme::row_line())
 }
 
+/// The dialog footer's one filled action: the shared primary under the id the
+/// probes press (`btn-accent-{label}`). The design's one card/button: this is
+/// the app's only spelling, a pass-through to [`crate::ui::primary_button`].
+fn accent_button(
+    label: String,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let id = format!("btn-accent-{label}");
+    crate::ui::primary_button(id, label, enabled, on_click)
+}
+
 /// A field label on the row meta step.
 fn field_label(label: &str) -> gpui::Div {
     div()
@@ -261,39 +273,6 @@ fn ghost_busy(label: &'static str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The one filled action: the accent at the control height, darkening to
-/// `ACCENT_HOVER` on hover like every primary.
-fn primary_button(
-    label: &str,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::AnyElement {
-    let id = format!("btn-accent-{label}");
-    div()
-        .id(SharedString::from(id.clone()))
-        .debug_selector(move || id.clone())
-        .a11y_button(label.to_string())
-        .rounded(px(6.))
-        .h(warpui_kit_core::shell::control_height())
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .bg(theme::accent())
-        .text_color(theme::on_accent())
-        .map(|d| {
-            if enabled {
-                d.cursor_pointer().hover(|s| s.bg(theme::accent_hover()))
-            } else {
-                d.opacity(0.4)
-            }
-        })
-        .when(enabled, |d| d.on_click(on_click))
-        .child(label.to_string())
-        .into_any_element()
-}
-
 pub struct AddRepoDialog {
     pub root: Entity<InputState>,
     /// Scan depth for this dialog, seeded from the settings; changing it here
@@ -362,7 +341,7 @@ impl AddRepoDialog {
         let card_center_text = if self.scanning {
             "Scanning…"
         } else if self.found.is_empty() && self.scanned {
-            "No repositories found under that folder — try another folder, or raise the depth"
+            "No repositories found under that folder — try another folder, or raise the depth."
         } else {
             "Scan a folder to find git repositories."
         };
@@ -659,8 +638,8 @@ impl AddRepoDialog {
                         cx.notify();
                     }),
                 ))
-                .child(primary_button(
-                    &if selected > 0 {
+                .child(accent_button(
+                    if selected > 0 {
                         format!("Add {selected}")
                     } else {
                         "Add".to_string()
@@ -916,14 +895,15 @@ impl CloneDialog {
                         cx.notify();
                     }),
                 ))
-                .child(primary_button(
+                .child(accent_button(
                     if cancelling {
                         "Cancelling…"
                     } else if busy {
                         "Cloning…"
                     } else {
                         "Clone"
-                    },
+                    }
+                    .to_string(),
                     !busy && valid,
                     cx.listener(|this: &mut ReposPage, _, _, cx| this.commit_clone(cx)),
                 )),
