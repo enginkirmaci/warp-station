@@ -29,7 +29,14 @@ impl AssetSource for EmbedAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         match EMBEDDED_FILES.iter().find(|(name, _)| *name == path) {
             Some((_, data)) => Ok(Some(std::borrow::Cow::Borrowed(*data))),
-            None => self.kit.load(path),
+            // this app's generated table wins, then the family's shared glyphs
+            // (`warpui-kit-platform`, where `icon-cog` and 44 others live), then
+            // a gpui-kit IconName. Skipping the middle layer would resolve the
+            // shared set from nowhere.
+            None => match warpui_kit_platform::assets::FamilyAssets::get(path) {
+                Some(file) => Ok(Some(file.data)),
+                None => self.kit.load(path),
+            },
         }
     }
 
@@ -39,6 +46,11 @@ impl AssetSource for EmbedAssets {
             .map(|(name, _)| gpui::SharedString::from(*name))
             .filter(|name| name.starts_with(path))
             .collect();
+        ours.extend(
+            warpui_kit_platform::assets::FamilyAssets::iter()
+                .filter(|name| name.starts_with(path))
+                .map(gpui::SharedString::from),
+        );
         let mut kit = self.kit.list(path)?;
         ours.append(&mut kit);
         Ok(ours)
@@ -53,7 +65,7 @@ mod tests {
     #[test]
     fn embedded_set_is_populated() {
         assert!(
-            super::EMBEDDED_FILES.len() > 50,
+            super::EMBEDDED_FILES.len() > 20,
             "only {} assets embedded",
             super::EMBEDDED_FILES.len()
         );
@@ -61,25 +73,26 @@ mod tests {
 
     #[test]
     fn embedded_icons_resolve() {
-        let (_, data) = super::EMBEDDED_FILES
-            .iter()
-            .find(|(name, _)| *name == "icons/icon-cog.svg")
-            .expect("icons/icon-cog.svg embedded");
-        assert!(data.starts_with(b"<svg"), "icon-cog.svg is not an svg");
+        // `icon-cog` is a glyph the family shares, so it lives in
+        // `warpui-kit-platform` now and this app's own table does not carry
+        // it. The question a caller asks is "does the source resolve it",
+        // which is `load` — asserting on this app's table alone would keep
+        // passing while the icon rendered from nowhere.
+        let source = super::EmbedAssets::new();
         let (_, data) = super::EMBEDDED_FILES
             .iter()
             .find(|(name, _)| *name == "icons/icon-deepseek.svg")
             .expect("icons/icon-deepseek.svg embedded");
         assert!(data.starts_with(b"<svg"), "icon-deepseek.svg is not an svg");
         for name in [
+            "icons/icon-cog.svg",
             "icons/icon-diff-split.svg",
             "icons/icon-diff-unified.svg",
             "icons/icon-wrap.svg",
         ] {
-            let (_, data) = super::EMBEDDED_FILES
-                .iter()
-                .find(|(file, _)| *file == name)
-                .unwrap_or_else(|| panic!("{name} embedded"));
+            let data = gpui::AssetSource::load(&source, name)
+                .unwrap_or_else(|err| panic!("{name}: {err}"))
+                .unwrap_or_else(|| panic!("{name} resolves"));
             assert!(data.starts_with(b"<svg"), "{name} is not an svg");
         }
     }
