@@ -107,6 +107,9 @@ pub struct MainWindow {
     /// The OS title the last frame set, so an unchanged activity string does
     /// not churn the window manager every repaint.
     window_title: String,
+    /// A retry frame has been asked for while the answer is unknown, so a
+    /// burst of draws does not schedule a burst of frames.
+    zoom_retry: bool,
     /// The read-only text menu's action anchor; rendered once at the root.
     text_menu: Entity<TextMenuAnchor>,
     /// The keyboard sheet is up over everything.
@@ -208,6 +211,7 @@ impl MainWindow {
             focus_handle,
             window_handle,
             window_title: String::new(),
+            zoom_retry: false,
             text_menu,
             // E2E hook: WARP_STATION_SHORTCUTS=1 opens the sheet on launch
             // (a hidden window takes no pointer, so a capture needs the card
@@ -1744,12 +1748,12 @@ fn title_icon(
 }
 
 impl MainWindow {
-    fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // the platform's flag is not enough on Wayland — see the kit helper
         let maximized = shell::is_window_maximized(window, cx);
         // a floating Wayland surface has no maximize state, so the control is
         // not drawn where it could not act — see the kit helper
-        let zoom_available = shell::zoom_control_available(window);
+        let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
         let settings = self.store.read(cx).settings();
         let show_tooltips = settings.general.show_tooltips;
         // the toggle's glyph and verb follow the pane: an open list offers
