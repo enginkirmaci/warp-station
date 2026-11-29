@@ -1667,58 +1667,6 @@ fn marked_text(text: &str, query: &str, ink: gpui::Rgba, mono: bool) -> gpui::An
     row.into_any_element()
 }
 
-pub(crate) fn window_button(
-    id: &'static str,
-    icon_path: &'static str,
-    hover_bg: gpui::Hsla,
-    tooltip: &'static str,
-    show_tooltip: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl gpui::IntoElement {
-    window_button_glyph(
-        id,
-        hover_bg,
-        tooltip,
-        show_tooltip,
-        on_click,
-        icon(icon_path, px(theme::icon_medium()), theme::text_muted()).into_any_element(),
-    )
-}
-
-/// [`window_button`] carrying a prepared glyph: the zoom button passes the
-/// kit's window-state glyph so the family's maximize/restore reads alike.
-pub(crate) fn window_button_glyph(
-    id: &'static str,
-    hover_bg: gpui::Hsla,
-    tooltip: &'static str,
-    show_tooltip: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    glyph: gpui::AnyElement,
-) -> impl gpui::IntoElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(tooltip)
-        .cursor_pointer()
-        // the titlebar underneath is one big drag region; a control both
-        // occludes it from the Windows hit test and stops the press from
-        // reaching the drag handler, so a click stays a click
-        .occlude()
-        .flex_shrink_0()
-        .w(px(36.))
-        .h(px(theme::TITLEBAR_H))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .when(show_tooltip, |d| {
-            d.tooltip(crate::ui::tooltip_text(tooltip))
-        })
-        .child(glyph)
-}
-
 /// A title bar icon button: a control island inside the drag region.
 fn title_icon(
     id: &'static str,
@@ -1900,20 +1848,25 @@ impl MainWindow {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .child(window_button(
+                    .child(shell::window_button(
                         "minimize-window",
-                        "icons/icon-window-minimize.svg",
-                        theme::hover_bg().into(),
                         "Minimize",
                         show_tooltips,
+                        icon(
+                            "icons/icon-window-minimize.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         |_, window, _| window.minimize_window(),
                     ))
                     .when(zoom_available, |bar| {
-                        bar.child(window_button_glyph(
+                        bar.child(shell::window_control(
                             "zoom",
-                            theme::hover_bg().into(),
                             shell::zoom_label(maximized),
+                            theme::hover_bg().into(),
                             show_tooltips,
+                            shell::zoom_glyph(maximized, theme::text_muted()),
                             cx.listener(|_, _, window, cx| {
                                 window.zoom_window();
                                 // the compositor toggles asynchronously —
@@ -1921,15 +1874,17 @@ impl MainWindow {
                                 // glyph keeps up
                                 cx.notify();
                             }),
-                            shell::zoom_glyph(maximized, theme::text_muted()),
                         ))
                     })
-                    .child(window_button(
+                    .child(shell::window_close_button(
                         "close-window",
-                        "icons/icon-window-close.svg",
-                        theme::tint(theme::DANGER),
-                        "Close",
                         show_tooltips,
+                        icon(
+                            "icons/icon-window-close.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         |_, window, _| window.remove_window(),
                     )),
             );
