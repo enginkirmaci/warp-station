@@ -365,6 +365,13 @@ fn the_head_counts_the_patch_and_copies_its_path(cx: &mut TestAppContext) {
         "additions come before deletions: {added:?} vs {removed:?}"
     );
 
+    // The fixture is one hunk, and the head says so: a count is only useful if
+    // it names what is being counted.
+    assert!(
+        vcx.debug_bounds("diff-hunks").is_some(),
+        "the head states the hunk count"
+    );
+
     let copy = vcx
         .debug_bounds("diff-copy-path")
         .expect("the head copies the path");

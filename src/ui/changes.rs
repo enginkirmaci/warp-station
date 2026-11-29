@@ -295,6 +295,16 @@ pub struct ChangesView {
     pane_nav: Rc<pane_nav::PaneNav>,
 }
 
+/// What the diff head states about the patch beside its path: the hunk count
+/// and the line counts, all from one `DiffDocument`. `None` in the pane when
+/// there is nothing to state (a patchless file, or a truncated one whose tail
+/// was never parsed, so any number would be a lie).
+struct Counts {
+    added: u32,
+    removed: u32,
+    hunks: usize,
+}
+
 impl ChangesView {
     /// A view with its own (empty) pane order: the standalone probes and a
     /// surface drawn outside the Repositories page use this.
@@ -1431,20 +1441,30 @@ impl ChangesView {
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
         let has_patch = merge_file.is_none() && matches!(patch, Some(patch) if !patch.is_empty());
-        // The head's counts come from the kit's own parse, and the body's
-        // renderer parses through the same cache, so the numbers can never
-        // disagree with the rows below them.
+        // The head's numbers come from the kit's own parse, and the body's
+        // renderer parses through the same cache, so they can never describe a
+        // different patch than the rows below them.
         let counts = patch
             .filter(|patch| !patch.is_empty())
             .map(warpui_kit_diff::DiffDocument::parse)
             .filter(|document| !document.truncated)
             .map(|document| {
-                document
+                let hunks = document
+                    .files
+                    .iter()
+                    .map(|file| file.hunks.len())
+                    .sum::<usize>();
+                let (added, removed) = document
                     .files
                     .iter()
                     .fold((0u32, 0u32), |(added, removed), file| {
                         (added + file.added, removed + file.removed)
-                    })
+                    });
+                Counts {
+                    added,
+                    removed,
+                    hunks,
+                }
             });
         let body: gpui::AnyElement = match merge_file.as_ref() {
             Some(file) => merge_conflict_state(file, self.store.clone()),
@@ -1511,7 +1531,7 @@ impl ChangesView {
                             .text_ellipsis()
                             .child(path.to_string()),
                     )
-                    .children(counts.map(|(added, removed)| {
+                    .children(counts.map(|counts| {
                         // The counts sit beside the path, never in place of it:
                         // a `+12 −3` alone leaves the reader guessing which
                         // file it describes.
@@ -1521,17 +1541,26 @@ impl ChangesView {
                             .items_center()
                             .gap_1()
                             .text_color(theme::text_muted())
-                            .children((added > 0).then(|| {
+                            .children((counts.hunks > 0).then(|| {
+                                div().debug_selector(|| "diff-hunks".to_string()).child(
+                                    if counts.hunks == 1 {
+                                        "1 hunk".to_string()
+                                    } else {
+                                        format!("{} hunks", counts.hunks)
+                                    },
+                                )
+                            }))
+                            .children((counts.added > 0).then(|| {
                                 div()
                                     .debug_selector(|| "diff-added".to_string())
                                     .text_color(theme::SUCCESS_BRIGHT)
-                                    .child(format!("+{added}"))
+                                    .child(format!("+{}", counts.added))
                             }))
-                            .children((removed > 0).then(|| {
+                            .children((counts.removed > 0).then(|| {
                                 div()
                                     .debug_selector(|| "diff-removed".to_string())
                                     .text_color(theme::DANGER)
-                                    .child(format!("−{removed}"))
+                                    .child(format!("−{}", counts.removed))
                             }))
                     }))
                     .child(
