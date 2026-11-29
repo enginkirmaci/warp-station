@@ -1289,7 +1289,7 @@ fn branch_picker_data(
         },
         footer: None,
         fonts: theme::active_tokens(),
-        accent: theme::blue_bright(),
+        accent: theme::accent_ink(),
         show_tooltips: store_read.settings().general.show_tooltips,
         refreshing: false,
     }

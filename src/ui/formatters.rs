@@ -211,7 +211,7 @@ impl Render for FormattersDrawer {
                             .px_1()
                             .text_size(px(theme::font_control()))
                             .text_color(theme::text_muted())
-                            .hover(|s| s.text_color(theme::blue_bright()))
+                            .hover(|s| s.text_color(theme::accent_ink()))
                             .on_click({
                                 let item = item.clone();
                                 let store = self.store.clone();

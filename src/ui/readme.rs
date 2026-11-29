@@ -223,7 +223,7 @@ impl Render for ReadmeView {
                 row.child(div().rounded_md().p_1().flex().items_center().child(icon(
                     "icons/icon-wand.svg",
                     px(theme::icon_small()),
-                    theme::blue_bright(),
+                    theme::accent_ink(),
                 )))
             })
             .when(wand_queued_here, |row| {
@@ -265,6 +265,10 @@ impl Render for ReadmeView {
             });
 
         let store_for_empty = self.store.clone();
+        // the feed above creates the editor for every `Some(shown)` and drops
+        // it for `None`; a missing one with content to draw means there is
+        // nothing to render, so the empty column is the honest state
+        let editor = self.editor.as_ref();
         let pane = div()
             .id("readme-pane")
             .debug_selector(|| "readme-pane".into())
@@ -272,13 +276,10 @@ impl Render for ReadmeView {
             // the markdown engine owns its own reading margins; the card is
             // already the measure, so no second inset or width cap here
             .pb_2()
-            .when(shown.is_some(), |pane| {
-                pane.child(md::render_read_only_card(
-                    self.editor.as_ref().expect("editor fed above"),
-                    cx,
-                ))
+            .when_some(editor, |pane, editor| {
+                pane.child(md::render_read_only_card(editor, cx))
             })
-            .when(shown.is_none(), |pane| {
+            .when(editor.is_none(), |pane| {
                 pane.child(
                     div()
                         .flex()
@@ -325,7 +326,7 @@ impl Render for ReadmeView {
                                         .items_center()
                                         .gap_1p5()
                                         .text_size(px(theme::font_body()))
-                                        .text_color(theme::blue_bright())
+                                        .text_color(theme::accent_ink())
                                         .hover(|s| s.bg(theme::tint(theme::accent())))
                                         .on_click(move |_, _, cx| {
                                             store_for_empty.update(cx, |s, cx| {
@@ -335,7 +336,7 @@ impl Render for ReadmeView {
                                         .child(icon(
                                             "icons/icon-wand.svg",
                                             px(theme::icon_small()),
-                                            theme::blue_bright(),
+                                            theme::accent_ink(),
                                         ))
                                         .child("Draft with OpenCode"),
                                 )

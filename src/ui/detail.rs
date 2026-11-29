@@ -11,7 +11,7 @@ use crate::ui::issue_detail::IssueDetailView;
 use crate::ui::launchers;
 use crate::ui::merge::MergePage;
 use crate::ui::new_pull::NewPullView;
-use crate::ui::overview::{self, HeadState, RepoMenu};
+use crate::ui::overview::{self, HeadState, HeadTriggers, RepoMenu};
 use crate::ui::pr_issues::ItemListView;
 use crate::ui::pull_request::PullRequestView;
 use crate::ui::readme::ReadmeView;
@@ -123,6 +123,8 @@ pub struct DetailProps<'a> {
     pub tag_draft: Option<&'a Entity<InputState>>,
     pub repo_menu: Option<&'a RepoMenu>,
     pub launch_menu_open: bool,
+    /// The head's menu triggers, captured at prepaint.
+    pub triggers: &'a HeadTriggers,
 }
 
 pub fn render(
@@ -153,6 +155,7 @@ pub fn render(
             .as_ref()
             .filter(|(pressed, _)| *pressed == folder)
             .map(|(_, presses)| *presses),
+        triggers: props.triggers.clone(),
     };
 
     // a narrow pane wraps the strip instead of pushing its last tabs past the
@@ -259,12 +262,16 @@ pub fn render(
         .child(motion::enter(view, body))
         // last, so they paint over the tabs they hang above
         .when(head_state.launch_menu_open, |pane| {
-            pane.child(overview::launch_menu(&launchers, &folder, entities, page))
+            pane.child(overview::launch_menu(
+                &launchers,
+                &folder,
+                entities,
+                page,
+                props.triggers,
+            ))
         })
-        .children(
-            props
-                .repo_menu
-                .map(|menu| overview::popup_menu(repo, menu, store, entities, page, &folder)),
-        )
+        .children(props.repo_menu.map(|menu| {
+            overview::popup_menu(repo, menu, store, entities, page, &folder, props.triggers)
+        }))
         .into_any_element()
 }

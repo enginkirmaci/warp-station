@@ -254,7 +254,7 @@ fn group_band(
                         "icons/icon-filter.svg",
                         px(12.),
                         if soloed {
-                            theme::blue_bright()
+                            theme::accent_ink()
                         } else {
                             theme::muted_icon()
                         },
@@ -327,7 +327,7 @@ fn row_action(
         .flex()
         .items_center()
         .justify_center()
-        .hover(|d| d.bg(theme::overlay()))
+        .hover(|d| d.bg(theme::popup()))
         .on_click(on_click)
         .child(icon(icon_path, px(theme::icon_small()), theme::text_dim()))
         .into_any_element()

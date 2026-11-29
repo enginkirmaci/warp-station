@@ -3131,7 +3131,7 @@ pub(crate) fn menu_shell(selector: &'static str) -> gpui::Stateful<gpui::Div> {
         .rounded(px(8.))
         .border_1()
         .border_color(theme::line_strong())
-        .bg(theme::overlay())
+        .bg(theme::popup())
         .shadow_lg()
         .occlude()
         .flex()

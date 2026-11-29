@@ -1566,7 +1566,7 @@ impl SettingsPage {
                     !self.warp_enabled,
                 ));
                 rows.push(topic("Prompt templates"));
-                rows.push(self.templates_section(cx));
+                rows.push(self.templates_section(window, cx));
             }
             Section::SuiteApps => {
                 // the suite's siblings: warp-notes, warp-pomodoro and, on
@@ -1709,9 +1709,9 @@ impl SettingsPage {
 
     /// The card's template manager: one row per registry entry, or the
     /// embedded editor while a template is open for editing.
-    fn templates_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn templates_section(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.editing_template {
-            Some(id) => self.template_editor_view(id, cx),
+            Some(id) => self.template_editor_view(id, window, cx),
             None => self.template_rows(cx),
         }
     }
@@ -1755,7 +1755,7 @@ impl SettingsPage {
                                         .debug_selector(move || format!("template-customized-{id}"))
                                         .rounded_full()
                                         .bg(theme::tint(theme::accent()))
-                                        .text_color(theme::blue_bright())
+                                        .text_color(theme::accent_ink())
                                         .text_size(px(theme::font_control()))
                                         .px_1p5()
                                         .child("customized"),
@@ -1848,6 +1848,7 @@ impl SettingsPage {
     fn template_editor_view(
         &mut self,
         id: &'static str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let template = warp_station_core::opencode::PROMPT_TEMPLATES
@@ -1855,14 +1856,7 @@ impl SettingsPage {
             .find(|t| t.id == id)
             .expect("editing_template ids come from the registry");
         let title = template.title;
-        let editor = Editor::new(&self.template_editor)
-            .bordered(false)
-            .appearance(false)
-            .h_full()
-            .aria_label(format!("{title} template body"))
-            .font_family(SharedString::from(theme::ui_font()))
-            .text_size(px(theme::font_heading()))
-            .line_height(relative(1.7));
+        let editor = template_editor_box(&self.template_editor, title, window, cx);
         div()
             .id(SharedString::from(format!("template-editor-{id}")))
             .debug_selector(move || format!("template-editor-{id}"))
@@ -1920,18 +1914,43 @@ impl SettingsPage {
                         }),
                     )),
             )
-            .child(
-                div()
-                    .h(px(320.))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .p_2()
-                    .child(editor),
-            )
+            .child(editor)
             .child(placeholder_chips(template.placeholders))
             .into_any_element()
     }
+}
+
+/// The template body's editor, seated in the design's field box rather than a
+/// hand-drawn frame: `field::boxed` owns the recessed `well` fill, the
+/// `hairline` edge that turns `accent_ink` on focus, and the 6 px corners, and
+/// the editor goes inside it chrome-less at the body step. This is the area
+/// rule for a `Textarea`; an `EditorState` is the same multi-line engine under
+/// the code-editor mode, so it takes the same box and nothing else.
+fn template_editor_box(
+    state: &Entity<EditorState>,
+    title: &str,
+    window: &Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    use gpui::Focusable as _;
+    let focus = state.read(cx).focus_handle(cx);
+    warpui_kit_core::field::boxed("template-editor-box", &focus, window, px(0.))
+        .h(px(320.))
+        .flex_col()
+        .pt(px(warpui_kit_core::shell::scaled(9.)))
+        .pb(px(warpui_kit_core::shell::scaled(9.)))
+        .px(px(warpui_kit_core::shell::scaled(6.)))
+        .child(
+            Editor::new(state)
+                .bordered(false)
+                .appearance(false)
+                .h_full()
+                .aria_label(format!("{title} template body"))
+                .font_family(SharedString::from(theme::ui_font()))
+                .text_size(px(theme::font_body()))
+                .line_height(relative(1.7)),
+        )
+        .into_any_element()
 }
 
 /// A small bordered row action; the armed state turns red with "Confirm".
@@ -2376,7 +2395,7 @@ fn model_data(
         },
         footer: None,
         fonts: theme::active_tokens(),
-        accent: theme::blue_bright(),
+        accent: theme::accent_ink(),
         show_tooltips: store.read(cx).settings().general.show_tooltips,
         refreshing,
     }
@@ -2453,7 +2472,7 @@ fn variant_data(
         },
         footer: None,
         fonts: theme::active_tokens(),
-        accent: theme::blue_bright(),
+        accent: theme::accent_ink(),
         show_tooltips: store.read(cx).settings().general.show_tooltips,
         refreshing: false,
     }

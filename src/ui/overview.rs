@@ -13,15 +13,27 @@ use crate::ui::readme::ReadmeView;
 use crate::ui::repos::ReposPage;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, Focusable as _, FontWeight, MouseButton, Rgba,
+    AnyElement, App, ClipboardItem, Entity, Focusable as _, FontWeight, MouseButton, Pixels, Rgba,
     SharedString, Window, div, px,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::InputState;
+use std::cell::Cell;
+use std::rc::Rc;
 use warp_station_core::rel_time;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::AppSettings;
 use warp_station_core::terminal;
 use warpui_kit_core::{motion, shell};
+
+/// The head's two menu triggers, captured at prepaint so each menu drops from
+/// the button that opened it. The pull-request head owns the same pair; this
+/// is the Overview's copy of that mechanism, not a second model.
+#[derive(Clone, Default)]
+pub struct HeadTriggers {
+    pub repo_menu: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    pub launch_menu: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+}
 
 /// The open "⋯" menu: the repo it opened on, because a moved selection closes
 /// it and it must never act on another one, and whether Remove took its first
@@ -38,6 +50,8 @@ pub struct HeadState {
     pub launch_menu_open: bool,
     /// Bumped by each press on the star, so only a press makes it jump.
     pub star_press: Option<u64>,
+    /// The head's menu triggers, captured at prepaint.
+    pub triggers: HeadTriggers,
 }
 
 /// The Overview tab for the selected repo: what needs a person, where to open
@@ -132,6 +146,7 @@ pub(crate) fn header(
     folder: &str,
     refreshing: bool,
 ) -> AnyElement {
+    let triggers = &state.triggers;
     let favorite = repo.is_favorite();
     let star_press = state.star_press;
     let star_target = entities.clone();
@@ -249,31 +264,40 @@ pub(crate) fn header(
                 .map(|primary| primary_action(primary, state.filled, folder, entities)),
         )
         .when(launchers.len() > 1, |row| {
-            row.child(launch_toggle(state.filled, page))
+            row.child(launch_toggle(state.filled, page, triggers))
         })
         .child(
-            head_icon("insp-more", "Repository menu")
-                // keep the window's outside-click dismissal from seeing this
-                // press: it must toggle, not close-then-reopen
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click({
-                    let target = page.clone();
-                    let path = folder.to_string();
-                    move |_, _, cx| {
-                        target.update(cx, |this, cx| this.toggle_repo_menu(&path, cx));
-                    }
+            div()
+                .flex_shrink_0()
+                // the trigger's own bounds, so the menu drops from the button
+                .on_prepaint({
+                    let capture = triggers.repo_menu.clone();
+                    move |bounds, _, _| capture.set(Some(bounds))
                 })
-                .child(icon(
-                    "icons/icon-ellipsis-vertical.svg",
-                    px(theme::icon_small()),
-                    theme::text_dim(),
-                )),
+                .child(
+                    head_icon("insp-more", "Repository menu")
+                        // keep the window's outside-click dismissal from seeing this
+                        // press: it must toggle, not close-then-reopen
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click({
+                            let target = page.clone();
+                            let path = folder.to_string();
+                            move |_, _, cx| {
+                                target.update(cx, |this, cx| this.toggle_repo_menu(&path, cx));
+                            }
+                        })
+                        .child(icon(
+                            "icons/icon-ellipsis-vertical.svg",
+                            px(theme::icon_small()),
+                            theme::text_dim(),
+                        )),
+                ),
         )
         .into_any_element()
 }
 
 /// The primary's split half: every other launcher.
-fn launch_toggle(filled: bool, page: &Entity<ReposPage>) -> AnyElement {
+fn launch_toggle(filled: bool, page: &Entity<ReposPage>, triggers: &HeadTriggers) -> AnyElement {
     let target = page.clone();
     let (fill, hover, ink, edge) = if filled {
         (
@@ -291,32 +315,41 @@ fn launch_toggle(filled: bool, page: &Entity<ReposPage>) -> AnyElement {
         )
     };
     div()
-        .id("insp-launch-menu")
-        .debug_selector(|| "insp-launch-menu".into())
-        .a11y_button("Other apps")
-        .cursor_pointer()
         .flex_shrink_0()
-        .ml(px(-10.))
-        .w(px(30.))
-        .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
-        .rounded_r(px(6.))
-        .border_1()
-        .border_l_0()
-        .border_color(edge)
-        .bg(fill)
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(move |d| d.bg(hover))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            target.update(cx, |this, cx| this.toggle_launch_menu(cx));
+        // the trigger's own bounds, so the menu drops from the split button
+        .on_prepaint({
+            let capture = triggers.launch_menu.clone();
+            move |bounds, _, _| capture.set(Some(bounds))
         })
-        .child(icon(
-            "icons/icon-chevron-down.svg",
-            px(theme::icon_tiny()),
-            ink,
-        ))
+        .child(
+            div()
+                .id("insp-launch-menu")
+                .debug_selector(|| "insp-launch-menu".into())
+                .a11y_button("Other apps")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .ml(px(-10.))
+                .w(px(30.))
+                .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                .rounded_r(px(6.))
+                .border_1()
+                .border_l_0()
+                .border_color(edge)
+                .bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |d| d.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    target.update(cx, |this, cx| this.toggle_launch_menu(cx));
+                })
+                .child(icon(
+                    "icons/icon-chevron-down.svg",
+                    px(theme::icon_tiny()),
+                    ink,
+                )),
+        )
         .into_any_element()
 }
 
@@ -326,6 +359,7 @@ pub(crate) fn launch_menu(
     folder: &str,
     entities: &Entity<Store>,
     page: &Entity<ReposPage>,
+    triggers: &HeadTriggers,
 ) -> AnyElement {
     let mut menu = menu_panel("insp-launch-list");
     for launcher in launchers {
@@ -364,23 +398,35 @@ pub(crate) fn launch_menu(
                 )),
         );
     }
-    menu.into_any_element()
+    menu_layer("insp-launch-catcher", menu, &triggers.launch_menu, page)
 }
 
-/// A menu's panel, hanging from the detail head's top right corner.
+/// A head menu over a pane-sized catcher: the card hangs off the trigger's own
+/// bounds (captured at prepaint), and a press anywhere else takes it down —
+/// the pull-request head's `menu_layer`, so Station draws one menu model.
+fn menu_layer(
+    id: &'static str,
+    menu: gpui::Stateful<gpui::Div>,
+    trigger: &Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    page: &Entity<ReposPage>,
+) -> AnyElement {
+    let page = page.clone();
+    crate::ui::pull_request::menu_layer(id, menu, trigger, move |_, _, cx| {
+        page.update(cx, |this, cx| this.close_popups(cx));
+    })
+}
+
+/// A menu's panel, hanging from the trigger that opened it.
 fn menu_panel(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
-        .absolute()
-        .top(px(56.))
-        .right(px(warpui_kit_core::shell::DETAIL_PADDING))
         .w(px(300.))
         .p(px(4.))
         .rounded(px(8.))
         .border_1()
         .border_color(theme::line_strong())
-        .bg(theme::overlay())
+        .bg(theme::popup())
         .shadow_lg()
         // presses inside must not reach the pane under it, or the window's
         // outside-click dismissal before the row's own click lands
@@ -526,6 +572,7 @@ pub(crate) fn popup_menu(
     entities: &Entity<Store>,
     page: &Entity<ReposPage>,
     folder: &str,
+    triggers: &HeadTriggers,
 ) -> AnyElement {
     let archived = repo.is_archived();
     let favorite = repo.is_favorite();
@@ -578,8 +625,8 @@ pub(crate) fn popup_menu(
         folder,
         ReposPage::close_repo_menu,
     ));
-    menu.child(remove_row(state.remove_armed, entities, page))
-        .into_any_element()
+    let menu = menu.child(remove_row(state.remove_armed, entities, page));
+    menu_layer("insp-repo-catcher", menu, &triggers.repo_menu, page)
 }
 
 /// Destructive, so it takes two clicks: the first arms the row, the second

@@ -411,13 +411,20 @@ impl Render for SummaryPage {
                         }
                         self.fed_text = Some(text);
                     }
-                    div()
-                        .max_w(px(shell::READING_WIDTH))
-                        .child(md::render_read_only(
-                            self.editor.as_ref().expect("editor fed above"),
-                            cx,
-                        ))
-                        .into_any_element()
+                    // the feed above creates the editor for every `Some(text)`;
+                    // no editor here means there is nothing to render, so say
+                    // that instead of taking the frame down
+                    match self.editor.as_ref() {
+                        Some(editor) => div()
+                            .max_w(px(shell::READING_WIDTH))
+                            .child(md::render_read_only(editor, cx))
+                            .into_any_element(),
+                        None => div()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child("The summary is empty.")
+                            .into_any_element(),
+                    }
                 }
                 None => div()
                     .text_size(px(theme::font_body()))

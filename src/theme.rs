@@ -52,12 +52,13 @@ pub use warpui_kit_core::palette::{
     panel, popup, raised, surface, text, text_dim, text_muted, well, window_chrome,
 };
 
-// the app's older spellings, one-liners over the readers above
+// the app's older spellings, one-liners over the readers above. A name earns
+// its place only while a view calls it, and the name has to say what the
+// reader returns: `blue_bright` and `overlay` were inlined at their call sites
+// because they returned `accent_ink` and `popup`, and `search_border` went
+// with its last caller.
 pub fn background() -> gpui::Rgba {
     surface()
-}
-pub fn blue_bright() -> gpui::Rgba {
-    accent_ink()
 }
 pub fn card() -> gpui::Rgba {
     panel()
@@ -80,9 +81,6 @@ pub fn key_border() -> gpui::Rgba {
 pub fn muted_icon() -> gpui::Rgba {
     text_muted()
 }
-pub fn overlay() -> gpui::Rgba {
-    popup()
-}
 pub fn row_line() -> gpui::Rgba {
     border_light()
 }
@@ -91,9 +89,6 @@ pub fn rows_rule() -> gpui::Rgba {
 }
 pub fn search_bg() -> gpui::Rgba {
     well()
-}
-pub fn search_border() -> gpui::Rgba {
-    hairline()
 }
 pub fn seg_active() -> gpui::Rgba {
     raised()

@@ -846,7 +846,7 @@ impl MainWindow {
             .px_2()
             .py_1()
             .text_size(px(theme::font_meta()))
-            .text_color(theme::blue_bright())
+            .text_color(theme::accent_ink())
             .hover(|s| s.bg(theme::tint(theme::accent())))
             .on_click(move |_, _, cx| {
                 let values = inputs
@@ -1073,7 +1073,7 @@ impl MainWindow {
                 crate::store::NoticeKind::Success => {
                     ("icons/icon-check.svg", theme::SUCCESS_BRIGHT)
                 }
-                crate::store::NoticeKind::Info => ("icons/icon-info.svg", theme::blue_bright()),
+                crate::store::NoticeKind::Info => ("icons/icon-info.svg", theme::accent_ink()),
                 crate::store::NoticeKind::Error => ("icons/icon-alert.svg", theme::DANGER),
             };
             let id = notice.id;

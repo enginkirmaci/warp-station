@@ -33,10 +33,7 @@ pub mod worktrees;
 pub use warpui_kit_core::{A11y, icon};
 
 use gpui::prelude::*;
-use gpui::{
-    AnyView, Context, FontWeight, IntoElement, Render, SharedString, Stateful, Styled, Window, div,
-    px,
-};
+use gpui::{FontWeight, IntoElement, SharedString, Styled, Window, div, px};
 
 /// The destructive action: `danger` fill with `on-danger` text, so it never
 /// reads as the surface's ordinary primary. `id` is the element id and the
@@ -73,55 +70,11 @@ use crate::theme;
 use warpui_kit_core::controls;
 
 // ---- tooltips --------------------------------------------------------------
-// The family tooltip paints the shared palette, which this app no longer uses;
-// this one draws in the redesign's tokens. Every `tooltip_text` /
-// `with_tooltip` call site in the app goes through here.
-
-struct AppTooltip {
-    text: SharedString,
-}
-
-impl Render for AppTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(theme::hairline())
-            .bg(theme::popup())
-            .px(px(8.))
-            .py(px(4.))
-            .text_size(px(theme::font_row_meta()))
-            .text_color(theme::text_dim())
-            .shadow_md()
-            .whitespace_nowrap()
-            .child(self.text.clone())
-    }
-}
-
-/// The app's tooltip body builder (grey-on-popup, 9.5px, 4px corners).
-pub fn tooltip_text(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView + 'static {
-    let text = text.into();
-    move |_, cx| {
-        let text = text.clone();
-        cx.new(move |_| AppTooltip { text }).into()
-    }
-}
-
-/// Attaches a tooltip when the host's "show tooltips" setting is on.
-pub fn with_tooltip(
-    element: Stateful<gpui::Div>,
-    show: bool,
-    text: impl Into<SharedString> + 'static,
-) -> Stateful<gpui::Div> {
-    if show {
-        let text = text.into();
-        element.tooltip(tooltip_text(text))
-    } else {
-        element
-    }
-}
+// The kit's tooltip is the family's: `popup` on a `hairline` edge, 8/4 padding,
+// `font_meta` (13) and one shadow. This app used to draw its own copy in the
+// same tokens, labelled "9.5px" while it drew at 13, so the wrapper below is a
+// pass-through and the app keeps no second definition.
+pub use warpui_kit_core::tooltip::{tooltip_text, with_tooltip};
 
 /// The label room inside a branch picker trigger `trigger_w` wide: the 1px
 /// border and 8px padding per side, the 8px gap to the chevron, the chevron,

@@ -324,7 +324,7 @@ impl ItemListView {
             .rounded(px(8.))
             .border_1()
             .border_color(theme::line_strong())
-            .bg(theme::overlay())
+            .bg(theme::popup())
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

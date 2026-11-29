@@ -10,6 +10,7 @@ use crate::ui::A11y;
 use crate::ui::detail::{DetailProps, DetailViews};
 use crate::ui::dialogs::{AddRepoDialog, CloneDialog, Dialog};
 use crate::ui::icon;
+use crate::ui::overview::HeadTriggers;
 use crate::ui::overview::RepoMenu;
 use crate::ui::resize;
 use gpui::prelude::*;
@@ -17,7 +18,9 @@ use gpui::{
     App, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, ScrollHandle,
     SharedString, Window, div, px,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use std::cell::Cell;
 use std::rc::Rc;
 use warp_station_core::settings::RepoSortMode;
 use warpui_kit_core::{list_nav, motion, pane_nav, shell};
@@ -52,6 +55,12 @@ pub struct ReposPage {
     /// The list head's tag menu, and what it lists: the tags with a live repo.
     tag_menu_open: bool,
     tag_counts: Vec<(String, usize)>,
+    /// The tag and sort buttons' bounds, captured at prepaint so each menu
+    /// drops from the button that opened it.
+    tag_trigger: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    sort_trigger: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    /// The detail head's trigger pair, shared with the views it draws.
+    head_triggers: HeadTriggers,
     /// Ctrl+\\ on the Repositories tab: the list is out of the way.
     list_hidden: bool,
     /// Ctrl+\\ inside a repo tab: the list is back.
@@ -151,6 +160,9 @@ impl ReposPage {
             sort_menu_open: false,
             tag_menu_open: false,
             tag_counts: Vec::new(),
+            tag_trigger: Rc::new(Cell::new(None)),
+            sort_trigger: Rc::new(Cell::new(None)),
+            head_triggers: HeadTriggers::default(),
             list_hidden: false,
             strip_scroll: ScrollHandle::new(),
             strip_active: None,
@@ -789,12 +801,13 @@ impl Render for ReposPage {
                                 }
                             }),
                         )
-                        .child(list_rows)
-                        // last, so they paint over the rows
-                        .children(sort_menu)
-                        .children(tag_menu),
+                        .child(list_rows),
                 )
                 .child(resize::handle(Pane::PageList))
+                // last, so each rides its pane-sized catcher over the rows it
+                // hangs above
+                .children(sort_menu)
+                .children(tag_menu)
         });
         let detail_body = {
             let store = self.store.read(cx);
@@ -807,6 +820,7 @@ impl Render for ReposPage {
                     tag_draft: self.tag_draft.as_ref(),
                     repo_menu: self.repo_menu.as_ref(),
                     launch_menu_open: self.launch_menu_open,
+                    triggers: &self.head_triggers,
                 },
                 window,
                 cx,
@@ -1301,40 +1315,47 @@ impl ReposPage {
             [tag] => tag.clone(),
             tags => format!("{} tags", tags.len()),
         };
+        let capture = self.tag_trigger.clone();
         let tag_button = div()
-            .id("tag-button")
-            .debug_selector(|| "tag-button".into())
-            .a11y_button(format!("Tag: {tag_label}"))
-            .cursor_pointer()
             .flex_shrink_0()
-            .h(px(26.))
-            .px_2()
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(theme::font_meta()))
-            .text_color(theme::text_dim())
-            .hover(|s| s.bg(theme::raised()))
-            // as the Sort button: a press toggles instead of close-then-reopen
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.tag_menu_open = !this.tag_menu_open;
-                this.sort_menu_open = false;
-                cx.notify();
-            }))
-            .child("Tag:")
+            // the trigger's own bounds, so the menu drops from this button
+            .on_prepaint(move |bounds, _, _| capture.set(Some(bounds)))
             .child(
                 div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(tag_label),
-            )
-            .child(icon(
-                "icons/icon-chevron-down.svg",
-                px(theme::icon_tiny()),
-                theme::text_muted(),
-            ));
+                    .id("tag-button")
+                    .debug_selector(|| "tag-button".into())
+                    .a11y_button(format!("Tag: {tag_label}"))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .hover(|s| s.bg(theme::raised()))
+                    // as the Sort button: a press toggles instead of close-then-reopen
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tag_menu_open = !this.tag_menu_open;
+                        this.sort_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child("Tag:")
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(tag_label),
+                    )
+                    .child(icon(
+                        "icons/icon-chevron-down.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    )),
+            );
         self.tag_counts = tag_counts;
 
         let store_refresh = self.store.clone();
@@ -1498,37 +1519,44 @@ impl ReposPage {
             ));
 
         let sort_mode = self.store.read(cx).sort_mode;
+        let capture = self.sort_trigger.clone();
         let sort_button = div()
-            .id("sort-button")
-            .debug_selector(|| "sort-button".into())
-            .a11y_button(format!("Sort: {}", sort_label(sort_mode)))
-            .cursor_pointer()
             .flex_shrink_0()
-            .h(px(26.))
-            .px_2()
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(theme::font_meta()))
-            .text_color(theme::text_dim())
-            .hover(|s| s.bg(theme::raised()))
-            // keep the window's outside-click dismissal from seeing this
-            // press: it must toggle, not close-then-reopen
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_menu(cx)))
-            .child("Sort:")
+            // the trigger's own bounds, so the menu drops from this button
+            .on_prepaint(move |bounds, _, _| capture.set(Some(bounds)))
             .child(
                 div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(sort_label(sort_mode)),
-            )
-            .child(icon(
-                "icons/icon-chevron-down.svg",
-                px(theme::icon_tiny()),
-                theme::text_muted(),
-            ));
+                    .id("sort-button")
+                    .debug_selector(|| "sort-button".into())
+                    .a11y_button(format!("Sort: {}", sort_label(sort_mode)))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .hover(|s| s.bg(theme::raised()))
+                    // keep the window's outside-click dismissal from seeing this
+                    // press: it must toggle, not close-then-reopen
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sort_menu(cx)))
+                    .child("Sort:")
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(sort_label(sort_mode)),
+                    )
+                    .child(icon(
+                        "icons/icon-chevron-down.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    )),
+            );
 
         let store_clear = self.store.clone();
         let tools = div()
@@ -1636,9 +1664,6 @@ impl ReposPage {
         let mut menu = div()
             .id("tag-menu")
             .debug_selector(|| "tag-menu".into())
-            .absolute()
-            .top(px(4.))
-            .left(px(16.))
             .w(px(220.))
             .max_h(px(320.))
             .overflow_y_scroll()
@@ -1646,7 +1671,7 @@ impl ReposPage {
             .rounded(px(8.))
             .border_1()
             .border_color(theme::line_strong())
-            .bg(theme::overlay())
+            .bg(theme::popup())
             .shadow_lg()
             .occlude()
             .flex()
@@ -1676,7 +1701,13 @@ impl ReposPage {
                 })),
             );
         }
-        Some(menu.into_any_element())
+        let page = cx.entity();
+        Some(crate::ui::pull_request::menu_layer(
+            "tag-menu-catcher",
+            menu,
+            &self.tag_trigger,
+            move |_, _, cx| page.update(cx, |this, cx| this.close_popups(cx)),
+        ))
     }
 
     fn render_sort_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -1694,15 +1725,12 @@ impl ReposPage {
         let mut menu = div()
             .id("sort-menu")
             .debug_selector(|| "sort-menu".into())
-            .absolute()
-            .top(px(4.))
-            .right(px(16.))
             .w(px(200.))
             .p(px(4.))
             .rounded(px(8.))
             .border_1()
             .border_color(theme::line_strong())
-            .bg(theme::overlay())
+            .bg(theme::popup())
             .shadow_lg()
             // presses inside must not reach the rows under it, or the
             // window's outside-click dismissal before the row's click lands
@@ -1747,7 +1775,13 @@ impl ReposPage {
                     .when(active, |row| row.child(sort_arrow(ascending))),
             );
         }
-        Some(menu.into_any_element())
+        let page = cx.entity();
+        Some(crate::ui::pull_request::menu_layer(
+            "sort-menu-catcher",
+            menu,
+            &self.sort_trigger,
+            move |_, _, cx| page.update(cx, |this, cx| this.close_popups(cx)),
+        ))
     }
 }
 

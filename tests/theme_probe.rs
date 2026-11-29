@@ -17,7 +17,7 @@ fn palette_survives_the_mode_flip(cx: &mut TestAppContext) {
         assert_eq!(t.background, gpui::Hsla::from(theme::background()));
         assert_eq!(t.popover, gpui::Hsla::from(theme::popup()));
         assert_eq!(t.primary, gpui::Hsla::from(theme::accent()));
-        assert_eq!(t.link, gpui::Hsla::from(theme::blue_bright()));
+        assert_eq!(t.link, gpui::Hsla::from(theme::accent_ink()));
     });
 
     // Gray is a full palette, not a surface-only swap: the steel accent moves

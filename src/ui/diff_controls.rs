@@ -187,7 +187,7 @@ pub fn status_color(code: &str) -> gpui::Rgba {
     match code {
         "A" => theme::SUCCESS_BRIGHT,
         "D" => theme::DANGER,
-        "R" => theme::blue_bright(),
+        "R" => theme::accent_ink(),
         _ => theme::AMBER_BRIGHT,
     }
 }

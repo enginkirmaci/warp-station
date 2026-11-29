@@ -29,10 +29,13 @@ display-free.
 - `src/net.rs` — the net thread: its own tokio runtime and two async channels,
   commands in and `UiEvent` out.
 - `src/ui/` — the window, rail, list, detail tabs, settings, dialogs, tools
-  and the notes/pomodoro/SnapIt surfaces (`window.rs`, `repos.rs`,
-  `repos_list.rs`, `changes.rs`, `pull_request.rs`, `azure_tab.rs`,
-  `file_tree.rs`, `resize.rs`, `settings.rs`, `dialogs.rs`, `pomodoro.rs`,
-  `windows_tools.rs`, …).
+  and the notes/pomodoro/SnapIt surfaces. The module list is `mod.rs`'s:
+  `azure_pull`, `azure_tab`, `changes`, `clipboard_password`, `detail`,
+  `dialogs`, `diff_controls`, `file_tree`, `flow_strip`, `formatters`,
+  `issue_detail`, `launchers`, `markdown`, `merge`, `new_pull`, `nuget`,
+  `overview`, `pomodoro`, `pr_issues`, `pull_request`, `readme`, `repos`,
+  `repos_list`, `resize`, `settings`, `summary`, `window`, `windows_tools`,
+  `worktrees`.
 - `src/ipc.rs` — the single-instance door (`focus` only).
 - `src/theme.rs`, `assets.rs`, `logging.rs`, `notices.rs`, `shortcuts.rs`.
 - `crates/warp-station-core/src/` — `git/`, `activity.rs`, `azure.rs`,

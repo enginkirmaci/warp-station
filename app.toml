@@ -1,6 +1,11 @@
 # Build and packaging facts read by the app's own build and release tooling.
 [app]
 package = "warp-station"
+# Hyphenated on purpose: the freedesktop icon name, the desktop entry's
+# `Icon=` and `StartupWMClass`, and this app's `app_id` are one name. The other
+# apps' prefixes are single words because their binary stems are (`warpagent`),
+# but a hyphen is legal in an icon-theme name and matching the id beats matching
+# the neighbours' spelling.
 icon_prefix = "warp-station"
 scalable_svg = "assets/icons/logo.svg"
 notes = """

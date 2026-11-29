@@ -1225,7 +1225,16 @@ impl Render for ChangesView {
                 self.request_change_patch(&path, staged, cx);
             }
         }
-        let file_groups = self.groups_cache.as_ref().expect("groups cached").1.clone();
+        // the branch above caches the groups every frame; a missing cache can
+        // only mean there is nothing to list, which is the clean state's job
+        let Some(file_groups) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(clean_state(&self.store, cx));
+        };
         let groups = &file_groups.groups;
         self.ensure_file_selected(groups, cx);
         self.ensure_commit_file_selected(cx);
@@ -3693,11 +3702,11 @@ impl ChangesView {
                     .items_center()
                     .gap_1()
                     .text_size(px(theme::font_body()))
-                    .text_color(theme::blue_bright())
+                    .text_color(theme::accent_ink())
                     .child(icon(
                         "icons/icon-wand.svg",
                         px(theme::icon_small()),
-                        theme::blue_bright(),
+                        theme::accent_ink(),
                     ))
                     .child("working…")
                     // the one run can hang on a dead harness; never leave the
@@ -4280,7 +4289,7 @@ fn history_row_element(
                                 .text_size(px(theme::font_meta()))
                                 .font_family(gpui::SharedString::from(theme::code_font()))
                                 .text_color(theme::text_faint())
-                                .hover(|s| s.text_color(theme::blue_bright()))
+                                .hover(|s| s.text_color(theme::accent_ink()))
                                 .on_click({
                                     let full = row.hash.clone();
                                     let short = row.short_hash.clone();
@@ -4688,13 +4697,13 @@ fn row_action_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_color(theme::blue_bright())
+        .text_color(theme::accent_ink())
         .hover(|s| s.bg(theme::tint(theme::accent())))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             store.update(cx, |s, cx| s.run_git(action.clone(), cx));
         })
-        .child(icon(glyph, px(theme::icon_tiny()), theme::blue_bright()))
+        .child(icon(glyph, px(theme::icon_tiny()), theme::accent_ink()))
 }
 
 /// A folder row's stage or unstage verb: one git process for the whole
@@ -4722,7 +4731,7 @@ fn folder_staging_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_color(theme::blue_bright())
+        .text_color(theme::accent_ink())
         .hover(|s| s.bg(theme::tint(theme::accent())))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
@@ -4744,7 +4753,7 @@ fn folder_staging_button(
                 "icons/icon-plus.svg"
             },
             px(theme::icon_tiny()),
-            theme::blue_bright(),
+            theme::accent_ink(),
         ));
     crate::ui::with_tooltip(button, show_tooltips, name).into_any_element()
 }
@@ -4924,7 +4933,7 @@ fn build_branch_picker(
                             selected: Selection::default(),
                             footer: None,
                             fonts: theme::active_tokens(),
-                            accent: theme::blue_bright(),
+                            accent: theme::accent_ink(),
                             show_tooltips: false,
                             refreshing: false,
                         },
@@ -5009,7 +5018,7 @@ fn branch_data(
             },
             footer: None,
             fonts: theme::active_tokens(),
-            accent: theme::blue_bright(),
+            accent: theme::accent_ink(),
             show_tooltips,
             refreshing: false,
         };
@@ -5075,7 +5084,7 @@ fn branch_data(
             cx,
         )),
         fonts: theme::active_tokens(),
-        accent: theme::blue_bright(),
+        accent: theme::accent_ink(),
         show_tooltips,
         refreshing: false,
     }
@@ -5108,7 +5117,7 @@ fn new_branch_footer(
         .px_2()
         .py_1()
         .text_size(px(theme::font_body()))
-        .text_color(theme::blue_bright())
+        .text_color(theme::accent_ink())
         .hover(|s| s.bg(theme::hover_bg()))
         .on_click(move |_, window, cx| {
             // the form always opens seeded with the repo's prefix and

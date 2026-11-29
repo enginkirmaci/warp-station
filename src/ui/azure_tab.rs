@@ -565,7 +565,12 @@ impl AzureView {
                     .on_click(move |_, _, cx| {
                         target.update(cx, |s, cx| s.open_run(row_run.clone(), cx));
                     })
-                    .child(run_glyph_element(ix, glyph, color))
+                    .child(run_glyph_element(
+                        &format!("pipeline-{ix}"),
+                        &title,
+                        glyph,
+                        color,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -888,15 +893,25 @@ fn run_glyph(run: &ActivityRun) -> (&'static str, Rgba) {
     }
 }
 
-fn run_glyph_element(ix: usize, glyph: &'static str, color: Rgba) -> AnyElement {
+/// A run row's state glyph. A running one spins inside a `Status` node that
+/// names it, as the step row does: motion alone is not a label, and a bare
+/// spinner left assistive tech with nothing to read.
+fn run_glyph_element(id: &str, name: &str, glyph: &'static str, color: Rgba) -> AnyElement {
     if glyph == "icons/icon-spinner.svg" {
-        return motion::spinner(
-            SharedString::from(format!("pipeline-spin-{ix}")),
-            "icons/icon-spinner.svg",
-            px(theme::icon_medium()),
-            color,
-        )
-        .into_any_element();
+        return div()
+            .id(SharedString::from(format!("{id}-status")))
+            .role(gpui::Role::Status)
+            .aria_label(format!("Running {name}"))
+            .tooltip(crate::ui::tooltip_text(format!("Running {name}")))
+            .flex()
+            .items_center()
+            .child(motion::spinner(
+                SharedString::from(format!("{id}-spinner")),
+                "icons/icon-spinner.svg",
+                px(theme::icon_medium()),
+                color,
+            ))
+            .into_any_element();
     }
     icon(glyph, px(theme::icon_medium()), color).into_any_element()
 }
