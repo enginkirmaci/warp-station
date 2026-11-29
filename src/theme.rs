@@ -29,6 +29,13 @@ pub fn apply_kit_theme(cx: &mut gpui::App) {
 /// Custom titlebar height (window buttons + search field live here).
 pub const TITLEBAR_H: f32 = warpui_kit_core::shell::TITLE_BAR_HEIGHT;
 
+/// The mark that opens an empty page — a README that does not exist yet. At 30
+/// it reads as the page's illustration rather than as a label glyph, which is
+/// why it is bigger than any icon step. It is a named layout constant, not
+/// `icon_large() + 10.`: arithmetic on a ladder step drifts with the text
+/// factor, and a constant keeps the one deliberate size out of the steps.
+pub const EMPTY_MARK_ICON: f32 = 30.;
+
 // ---- the live palette ------------------------------------------------------
 // Every surface comes through here, so switching the palette in one settings
 // page moves all of them. These were constants; they are functions now for

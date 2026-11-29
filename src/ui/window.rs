@@ -739,7 +739,7 @@ impl MainWindow {
                             })
                             .child(icon(
                                 "icons/icon-close.svg",
-                                px(theme::icon_small() - 4.),
+                                px(theme::active_tokens().icon_nano),
                                 theme::text_faint(),
                             )),
                     ),
@@ -1149,7 +1149,7 @@ impl MainWindow {
                     })
                     .child(icon(
                         "icons/icon-close.svg",
-                        px(theme::icon_small() - 4.),
+                        px(theme::active_tokens().icon_nano),
                         theme::text_faint(),
                     )),
             );
@@ -1745,6 +1745,11 @@ fn title_icon(
 
 impl MainWindow {
     fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // the platform's flag is not enough on Wayland — see the kit helper
+        let maximized = shell::is_window_maximized(window, cx);
+        // a floating Wayland surface has no maximize state, so the control is
+        // not drawn where it could not act — see the kit helper
+        let zoom_available = shell::zoom_control_available(window);
         let settings = self.store.read(cx).settings();
         let show_tooltips = settings.general.show_tooltips;
         // the toggle's glyph and verb follow the pane: an open list offers
@@ -1899,23 +1904,22 @@ impl MainWindow {
                         show_tooltips,
                         |_, window, _| window.minimize_window(),
                     ))
-                    .child(window_button_glyph(
-                        "zoom",
-                        theme::hover_bg().into(),
-                        if window.is_maximized() {
-                            "Restore"
-                        } else {
-                            "Maximize"
-                        },
-                        show_tooltips,
-                        cx.listener(|_, _, window, cx| {
-                            window.zoom_window();
-                            // the compositor toggles asynchronously — nudge a
-                            // re-render so the maximize/restore glyph keeps up
-                            cx.notify();
-                        }),
-                        shell::zoom_glyph(window.is_maximized(), theme::text_muted()),
-                    ))
+                    .when(zoom_available, |bar| {
+                        bar.child(window_button_glyph(
+                            "zoom",
+                            theme::hover_bg().into(),
+                            shell::zoom_label(maximized),
+                            show_tooltips,
+                            cx.listener(|_, _, window, cx| {
+                                window.zoom_window();
+                                // the compositor toggles asynchronously —
+                                // nudge a re-render so the maximize/restore
+                                // glyph keeps up
+                                cx.notify();
+                            }),
+                            shell::zoom_glyph(maximized, theme::text_muted()),
+                        ))
+                    })
                     .child(window_button(
                         "close-window",
                         "icons/icon-window-close.svg",

@@ -585,10 +585,13 @@ impl SettingsPage {
         let scan_folders =
             merge_scan_folder_edits(&self.scan_folders_seed, &live_roots, &edited_roots);
         let excluded = Self::lines(&self.excluded_folders, cx);
+        // the one depth the list scan and the Add-Repositories dialog share;
+        // clamped here so a typed 40 cannot make every refresh walk a tree
         let max_scan_depth = Self::value(&self.max_scan_depth, cx)
             .trim()
             .parse::<i32>()
-            .unwrap_or(3);
+            .unwrap_or(3)
+            .clamp(1, warp_station_core::scan::MAX_SCAN_DEPTH);
         let auto_refresh_on_focus = self.auto_refresh_on_focus;
         let auto_refresh_minutes = Self::value(&self.auto_refresh_minutes, cx)
             .trim()

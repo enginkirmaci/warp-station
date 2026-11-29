@@ -910,7 +910,9 @@ impl Store {
     /// The repository page's Refresh button: one local scan of the configured
     /// listing roots plus the eager GitHub/Azure set, so the list, its status
     /// badges and the activity counts all refresh without running a
-    /// `git fetch`.
+    /// `git fetch`. The selected repository's worktrees re-read with it, like
+    /// the automatic pass does: the listing follows the repository, not the tab
+    /// on screen, so a hidden Worktrees tab is fresh when it is opened.
     /// The eager set (favorites + the selected repo) re-asks even when its
     /// snapshots are still inside [ACTIVITY_TTL]: an explicit ask outranks
     /// the clock. A press that lands while a scan is already in flight is
@@ -919,8 +921,9 @@ impl Store {
         self.refresh_inner(cx, true);
     }
 
-    /// The refresh body: one local scan and the eager activity set.
-    /// `force_activity` re-asks the eager set even inside its TTL.
+    /// The refresh body: one local scan, the selected repository's worktree
+    /// listing and the eager activity set. `force_activity` re-asks the eager
+    /// set even inside its TTL.
     fn refresh_inner(&mut self, cx: &mut Context<Self>, force_activity: bool) {
         if self.scanning {
             // the local half is already on its way: remember this press so
@@ -931,6 +934,9 @@ impl Store {
         }
         let settings = self.settings();
         self.kick_scan(&settings);
+        if let Some(folder) = self.selected_repo.clone() {
+            self.kick_worktrees(&folder);
+        }
         self.kick_eager_activity(force_activity);
         cx.notify();
     }
@@ -3309,6 +3315,9 @@ impl Store {
         }
         self.update_settings(|s| s.repos.collapsed_groups = self.collapsed_groups.clone());
         self.reproject();
+        // a collapse can take the selected row off the rail; the detail pane
+        // follows the list like it does after every other filter
+        self.ensure_row_selected(cx);
         cx.notify();
     }
 
@@ -3321,6 +3330,9 @@ impl Store {
             Some(key.to_string())
         };
         self.reproject();
+        // soloing another group hides the selected row; the reconcile moves
+        // the selection (and the detail) to a row the rail still draws
+        self.ensure_row_selected(cx);
         cx.notify();
     }
 
@@ -6078,25 +6090,23 @@ impl Store {
         cx.notify();
     }
 
-    /// Whether the strip carries the Worktrees tab. It has nothing to draw
-    /// until the selected repository has a linked checkout, so only a settled
-    /// listing with a row — or a failed one, whose card the page owns — earns
-    /// the tab. A reload is not part of the question: hiding the tab while a
-    /// new answer is in flight would pull it from under the cursor.
+    /// Whether the strip carries the Worktrees tab. Every selected repository
+    /// gets it, settled or not: the page's empty state is what teaches the
+    /// worktree toggle, and it could not teach anything while the tab waited
+    /// for a row (the same mistake Pipelines had). A reload or a first read
+    /// being in flight is not part of the question either — hiding the tab
+    /// while a new answer is on its way would pull it from under the cursor.
     pub fn worktrees_tab_shown(&self) -> bool {
-        let Some(folder) = self.selected_repo.as_deref() else {
-            return false;
-        };
-        self.worktree_load(folder)
-            .is_some_and(|load| !load.rows.is_empty() || load.error.is_some())
+        self.selected_repo.is_some()
     }
 
     /// The detail tabs these settings allow. Pull requests and Issues list both
     /// platforms' rows, so either integration keeps them: a repository on
     /// Azure alone still gets the tab its open pull requests land in. Worktrees
-    /// has nothing to draw until a linked checkout exists, so it waits for the
-    /// settled listing; Pipelines stays for every repository — one with no
-    /// runs gets the tab and its empty state.
+    /// stays for every selected repository — a repository with no linked
+    /// checkout gets the tab and its empty state, as Pipelines does — and is
+    /// only absent while no repository is selected, when there is nothing to
+    /// list.
     pub fn detail_tabs(&self) -> Vec<WorkspaceTab> {
         let settings = self.settings();
         let platforms = settings.repos.enable_github || settings.repos.enable_azure_devops;
@@ -7834,12 +7844,12 @@ mod tests {
         let _ = std::fs::remove_file(&scratch);
     }
 
-    /// Worktrees follows the selected repository's settled listing: no
-    /// selection or no answer hides it, an empty settled answer keeps it
-    /// hidden, and a row or an error brings it back. A reload — `loading` with
-    /// rows on screen — leaves the tab where it is.
+    /// Worktrees is Pipelines' rule: every selected repository gets the tab,
+    /// because the page's empty state is what teaches the worktree toggle.
+    /// Only no selection at all leaves it out — there is nothing to list, and
+    /// the pane's own empty state is the page then.
     #[test]
-    fn worktrees_tab_follows_the_settled_listing() {
+    fn worktrees_tab_follows_the_selection_not_the_listing() {
         let (tx, _rx) = async_channel::unbounded();
         let scratch = std::env::temp_dir().join(format!(
             "warp-station-worktrees-tab-{}.json",
@@ -7854,7 +7864,7 @@ mod tests {
 
         assert!(
             !store.worktrees_tab_shown(),
-            "no selected repository has no listing"
+            "no selected repository has nothing to list"
         );
         assert_eq!(
             store.detail_tabs(),
@@ -7867,10 +7877,16 @@ mod tests {
             "the other tabs stay with both platforms off"
         );
 
+        // a selection earns the tab before any listing exists: the empty
+        // state is the page, and it is what points at the worktree toggle
         store.selected_repo = Some("/probe/repo".into());
         assert!(
-            !store.worktrees_tab_shown(),
-            "a selection with no answer yet has nothing to list"
+            store.worktrees_tab_shown(),
+            "a selected repository gets the tab before its listing settles"
+        );
+        assert!(
+            store.detail_tabs().contains(&WorkspaceTab::Worktrees),
+            "the strip carries the tab for an unsettled listing"
         );
 
         store.worktrees.insert(
@@ -7881,8 +7897,20 @@ mod tests {
             },
         );
         assert!(
-            !store.worktrees_tab_shown(),
-            "an empty listing still in flight is not a settled answer"
+            store.worktrees_tab_shown(),
+            "a first read in flight keeps the tab: its empty state is safe to draw"
+        );
+
+        store
+            .worktrees
+            .insert("/probe/repo".into(), WorktreeLoad::default());
+        assert!(
+            store.worktrees_tab_shown(),
+            "a settled empty answer keeps the tab and its instruction card"
+        );
+        assert!(
+            store.detail_tabs().contains(&WorkspaceTab::Worktrees),
+            "an empty listing still earns the tab"
         );
 
         store.worktrees.insert(
@@ -7903,29 +7931,11 @@ mod tests {
             store.worktrees_tab_shown(),
             "a reload keeps the tab of a listing that already has a row"
         );
-        assert!(
-            store.detail_tabs().contains(&WorkspaceTab::Worktrees),
-            "the strip carries the tab the listing earns"
-        );
 
-        store.worktrees.insert(
-            "/probe/repo".into(),
-            WorktreeLoad {
-                error: Some("git worktree list failed".into()),
-                ..WorktreeLoad::default()
-            },
-        );
-        assert!(
-            store.worktrees_tab_shown(),
-            "a failed listing keeps the tab: its error card is the page"
-        );
-
-        store
-            .worktrees
-            .insert("/probe/repo".into(), WorktreeLoad::default());
+        store.selected_repo = None;
         assert!(
             !store.worktrees_tab_shown(),
-            "a settled empty answer hides the tab again"
+            "with no repository selected there is nothing to list"
         );
 
         let _ = std::fs::remove_file(&scratch);

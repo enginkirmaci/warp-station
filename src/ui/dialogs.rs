@@ -561,10 +561,11 @@ impl AddRepoDialog {
                 "depth-up",
                 "Increase scan depth",
                 "icons/icon-plus.svg",
-                self.depth < 8,
+                self.depth < warp_station_core::scan::MAX_SCAN_DEPTH,
                 cx.listener(|this: &mut ReposPage, _, _, cx| {
                     if let Some(Dialog::AddRepo(dialog)) = &mut this.dialog {
-                        dialog.depth = (dialog.depth + 1).min(8);
+                        dialog.depth =
+                            (dialog.depth + 1).min(warp_station_core::scan::MAX_SCAN_DEPTH);
                         cx.notify();
                     }
                 }),

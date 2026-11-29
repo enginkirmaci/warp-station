@@ -24,10 +24,11 @@ pub enum MergeActionKind {
 }
 
 pub enum NetCommand {
-    /// The listing scan: direct children of each scan root. It reports what
-    /// the filesystem shows only; the store merges it into the live list
-    /// when it settles, so status and activity that landed in the meantime
-    /// are never rolled back.
+    /// The listing scan: the configured `max_scan_depth` levels below each
+    /// scan root, so the setting the Settings page writes is the walk the list
+    /// takes. It reports what the filesystem shows only; the store merges it
+    /// into the live list when it settles, so status and activity that landed
+    /// in the meantime are never rolled back.
     Scan {
         settings: ReposSettings,
     },
@@ -1582,9 +1583,18 @@ async fn background_loop(
     while let Ok(cmd) = rx.recv().await {
         match cmd {
             NetCommand::Scan { settings } => {
-                let scanned = tokio::task::spawn_blocking(move || scan::scan(&settings, None))
-                    .await
-                    .unwrap_or_default();
+                // The listing scan honours the configured depth, like the
+                // Add-Repositories dialog does: "Max scan depth" is the one
+                // setting that says how far a walk goes, and a nested
+                // checkout under a scan root was invisible to every scan but
+                // the dialog's. The walk is bounded and depth-limited, so the
+                // deepest configured value still costs one stat per directory
+                // below the roots, not a whole-tree traversal.
+                let depth = settings.max_scan_depth.max(1);
+                let scanned =
+                    tokio::task::spawn_blocking(move || scan::scan(&settings, Some(depth)))
+                        .await
+                        .unwrap_or_default();
                 let _ = evt_tx.send_blocking(UiEvent::ScanSettled {
                     scanned: scanned.repos,
                 });

@@ -206,6 +206,117 @@ fn opening_the_editor_claims_the_detail(cx: &mut TestAppContext) {
     );
 }
 
+/// The Result is seeded off the render thread: the page asks for the worktree
+/// file once per selected file, the answer lands as the pane, and a second draw
+/// does not read again. A clean buffer follows the file when it changes on
+/// disk, while a dirty one only says so and keeps the edits.
+#[gpui_kit::gpui::test]
+fn the_result_seeds_and_reloads_off_the_render_thread(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let folder = std::env::temp_dir().join(format!(
+        "warp-station-merge-probe-external-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("the fixture directory creates");
+    let worktree = folder.join("a.txt");
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\nfeature\n>>>>>>> feature\n",
+    )
+    .expect("the fixture file writes");
+    let folder_text = folder.to_string_lossy().to_string();
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service("external")));
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        store
+            .merge_ops
+            .insert(folder_text.clone(), MergeOperation::Merge);
+        store.selected_repo = Some(folder_text.clone());
+        store.merge = Some(session());
+        store.merge_loaded_for = Some(folder_text.clone());
+        store.merge_generation = 1;
+        cx.notify();
+    });
+
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    // the seed read is a task, not a call inside draw: the pane appears with
+    // its answer, and the pick boxes are the pane
+    assert!(
+        cx.debug_bounds("merge-pick-0-theirs-0").is_some(),
+        "the background seed lands the Result pane"
+    );
+
+    // a draw of the same file does not re-seed: the pick the user took stays
+    click(cx, "merge-pick-0-theirs-0");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("merge-pick-0-theirs-0").is_some(),
+        "a redraw keeps the composed buffer instead of seeding it again"
+    );
+    click(cx, "merge-save");
+    assert_eq!(
+        std::fs::read_to_string(&worktree).expect("the result writes"),
+        "main\nfeature\n",
+        "the composed picks were saved, not a freshly seeded default"
+    );
+
+    // the file changes under a clean buffer: the check reloads it
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\nother\n>>>>>>> feature\n",
+    )
+    .expect("the file changes on disk");
+    // the check runs at most once a second, and its clock is wall time; a
+    // second of real waiting is what a person sees between two frames
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // the frame that starts the check, then the frame its answer lands for
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "merge-pick-0-theirs-0");
+    click(cx, "merge-save");
+    assert_eq!(
+        std::fs::read_to_string(&worktree).expect("the result writes"),
+        "main\nother\n",
+        "a clean buffer took the file the worktree now has"
+    );
+
+    // a dirty buffer is only flagged: the edits stay and the file is not read
+    // over them
+    click(cx, "merge-pick-0-ours-0");
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\ntheirs-again\n>>>>>>> feature\n",
+    )
+    .expect("the file changes again");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // one frame starts the check, the next lands its answer: the check is a
+    // task, not a call inside draw
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("merge-external").is_some(),
+        "a dirty buffer says the file changed instead of reloading it"
+    );
+    // saving writes the buffer the user still has, not the file it was going
+    // to be replaced with
+    click(cx, "merge-save");
+    let saved = std::fs::read_to_string(&worktree).expect("the result writes");
+    assert!(
+        !saved.contains("theirs-again"),
+        "the unsaved buffer was not replaced by the changed file: {saved:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 fn draw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));

@@ -337,10 +337,10 @@ fn the_worktrees_tab_draws_its_rows(cx: &mut gpui::TestAppContext) {
     );
 }
 
-/// An empty settled listing leaves the tab out of the strip: Overview is the
-/// page, and the Worktrees page is not drawn at all.
+/// An empty settled listing keeps the tab and draws its empty state: the
+/// instruction card is the page, and it is what teaches the worktree toggle.
 #[gpui_kit::gpui::test]
-fn an_empty_worktree_listing_hides_the_tab(cx: &mut gpui::TestAppContext) {
+fn an_empty_worktree_listing_shows_the_tab_and_its_empty_state(cx: &mut gpui::TestAppContext) {
     scratch_home();
     cx.update(gpui_kit::init);
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -359,6 +359,18 @@ fn an_empty_worktree_listing_hides_the_tab(cx: &mut gpui::TestAppContext) {
         );
         store
     });
+    // opening the tab re-reads the listing; its answer is the empty one the
+    // settled state draws
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(Vec::new()),
+            },
+            cx,
+        );
+    });
 
     let (_window, cx) = cx.add_window_view(|window, cx| {
         warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
@@ -368,32 +380,113 @@ fn an_empty_worktree_listing_hides_the_tab(cx: &mut gpui::TestAppContext) {
 
     store.read_with(cx, |store, _| {
         assert!(
-            !store.detail_tabs().contains(&WorkspaceTab::Worktrees),
-            "an empty listing earns no Worktrees tab"
+            store.detail_tabs().contains(&WorkspaceTab::Worktrees),
+            "an empty listing still earns the Worktrees tab"
         );
         assert_eq!(
             store.active_detail_tab(),
-            WorkspaceTab::Overview,
-            "the pane falls back to Overview with no Worktrees tab"
+            WorkspaceTab::Worktrees,
+            "the pane keeps the tab it was left on"
         );
     });
     assert!(
-        cx.debug_bounds("detail-tab-worktrees").is_none(),
-        "the strip carries no Worktrees tab"
+        cx.debug_bounds("detail-tab-worktrees").is_some(),
+        "the strip carries the Worktrees tab at zero rows"
     );
     assert!(
-        cx.debug_bounds("detail-tab-overview-panel").is_some(),
-        "Overview is the page the strip selects"
+        cx.debug_bounds("worktrees-page").is_some(),
+        "the empty page draws"
     );
     assert!(
-        cx.debug_bounds("worktrees-page").is_none(),
-        "the empty worktrees page is not drawn"
+        cx.debug_bounds("worktrees-empty").is_some(),
+        "the instruction card that teaches the worktree toggle is reachable"
+    );
+    assert!(
+        cx.debug_bounds("worktree-row").is_none(),
+        "an empty listing draws no row"
     );
 }
 
-/// A reload does not pull the tab from under the cursor: `loading` is not part
-/// of the strip's predicate, so a drawn tab stays until the next answer
-/// settles.
+/// The toolbar Refresh re-reads the selected repository's worktrees, so an
+/// empty listing does not stay empty until a tab click or a focus change: the
+/// press shows the tab, and the answer lands on its empty state.
+#[gpui_kit::gpui::test]
+fn refresh_on_an_empty_listing_shows_the_tab_and_the_empty_state(cx: &mut gpui::TestAppContext) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        // the activity passes stay out of this probe: only the scan and the
+        // worktree read are its subject
+        store.update_settings(|settings| {
+            settings.repos.enable_github = false;
+            settings.repos.enable_azure_devops = false;
+        });
+        store.replace_repos(vec![entry("repo", "/probe/repo")]);
+        store.select_repo("/probe/repo", cx);
+        // the constructor's startup scan is not this probe's subject; a press
+        // while it runs would be remembered instead of going out here
+        store.scanning = false;
+        store
+    });
+
+    // the selection's own ask settles empty, so the tab is drawn from a
+    // settled listing before the press
+    store.update(cx, |store, cx| {
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(Vec::new()),
+            },
+            cx,
+        );
+    });
+    while net_rx.try_recv().is_ok() {}
+
+    store.update(cx, |store, cx| store.refresh(cx));
+    let mut commands = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        commands.push(command);
+    }
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            NetCommand::Worktrees { folder } if folder == Path::new("/probe/repo")
+        )),
+        "the toolbar Refresh asks for the worktrees again"
+    );
+
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(Vec::new()),
+            },
+            cx,
+        );
+    });
+    let (_window, cx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("detail-tab-worktrees").is_some(),
+        "the refreshed empty listing still carries the tab"
+    );
+    assert!(
+        cx.debug_bounds("worktrees-empty").is_some(),
+        "the empty state is the page the refreshed tab draws"
+    );
+}
+
+/// A reload does not pull the tab from under the cursor: the strip's predicate
+/// follows the selection, so a drawn tab stays while a new answer is in
+/// flight.
 #[gpui_kit::gpui::test]
 fn a_reload_keeps_a_drawn_worktrees_tab(cx: &mut gpui::TestAppContext) {
     scratch_home();
@@ -431,7 +524,7 @@ fn a_reload_keeps_a_drawn_worktrees_tab(cx: &mut gpui::TestAppContext) {
     store.read_with(cx, |store, _| {
         assert!(
             store.worktrees_tab_shown(),
-            "the row already on screen keeps the tab"
+            "the selection keeps the tab while its listing reloads"
         );
         assert!(
             store.detail_tabs().contains(&WorkspaceTab::Worktrees),
@@ -448,10 +541,13 @@ fn a_reload_keeps_a_drawn_worktrees_tab(cx: &mut gpui::TestAppContext) {
     );
 }
 
-/// A failed listing earns the tab so its error card is reachable; the empty
-/// answer that follows hides the tab and returns the pane to Overview.
+/// A failed listing draws its error card in the tab, and the empty answer that
+/// follows keeps the tab and swaps in the empty state — the tab never leaves
+/// while a repository is selected.
 #[gpui_kit::gpui::test]
-fn a_listing_error_keeps_the_tab_until_an_empty_answer(cx: &mut gpui::TestAppContext) {
+fn a_listing_error_draws_its_card_and_the_empty_answer_keeps_the_tab(
+    cx: &mut gpui::TestAppContext,
+) {
     scratch_home();
     cx.update(gpui_kit::init);
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -499,19 +595,24 @@ fn a_listing_error_keeps_the_tab_until_an_empty_answer(cx: &mut gpui::TestAppCon
     cx.update(|window, cx| drop(window.draw(cx)));
 
     assert!(
-        cx.debug_bounds("detail-tab-worktrees").is_none(),
-        "the empty answer hides the tab"
+        cx.debug_bounds("detail-tab-worktrees").is_some(),
+        "the empty answer keeps the tab"
     );
     assert!(
-        cx.debug_bounds("detail-tab-overview-panel").is_some(),
-        "the pane returns to Overview"
+        cx.debug_bounds("worktrees-error").is_none(),
+        "the settled answer replaces the error card"
+    );
+    assert!(
+        cx.debug_bounds("worktrees-empty").is_some(),
+        "the empty state takes the error card's place"
     );
 }
 
-/// Restoring a Worktrees resting tab with nothing to list shows Overview, not
-/// the empty page: the request stays, but the strip has no tab to select.
+/// A restored Worktrees resting tab draws the tab and its empty state when the
+/// listing has no rows: the request survives a restart, and the page it lands
+/// on is the one that teaches the toggle.
 #[gpui_kit::gpui::test]
-fn a_restored_worktrees_tab_draws_overview(cx: &mut gpui::TestAppContext) {
+fn a_restored_worktrees_tab_draws_its_empty_state(cx: &mut gpui::TestAppContext) {
     scratch_home();
     cx.update(gpui_kit::init);
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -520,6 +621,10 @@ fn a_restored_worktrees_tab_draws_overview(cx: &mut gpui::TestAppContext) {
         store.group_by_root = false;
         store.replace_repos(vec![entry("repo", "/probe/repo")]);
         store.select_repo("/probe/repo", cx);
+        store
+    });
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
         store.on_net_event(
             UiEvent::WorktreesLoaded {
                 folder: "/probe/repo".into(),
@@ -527,8 +632,6 @@ fn a_restored_worktrees_tab_draws_overview(cx: &mut gpui::TestAppContext) {
             },
             cx,
         );
-        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
-        store
     });
 
     let (_window, cx) = cx.add_window_view(|window, cx| {
@@ -540,21 +643,21 @@ fn a_restored_worktrees_tab_draws_overview(cx: &mut gpui::TestAppContext) {
     store.read_with(cx, |store, _| {
         assert_eq!(
             store.active_detail_tab(),
-            WorkspaceTab::Overview,
-            "a hidden Worktrees tab falls back to Overview"
+            WorkspaceTab::Worktrees,
+            "the restored tab stays the tab on screen"
         );
     });
     assert!(
-        cx.debug_bounds("detail-tab-overview-panel").is_some(),
-        "Overview draws"
+        cx.debug_bounds("detail-tab-worktrees").is_some(),
+        "the strip carries the restored tab at zero rows"
     );
     assert!(
-        cx.debug_bounds("worktrees-page").is_none(),
-        "the page does not draw behind a tab the strip does not carry"
+        cx.debug_bounds("worktrees-page").is_some(),
+        "its empty page draws"
     );
     assert!(
-        cx.debug_bounds("detail-tab-worktrees").is_none(),
-        "the strip still carries no Worktrees tab"
+        cx.debug_bounds("worktrees-empty").is_some(),
+        "the empty state is reachable with nothing to list"
     );
 }
 

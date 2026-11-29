@@ -139,7 +139,7 @@ impl Render for ReadmeView {
                         }))
                         .child(icon(
                             "icons/icon-undo.svg",
-                            px(theme::icon_small() - 1.),
+                            px(theme::icon_small()),
                             theme::text_dim(),
                         ))
                         .child("Discard"),
@@ -188,7 +188,7 @@ impl Render for ReadmeView {
                         }))
                         .child(icon(
                             "icons/icon-save.svg",
-                            px(theme::icon_small() - 1.),
+                            px(theme::icon_small()),
                             theme::on_accent(),
                         ))
                         .child("Save README"),
@@ -238,7 +238,7 @@ impl Render for ReadmeView {
                         .text_color(theme::text_dim())
                         .child(icon(
                             "icons/icon-wand.svg",
-                            px(theme::icon_small() - 1.),
+                            px(theme::icon_small()),
                             theme::text_dim(),
                         ))
                         .child("queued")
@@ -290,7 +290,7 @@ impl Render for ReadmeView {
                         .py_8()
                         .child(icon(
                             "icons/icon-note.svg",
-                            px(theme::icon_large() + 10.),
+                            px(theme::EMPTY_MARK_ICON),
                             theme::text_faint(),
                         ))
                         .child(

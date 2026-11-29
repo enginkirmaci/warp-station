@@ -139,6 +139,13 @@ pub struct MergePage {
     /// The optional base column: the ancestor lines a diff3/zdiff3 marker
     /// style carried, beside the two sides.
     show_base: bool,
+    /// The file whose Result is being read on the background executor. The
+    /// read is a filesystem call, so it must not run inside `draw`: the page
+    /// asks once, keeps this key until the answer lands, and drops the answer
+    /// if the user picked a different file meanwhile.
+    seed_reading: Option<String>,
+    /// A stamp check is out; a second one does not start until it answers.
+    checking_external: bool,
 }
 
 struct ShownFile {
@@ -194,6 +201,8 @@ impl MergePage {
             panes_scroll: ScrollHandle::new(),
             last_panes_y: 0.,
             show_base: false,
+            seed_reading: None,
+            checking_external: false,
         }
     }
 
@@ -210,6 +219,9 @@ impl MergePage {
         self.selected = index;
         self.shown = None;
         self.result = None;
+        // a seed read for the previous file is stale now: its answer is
+        // dropped rather than landing on the file the user just picked
+        self.seed_reading = None;
         self.active_conflict = 0;
         // the new file starts at its own top, not at the old one's offset
         self.panes_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -384,6 +396,12 @@ impl MergePage {
     /// picks start on the Current side and the composed text follows them.
     /// The session's result lines are the fallback when the file cannot be
     /// read (it was deleted under us mid-merge).
+    ///
+    /// The read runs on the background executor: a whole-file `read_to_string`
+    /// inside `draw` holds the frame for as long as the disk takes, and the
+    /// other reads in this app never run there. The page asks once per file,
+    /// remembers the ask in `seed_reading`, and builds the pane from the
+    /// answer when it lands.
     fn ensure_result(
         &mut self,
         folder: &str,
@@ -392,6 +410,7 @@ impl MergePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // already seeded for this file, or its read is on its way: one ask
         if self
             .result
             .as_ref()
@@ -399,13 +418,55 @@ impl MergePage {
         {
             return;
         }
-        let base = std::fs::read_to_string(Path::new(folder).join(path)).unwrap_or_else(|_| {
-            let mut text = fallback.join("\n");
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text
-        });
+        if self.seed_reading.as_deref() == Some(path) {
+            return;
+        }
+        self.seed_reading = Some(path.to_string());
+        let read = Path::new(folder).join(path);
+        let folder_text = folder.to_string();
+        let path_text = path.to_string();
+        // the fallback is cloned into the task rather than borrowed: it comes
+        // from the session snapshot, which belongs to the UI thread
+        let fallback_lines = fallback.as_ref().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (base, stamp) = cx
+                .background_executor()
+                .spawn(async move {
+                    let base = std::fs::read_to_string(&read).unwrap_or_else(|_| {
+                        let mut text = fallback_lines.join("\n");
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text
+                    });
+                    (base, file_stamp(&read))
+                })
+                .await;
+            let _ = this.update_in(cx, |page, window, cx| {
+                // the user may have picked another file while the read ran;
+                // its own ask must win
+                if page.seed_reading.as_deref() != Some(path_text.as_str()) {
+                    return;
+                }
+                page.seed_reading = None;
+                page.seed_result(&folder_text, &path_text, base, stamp, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Builds the Result pane from a file read off the UI thread. The editor
+    /// is created here because it needs the window; everything the read
+    /// produced (the text and the file's stamp) is already in hand.
+    fn seed_result(
+        &mut self,
+        folder: &str,
+        path: &str,
+        base: String,
+        stamp: Option<std::time::SystemTime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let origin = buffer_conflicts(&base);
         let picks: Vec<BlockPick> = origin.iter().map(BlockPick::fresh).collect();
         let text = compose(&base, &origin, &picks);
@@ -440,36 +501,111 @@ impl MergePage {
             unresolved,
             decorations: Some(decorations),
             error: None,
-            stamp: file_stamp(&Path::new(folder).join(path)),
+            stamp,
             checked_at: std::time::Instant::now(),
             external: false,
         });
     }
 
     /// Follows the worktree: a changed file reloads itself while the buffer is
-    /// clean, and asks the user to Reload while it has unsaved edits. Checked
-    /// at most once a second, since render is the only clock the page has.
+    /// clean, and asks the user to Reload while it has unsaved edits. The
+    /// check runs off the render thread — a stat and, when the file moved, a
+    /// whole-file read — once a second while the page is drawn, and its answer
+    /// is applied here.
     fn check_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.result.as_mut() else {
             return;
         };
-        if pane.checked_at.elapsed() < std::time::Duration::from_secs(1) {
+        if self.checking_external || pane.checked_at.elapsed() < std::time::Duration::from_secs(1) {
             return;
         }
         pane.checked_at = std::time::Instant::now();
-        let path = Path::new(&pane.folder).join(&pane.path);
-        let Some(stamp) = file_stamp(&path) else {
-            return;
-        };
-        if Some(stamp) == pane.stamp {
+        // a dirty buffer is only flagged: there is nothing to read for it
+        if pane.dirty {
+            let path = Path::new(&pane.folder).join(&pane.path);
+            let known = pane.stamp;
+            let folder_text = pane.folder.clone();
+            let path_text = pane.path.clone();
+            self.checking_external = true;
+            cx.spawn_in(window, async move |this, cx| {
+                let stamp = cx
+                    .background_executor()
+                    .spawn(async move { file_stamp(&path) })
+                    .await;
+                let _ = this.update_in(cx, |page, _, cx| {
+                    page.checking_external = false;
+                    if stamp.is_some() && stamp != known {
+                        page.note_external(&folder_text, &path_text, cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
-        if pane.dirty {
+        let path = Path::new(&pane.folder).join(&pane.path);
+        let known = pane.stamp;
+        let folder_text = pane.folder.clone();
+        let path_text = pane.path.clone();
+        self.checking_external = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let (stamp, base) = cx
+                .background_executor()
+                .spawn(async move {
+                    let stamp = file_stamp(&path);
+                    // only a file that actually moved is read
+                    let base = match stamp {
+                        Some(stamp) if Some(stamp) != known => std::fs::read_to_string(&path).ok(),
+                        _ => None,
+                    };
+                    (stamp, base)
+                })
+                .await;
+            let _ = this.update_in(cx, |page, window, cx| {
+                page.checking_external = false;
+                let Some(pane) = page.result.as_mut() else {
+                    return;
+                };
+                // the answer belongs to the file the pane shows now
+                if pane.folder != folder_text || pane.path != path_text {
+                    return;
+                }
+                // no stamp (the file went away) or the same one: nothing moved
+                if stamp.is_none() || stamp == pane.stamp {
+                    return;
+                }
+                if pane.dirty {
+                    pane.external = true;
+                    cx.notify();
+                    return;
+                }
+                let Some(base) = base else {
+                    return;
+                };
+                page.adopt_external_base(base, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Flags the open buffer as changed on disk: the state the Result bar's
+    /// "Changed on disk — Reload to take it" reads.
+    fn note_external(&mut self, folder: &str, path: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self.result.as_mut()
+            && pane.folder == folder
+            && pane.path == path
+        {
             pane.external = true;
             cx.notify();
-            return;
         }
-        let Ok(base) = std::fs::read_to_string(&path) else {
+    }
+
+    /// Replaces the open buffer with a clean read of the worktree file: the
+    /// reload a changed file gets while it has no unsaved edits. It reuses
+    /// [seed_pane], so the outside edit lands exactly as the Reload button's
+    /// reload does — the editor is the existing one either way, so the
+    /// reader's place and focus survive.
+    fn adopt_external_base(&mut self, base: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.result.as_mut() else {
             return;
         };
         seed_pane(pane, base, window, cx);
@@ -618,6 +754,8 @@ impl Render for MergePage {
             self.selected = 0;
             self.shown = None;
             self.result = None;
+            self.seed_reading = None;
+            self.checking_external = false;
             self.switch_blocked = false;
             self.active_conflict = 0;
         }
@@ -1191,6 +1329,7 @@ impl MergePage {
         if pane.external {
             bar = bar.child(
                 div()
+                    .debug_selector(|| "merge-external".into())
                     .text_size(px(theme::font_micro()))
                     .text_color(theme::WARN)
                     .child("Changed on disk — Reload to take it"),

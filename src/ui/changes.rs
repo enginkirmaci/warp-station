@@ -3696,7 +3696,7 @@ impl ChangesView {
                     .text_color(theme::blue_bright())
                     .child(icon(
                         "icons/icon-wand.svg",
-                        px(theme::icon_small() - 1.),
+                        px(theme::icon_small()),
                         theme::blue_bright(),
                     ))
                     .child("working…")
@@ -3735,7 +3735,7 @@ impl ChangesView {
                     .text_color(theme::text_dim())
                     .child(icon(
                         "icons/icon-wand.svg",
-                        px(theme::icon_small() - 1.),
+                        px(theme::icon_small()),
                         theme::text_dim(),
                     ))
                     .child("queued…")
@@ -4694,11 +4694,7 @@ fn row_action_button(
             cx.stop_propagation();
             store.update(cx, |s, cx| s.run_git(action.clone(), cx));
         })
-        .child(icon(
-            glyph,
-            px(theme::icon_small() - 2.),
-            theme::blue_bright(),
-        ))
+        .child(icon(glyph, px(theme::icon_tiny()), theme::blue_bright()))
 }
 
 /// A folder row's stage or unstage verb: one git process for the whole
@@ -4747,7 +4743,7 @@ fn folder_staging_button(
             } else {
                 "icons/icon-plus.svg"
             },
-            px(theme::icon_small() - 2.),
+            px(theme::icon_tiny()),
             theme::blue_bright(),
         ));
     crate::ui::with_tooltip(button, show_tooltips, name).into_any_element()

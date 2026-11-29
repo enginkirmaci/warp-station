@@ -2902,6 +2902,124 @@ fn grouping_off_keeps_the_list_flat(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(&scratch);
 }
 
+/// Soloing a group is a filter like any other: the selected repo can fall out
+/// of the projection, so the rail and the detail pane move to a row the list
+/// still draws instead of keeping a hidden repository on screen.
+#[gpui::test]
+fn soloing_another_group_reconciles_the_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = grouped_store(cx, "solo-reconcile");
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // alpha lives under /roots/a; delta is the one repo under "other"
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.select_repo("/roots/a/alpha", cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.selected_repo.clone())
+            .as_deref(),
+        Some("/roots/a/alpha"),
+        "the selected row is the one the detail pane names"
+    );
+
+    // solo "other", which alpha is not in
+    store.update(cx, |s, cx| s.solo_group("other", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let selected = cx.read_entity(&store, |s, _| s.selected_repo.clone());
+    assert_eq!(
+        selected.as_deref(),
+        Some("/elsewhere/delta"),
+        "the selection moves to a row the soloed rail still draws"
+    );
+    // the soloed projection is the "other" band and its one repo row
+    assert!(
+        cx.debug_bounds("repo-band-other").is_some(),
+        "the soloed group's band draws"
+    );
+    assert!(
+        cx.debug_bounds(key_selector("repo-band-", "/roots/a"))
+            .is_none(),
+        "the soloed-away group's band is not on the rail"
+    );
+    assert!(
+        cx.debug_bounds("repo-row-1").is_some(),
+        "the soloed group's repo row draws under its band"
+    );
+    let detail = cx.read_entity(&store, |s, _| {
+        s.selected_entry().map(|repo| repo.name.clone())
+    });
+    assert_eq!(
+        detail.as_deref(),
+        Some("delta"),
+        "the detail pane no longer shows the row the rail hides"
+    );
+
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!(
+        "warp-station-groups-solo-reconcile-{}.json",
+        std::process::id()
+    )));
+}
+
+/// Collapsing the selected repo's folder takes its row off the rail; the
+/// selection falls back to a visible row rather than keeping the detail on a
+/// repository nothing draws any more.
+#[gpui::test]
+fn collapsing_the_selected_group_reconciles_the_selection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = grouped_store(cx, "collapse-reconcile");
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.select_repo("/roots/a/alpha", cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    store.update(cx, |s, cx| s.toggle_group_collapse("/roots/a", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.settings().repos.collapsed_groups.clone()),
+        Some(vec!["/roots/a".to_string()]),
+        "the band press persists the collapsed key"
+    );
+    let selected = cx.read_entity(&store, |s, _| s.selected_repo.clone());
+    assert!(
+        selected.as_deref() != Some("/roots/a/alpha"),
+        "the hidden repository is no longer selected: {selected:?}"
+    );
+    let detail = cx.read_entity(&store, |s, _| s.selected_entry().map(|r| r.name.clone()));
+    assert_eq!(
+        detail.as_deref(),
+        Some("gamma"),
+        "the detail pane follows the first row the collapsed rail still draws"
+    );
+
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!(
+        "warp-station-groups-collapse-reconcile-{}.json",
+        std::process::id()
+    )));
+}
+
 /// Held arrow keys must not rewrite settings per row (audit B2): the
 /// in-memory selection moves at once, the file gets only the final row after
 /// the debounce.

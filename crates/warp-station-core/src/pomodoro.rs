@@ -137,9 +137,15 @@ pub enum PomodoroAnswer {
 }
 
 /// How long connect/read/write waits on the door. A live app on loopback
-/// answers in about a millisecond; anything past this reads as "not running"
-/// so a dropped socket can never hold the page.
-const TIMEOUT: Duration = Duration::from_millis(400);
+/// answers in about a millisecond: `ping` and `status` are both answered by
+/// the door thread itself (`status` from the snapshot the app's tick
+/// publishes), so no poll waits for a UI frame. The budget is a whole second
+/// anyway, because the four verbs still relay to that tick and a hitch of one
+/// frame used to read as "the timer is not running" — and Start then fell
+/// through to `state.json` and a `--start` launch the live instance answers
+/// with `focus`, so the session silently never began. A dropped socket still
+/// cannot hold the page: the page's own poll is once a second.
+const TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// The `state.json` reader: None while the app has not written one yet (or
 /// the file is mid-replace and not parseable).

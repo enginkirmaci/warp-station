@@ -1,7 +1,8 @@
-//! Repo discovery: walks configured folders — direct children only for the
-//! main listing, deeper for the Add-Repositories dialog — honoring leaf-name
-//! exclusions, and auto-tags repos whose path contains the platform folder
-//! name.
+//! Repo discovery: walks configured folders to the depth the caller asks for —
+//! the listing scan takes `repos.max_scan_depth`, the Add-Repositories dialog
+//! takes its own stepper, and both clamp to [MAX_SCAN_DEPTH] — honoring
+//! leaf-name exclusions, and auto-tags repos whose path contains the platform
+//! folder name.
 
 use crate::settings::ReposSettings;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,12 @@ use std::path::{Path, PathBuf};
 /// The auto-tag for repos under the configured platform folder. Recomputed on
 /// every scan, so it is excluded from the user-tag carry-over in the store.
 pub const PLATFORM_TAG: &str = "platform";
+
+/// The deepest walk a scan may take, in folder levels below a scan root. One
+/// shared bound, so the listing scan and the Add-Repositories dialog's stepper
+/// cannot disagree about how deep "Max scan depth" reaches: past this a typed
+/// value would walk a whole tree on every refresh.
+pub const MAX_SCAN_DEPTH: i32 = 8;
 
 #[derive(Clone, Debug)]
 pub struct ScannedRepo {
@@ -36,9 +43,12 @@ pub fn scan_folder(
     scan(&scoped, max_depth)
 }
 
-/// One scan pass. `max_depth: None` = the listing scan (each scan root's
-/// direct children only); the Add-Repositories dialog passes its configured
-/// depth. Distinct by folder path, name-sorted.
+/// One scan pass. `max_depth: None` = the listing scan's default (each scan
+/// root's direct children only); a `Some` value is a walk of that many levels
+/// below each root, clamped to [MAX_SCAN_DEPTH]. Both the listing scan and the
+/// Add-Repositories dialog pass their configured depth through here, so one
+/// setting means the same walk in both places. Distinct by folder path,
+/// name-sorted.
 pub fn scan(settings: &ReposSettings, max_depth: Option<i32>) -> RepoScanResult {
     let roots = settings.repo_scan_folders.clone().unwrap_or_default();
     let git_pattern = if settings.git_folder_pattern.is_empty() {
@@ -53,7 +63,7 @@ pub fn scan(settings: &ReposSettings, max_depth: Option<i32>) -> RepoScanResult 
     };
     let sln_patterns = parse_solution_patterns(&settings.solution_file_pattern);
     let excluded: Vec<String> = settings.excluded_folders.clone().unwrap_or_default();
-    let effective_depth = max_depth.unwrap_or(1).max(1);
+    let effective_depth = max_depth.unwrap_or(1).clamp(1, MAX_SCAN_DEPTH);
 
     let mut repos: Vec<ScannedRepo> = Vec::new();
     for root in &roots {
@@ -237,6 +247,61 @@ mod tests {
             tmp.join("repo-a").join("a.slnx").to_str()
         );
         assert!(result.repos[0].tags.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_configured_depth_reaches_the_listing_scan() {
+        // The listing scan used to pass None and stop at a scan root's own
+        // checkout, so "Max scan depth" only ever moved the Add-Repositories
+        // dialog: a repository one folder under a root never joined the list.
+        // Depth counts folders walked from the root, and a checkout is found by
+        // its `.git` child, so depth 1 is the root's own checkout and depth 3
+        // reaches two folders below it.
+        let tmp = std::env::temp_dir().join(format!("dt-scan-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("one/.git")).unwrap();
+        std::fs::create_dir_all(root.join("one/two/.git")).unwrap();
+        let roots = settings(vec![root.to_string_lossy().to_string()]);
+
+        let names = |result: RepoScanResult| -> Vec<String> {
+            result.repos.into_iter().map(|repo| repo.name).collect()
+        };
+
+        // each level adds exactly the next folder's checkout
+        assert_eq!(
+            names(scan(&roots, Some(1))),
+            vec!["root"],
+            "depth 1 stops at the root's own checkout"
+        );
+        assert_eq!(
+            names(scan(&roots, Some(2))),
+            vec!["one", "root"],
+            "depth 2 reaches one folder below"
+        );
+        assert_eq!(
+            names(scan(&roots, Some(3))),
+            vec!["one", "root", "two"],
+            "depth 3 reaches two folders below"
+        );
+        // the same walk the settings file asks for, through the value the
+        // listing scan builds from `repos.max_scan_depth`
+        let mut configured = roots.clone();
+        configured.max_scan_depth = 2;
+        assert_eq!(
+            names(scan(&configured, Some(configured.max_scan_depth))),
+            vec!["one", "root"],
+            "the configured depth is the walk the scan takes"
+        );
+        // a typed value past the bound clamps instead of walking a whole tree
+        assert_eq!(
+            names(scan(&roots, Some(999))),
+            vec!["one", "root", "two"],
+            "an over-deep request stops at MAX_SCAN_DEPTH"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
