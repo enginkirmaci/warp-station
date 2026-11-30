@@ -351,23 +351,32 @@ fn titlebar_orders_brand_apps_then_list_and_window_buttons(cx: &mut TestAppConte
     let list = cx.debug_bounds("list-toggle").expect("list toggle");
     let notes = cx.debug_bounds("notes-toggle").expect("notes button");
     let agent = cx.debug_bounds("agent-toggle").expect("agent button");
-    let minimize = cx.debug_bounds("minimize-window").expect("minimize button");
+    // Rule R4 of the family title bars hides the minimize control on Hyprland,
+    // so the cluster is anchored on `zoom` — the control that is always drawn
+    // where the window can be maximized. Anchoring on minimize made this
+    // assertion depend on the session the probe happened to run in.
+    let window_control = cx
+        .debug_bounds("zoom")
+        .or_else(|| cx.debug_bounds("close-window"))
+        .expect("a window control");
 
     assert!(
-        brand.right() <= notes.origin.x,
-        "the apps follow the brand ({brand:?} vs {notes:?})"
+        brand.right() <= agent.origin.x,
+        "the apps follow the brand ({brand:?} vs {agent:?})"
+    );
+    // Suite order, which the owner fixed as agent-then-notes so the family row
+    // reads the same in all five windows. Station used to draw notes first.
+    assert!(
+        agent.right() <= notes.origin.x,
+        "the apps keep suite order ({agent:?} vs {notes:?})"
     );
     assert!(
-        notes.right() <= agent.origin.x,
-        "the apps keep their order ({notes:?} vs {agent:?})"
+        notes.right() <= list.origin.x,
+        "the right cluster starts after the apps ({notes:?} vs {list:?})"
     );
     assert!(
-        agent.right() <= list.origin.x,
-        "the right cluster starts after the apps ({agent:?} vs {list:?})"
-    );
-    assert!(
-        list.right() <= minimize.origin.x,
-        "the list toggle sits left of the window controls ({list:?} vs {minimize:?})"
+        list.right() <= window_control.origin.x,
+        "the list toggle sits left of the window controls ({list:?} vs {window_control:?})"
     );
 }
 

@@ -1820,7 +1820,7 @@ impl MainWindow {
                 )
             })
             .when(self.section == Section::Repos, |row| {
-                row.child(title_icon(
+                row.child(shell::bar_separator()).child(title_icon(
                     "list-toggle",
                     if list_open { "Hide list" } else { "Show list" },
                     if list_open {
@@ -1834,32 +1834,26 @@ impl MainWindow {
                     }),
                 ))
             })
-            .child(title_icon(
-                "shortcuts-toggle",
-                "Keyboard shortcuts",
-                "icons/icon-keyboard.svg",
-                show_tooltips,
-                cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)),
-            ))
-            .child(div().mx_1().h(px(20.)).w(px(1.)).bg(theme::hairline()))
+            // The keyboard-shortcuts control is not on the bar: `?` and
+            // `Ctrl+/` open the sheet, and the right side is for what the
+            // window does — the same rule every suite bar follows.
+            .child(shell::bar_separator())
             .child(
-                // box to box: the row's gap belongs to the buttons before them
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .child(shell::window_button(
-                        "minimize-window",
-                        "Minimize",
-                        show_tooltips,
-                        icon(
-                            "icons/icon-window-minimize.svg",
-                            px(theme::icon_medium()),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        |_, window, _| window.minimize_window(),
-                    ))
+                shell::window_cluster()
+                    .when(shell::minimize_control_visible(), |row| {
+                        row.child(shell::window_button(
+                            "minimize-window",
+                            "Minimize",
+                            show_tooltips,
+                            icon(
+                                "icons/icon-window-minimize.svg",
+                                px(theme::icon_medium()),
+                                theme::text_muted(),
+                            )
+                            .into_any_element(),
+                            |_, window, _| window.minimize_window(),
+                        ))
+                    })
                     .when(zoom_available, |bar| {
                         bar.child(shell::window_control(
                             "zoom",
@@ -1888,16 +1882,13 @@ impl MainWindow {
                         |_, window, _| window.remove_window(),
                     )),
             );
-        div()
-            .h(px(theme::titlebar_h()))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px(px(14.))
+        // The kit's bar carries the height, the chrome fill and the hairline;
+        // the app keeps its own background token so Station's palette still
+        // applies. The bar has no horizontal padding — the left inset is on
+        // `title_bar_left` below, which is what lets the window cluster run
+        // flush to the right edge without moving the centred search field.
+        shell::title_bar()
             .bg(theme::topbar_bg())
-            .border_b_1()
-            .border_color(theme::hairline())
             .debug_selector(|| "titlebar-drag".into())
             // the whole bar drags, not just the strips beside the search:
             // Windows turns this hitbox into HTCAPTION, and the buttons and
@@ -1937,55 +1928,31 @@ impl MainWindow {
             // links. It is ONE flexible column so the search field between it
             // and the right cluster lands on the window's centre — the links
             // used to be a fixed-width sibling outside it, which pushed the
-            // field ~46px right of centre.
+            // field ~46px right of centre. It also carries the bar's left
+            // inset, so the right side can run flush to the window edge.
             .child(
-                div()
+                shell::title_bar_left()
                     .debug_selector(|| "titlebar-left".into())
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
                     .child(
                         div()
                             .debug_selector(|| "titlebar-brand".into())
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_2p5()
-                            .child(about::brand_tile(
+                            .gap_2()
+                            .child(about::glyph(
                                 about::AppId::Station,
-                                28.,
-                                theme::icon_small(),
+                                px(theme::icon_large()),
+                                theme::accent_ink(),
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(theme::font_brand()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .whitespace_nowrap()
-                                    .child("Warp Station"),
-                            ),
+                            .child(shell::wordmark(about::AppId::Station)),
                     )
+                    .child(shell::bar_separator())
                     // the family: the sibling apps this window can open, right
-                    // after its own mark and name, behind one separator
+                    // after its own mark and name. Suite order (agent, then
+                    // notes) in every window, so the row never reorders.
                     .child(
                         shell::app_links()
-                            .when(settings.warp_notes.enable_warp_notes, |row| {
-                                row.child(
-                                    shell::app_link(
-                                        "notes-toggle",
-                                        about::AppId::Notes,
-                                        "Open Warp Notes",
-                                    )
-                                    .when(show_tooltips, |d| {
-                                        d.tooltip(crate::ui::tooltip_text("Open Warp Notes"))
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.launch_notes(None, cx)),
-                                    ),
-                                )
-                            })
                             .when(settings.warp_agent.enable_warp_agent, |row| {
                                 row.child(
                                     shell::app_link(
@@ -2003,6 +1970,21 @@ impl MainWindow {
                                             });
                                         },
                                     )),
+                                )
+                            })
+                            .when(settings.warp_notes.enable_warp_notes, |row| {
+                                row.child(
+                                    shell::app_link(
+                                        "notes-toggle",
+                                        about::AppId::Notes,
+                                        "Open Warp Notes",
+                                    )
+                                    .when(show_tooltips, |d| {
+                                        d.tooltip(crate::ui::tooltip_text("Open Warp Notes"))
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.launch_notes(None, cx)),
+                                    ),
                                 )
                             }),
                     ),

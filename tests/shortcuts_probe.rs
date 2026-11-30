@@ -113,7 +113,7 @@ fn question_mark_opens_the_sheet_and_escape_closes_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn ctrl_slash_and_the_titlebar_button_open_the_sheet(cx: &mut TestAppContext) {
+fn ctrl_slash_opens_the_sheet_and_the_card_closes_it(cx: &mut TestAppContext) {
     let (_store, cx) = open(cx, "entry-points");
 
     cx.simulate_keystrokes("ctrl-/");
@@ -123,12 +123,20 @@ fn ctrl_slash_and_the_titlebar_button_open_the_sheet(cx: &mut TestAppContext) {
     draw(cx);
     assert!(!sheet(cx));
 
-    let button = cx
-        .debug_bounds("shortcuts-toggle")
-        .expect("the titlebar has the entry");
-    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    // Rule R2 of the family title bars removed the title-bar shortcuts
+    // control: the chords are the way in. The pointer assertion that used to
+    // open the sheet from the bar is gone on purpose, so this asserts the
+    // absence rather than skipping the question — a control quietly returning
+    // to the bar would otherwise pass unnoticed.
+    assert!(
+        cx.debug_bounds("shortcuts-toggle").is_none(),
+        "the title bar carries no shortcuts control"
+    );
+
+    // the close path still has to work from a keyboard-opened sheet
+    cx.simulate_keystrokes("ctrl-/");
     draw(cx);
-    assert!(sheet(cx), "the titlebar button opens it");
+    assert!(sheet(cx), "Ctrl+/ reopens it");
 
     let close = cx
         .debug_bounds("shortcut-sheet-close")

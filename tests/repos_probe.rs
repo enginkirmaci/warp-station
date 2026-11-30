@@ -2529,11 +2529,13 @@ fn titlebar_window_controls_keep_their_pitch(cx: &mut TestAppContext) {
         .debug_bounds("titlebar-right")
         .expect("right group renders");
     let list = cx.debug_bounds("list-toggle").expect("list toggle bounds");
-    let minimize = cx
-        .debug_bounds("minimize-window")
-        .expect("minimize renders");
     let zoom = cx.debug_bounds("zoom").expect("maximize renders");
     let close = cx.debug_bounds("close-window").expect("close renders");
+    // The minimize control is drawn only off Hyprland (rule R4), so this test
+    // states it: the pitch below is asserted between the controls that are
+    // always drawn, and minimize joins the width check when it exists. Reading
+    // the session instead would make the assertion depend on the machine.
+    let minimize = cx.debug_bounds("minimize-window");
     // the computed width must actually hold the content: a too-small box
     // spills the chips out of its start edge and collapses the row's gaps
     assert!(
@@ -2542,7 +2544,11 @@ fn titlebar_window_controls_keep_their_pitch(cx: &mut TestAppContext) {
         list.origin.x,
         right.origin.x
     );
-    for (name, bounds) in [("minimize", minimize), ("zoom", zoom), ("close", close)] {
+    let mut controls = vec![("zoom", zoom), ("close", close)];
+    if let Some(bounds) = minimize {
+        controls.push(("minimize", bounds));
+    }
+    for (name, bounds) in controls.iter().copied() {
         assert!(
             (bounds.size.width - gpui::px(36.)).abs() < gpui::px(0.5),
             "{name} keeps its 36px box (got {:?})",
@@ -2550,15 +2556,19 @@ fn titlebar_window_controls_keep_their_pitch(cx: &mut TestAppContext) {
         );
     }
     // adjacent caption buttons: glyph centers one 36px box apart — the
-    // export's caption box, and the pitch has to survive the right column
+    // export's caption box, and the pitch has to survive the right column.
+    // The zoom/close pair carries this assertion in every session; the
+    // minimize pair joins it where the control is drawn.
     let pitch = |a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
         (b.center().x - a.center().x).abs()
     };
-    assert!(
-        (pitch(minimize, zoom) - gpui::px(36.)).abs() < gpui::px(1.),
-        "minimize/maximize sit box-to-box (got {:?})",
-        pitch(minimize, zoom)
-    );
+    if let Some(minimize) = minimize {
+        assert!(
+            (pitch(minimize, zoom) - gpui::px(36.)).abs() < gpui::px(1.),
+            "minimize/maximize sit box-to-box (got {:?})",
+            pitch(minimize, zoom)
+        );
+    }
     assert!(
         (pitch(zoom, close) - gpui::px(36.)).abs() < gpui::px(1.),
         "maximize/close sit box-to-box (got {:?})",
