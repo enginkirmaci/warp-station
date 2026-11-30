@@ -1820,7 +1820,10 @@ impl MainWindow {
                 )
             })
             .when(self.section == Section::Repos, |row| {
-                row.child(shell::bar_separator()).child(title_icon(
+                // The toggle is an icon, so the rule after it has one on its
+                // left. It lives inside this branch so a section without a
+                // toggle leaves no rule hanging after the flexible spacer.
+                row.child(title_icon(
                     "list-toggle",
                     if list_open { "Hide list" } else { "Show list" },
                     if list_open {
@@ -1833,11 +1836,11 @@ impl MainWindow {
                         this.repos_page.update(cx, |page, cx| page.toggle_list(cx));
                     }),
                 ))
+                .child(shell::bar_separator())
             })
             // The keyboard-shortcuts control is not on the bar: `?` and
             // `Ctrl+/` open the sheet, and the right side is for what the
             // window does — the same rule every suite bar follows.
-            .child(shell::bar_separator())
             .child(
                 shell::window_cluster()
                     .when(shell::minimize_control_visible(), |row| {
