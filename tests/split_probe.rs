@@ -105,6 +105,37 @@ fn selected(store: &gpui::Entity<Store>, cx: &mut gpui::VisualTestContext) -> Op
 
 /// A store on scratch settings: what a probe saves must not reach the
 /// developer's file, and what it reads must not depend on it.
+///
+/// The file belongs to this probe alone: one scratch path per test thread and
+/// name. Ten probes here shared one name-keyed file, and a sibling's synchronous
+/// save (an opened repo tab, the selected row) could land between this helper's
+/// reset and the store's load. The store then came back on that sibling's tab,
+/// so the list pane was already out of the way on the first draw — the CI flake
+/// at the first `repos-list-pane` assertion. Reopening the same file on purpose
+/// (a restart probe) still works: [`scratch_path`] hands out one path per name
+/// per test thread.
+fn scratch_path(name: &str) -> PathBuf {
+    thread_local! {
+        static PATHS: std::cell::RefCell<std::collections::HashMap<String, PathBuf>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    PATHS.with(|paths| {
+        paths
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+                std::env::temp_dir().join(format!(
+                    "warp-station-probe-split-{name}-{}-{seq}.json",
+                    std::process::id()
+                ))
+            })
+            .clone()
+    })
+}
+
 fn scratch_store(
     cx: &mut TestAppContext,
     name: &str,
@@ -113,10 +144,7 @@ fn scratch_store(
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let scratch = std::env::temp_dir().join(format!(
-        "warp-station-probe-split-{name}-{}.json",
-        std::process::id()
-    ));
+    let scratch = scratch_path(name);
     std::fs::write(&scratch, "{}").expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -136,10 +164,7 @@ fn grouped_store(cx: &mut TestAppContext, name: &str) -> gpui::Entity<Store> {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let scratch = std::env::temp_dir().join(format!(
-        "warp-station-probe-split-{name}-{}.json",
-        std::process::id()
-    ));
+    let scratch = scratch_path(name);
     std::fs::write(
         &scratch,
         r#"{"Repos": {"RepoScanFolders": ["/roots/a", "/second/b"], "GroupReposByRoot": true}}"#,
@@ -3140,10 +3165,7 @@ fn repo_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     );
 
     // a second run over the same settings file, before its scan lands
-    let scratch = std::env::temp_dir().join(format!(
-        "warp-station-probe-split-tabs-saved-{}.json",
-        std::process::id()
-    ));
+    let scratch = scratch_path("tabs-saved");
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(
@@ -3916,10 +3938,7 @@ fn the_last_arrangement_restores_on_a_restart(cx: &mut TestAppContext) {
     );
 
     // a second run over the same settings file, before its scan settles
-    let scratch = std::env::temp_dir().join(format!(
-        "warp-station-probe-split-arrange-{}.json",
-        std::process::id()
-    ));
+    let scratch = scratch_path("arrange");
     let (net_tx, _net_rx2) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(

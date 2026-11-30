@@ -43,6 +43,35 @@ fn entry(name: &str, path: &str) -> RepoEntry {
     }
 }
 
+/// One scratch settings path per test thread and name.
+///
+/// Two probes here both pass `"no-runs"`, and a name+pid file is one file
+/// shared by both: a sibling's synchronous save can land between this helper's
+/// reset and the store's load, and the store then comes back holding the
+/// sibling's arrangement. `split_probe` had the same defect and failed once in
+/// CI because of it.
+fn scratch_path(name: &str) -> PathBuf {
+    thread_local! {
+        static PATHS: std::cell::RefCell<std::collections::HashMap<String, PathBuf>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    PATHS.with(|paths| {
+        paths
+            .borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+                std::env::temp_dir().join(format!(
+                    "warp-station-probe-azure-{name}-{}-{seq}.json",
+                    std::process::id()
+                ))
+            })
+            .clone()
+    })
+}
+
 fn scratch_store(
     cx: &mut TestAppContext,
     name: &str,
@@ -50,10 +79,7 @@ fn scratch_store(
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let scratch = std::env::temp_dir().join(format!(
-        "warp-station-probe-azure-{name}-{}.json",
-        std::process::id()
-    ));
+    let scratch = scratch_path(name);
     std::fs::write(&scratch, "{}").expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
