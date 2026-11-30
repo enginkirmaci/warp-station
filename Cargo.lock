@@ -4548,7 +4548,7 @@ dependencies = [
  "log",
  "mac-notification-sys",
  "serde",
- "tauri-winrt-notification 0.8.1",
+ "tauri-winrt-notification",
  "zbus 6.2.1",
 ]
 
@@ -7157,17 +7157,6 @@ checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
 name = "tauri-winrt-notification"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed071c670382e85fc2f48ae706492d8c338f4f89bf72520d32f8abfe880aade"
-dependencies = [
- "thiserror 2.0.21",
- "windows 0.61.3",
- "windows-version",
-]
-
-[[package]]
-name = "tauri-winrt-notification"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
@@ -8102,7 +8091,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station"
-version = "0.1.114"
+version = "0.1.115"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8130,7 +8119,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.114"
+version = "0.1.115"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8142,7 +8131,6 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
- "tauri-winrt-notification 0.7.3",
  "tokio",
  "tracing",
  "warpui-kit-platform 0.2.112",

@@ -1,6 +1,6 @@
 [package]
 name = "warp-station-core"
-version = "0.1.114"
+version = "0.1.115"
 edition = "2024"
 description = "Headless Warp Station services — no gpui dependencies"
 license = "GPL-3.0"
@@ -32,10 +32,6 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# WinRT toasts on Windows (Action Center): the crate wraps Windows.UI.Notifications
-# and falls back to PowerShell's whitelisted AppUserModelID, so toasts appear
-# without a Start-menu registration (the crate's own POWERSHELL_APP_ID).
-# Linux uses the notify-send spawner in the same module, so the dependency
-# stays behind cfg(windows).
-[target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = "0.7"
+# Windows toasts live in `warpui-kit-platform::desktop_notify` now, with the
+# Linux spawner and the routing gate beside them, so this crate carries no
+# notification dependency of its own.
