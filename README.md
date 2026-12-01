@@ -9,22 +9,8 @@ door.
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
 
-## Install
-
-The normal way is the suite bundle, which installs every warp app at once:
-
-- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
-  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`; everything is per-user, no root needed.
-- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
-  and run `install.cmd`. It installs under
-  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing.
-
-Warp Station also ships on its own: the Linux tarball and the Windows portable
-zip and installer are on
-[this repository's releases](https://github.com/enginkirmaci/warp-station/releases).
+The install bundle, the per-app release assets and the app table are in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
 ## Run
 
@@ -71,27 +57,6 @@ Everything lives under `~/.warp`:
 
 Repo tags live in `settings.json`, so the cache is disposable. A legacy
 `~/.devtools` root is absorbed into `~/.warp` on first launch.
-
-## Siblings
-
-| App | What it adds |
-| --- | --- |
-| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client the AI surface drives |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer behind the Pomodoro page |
-| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine |
-| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper |
-
-## Build and package
-
-```sh
-cargo build --release
-```
-
-The `release` workflow packages this repository alone: on Linux it stages the
-binary, the desktop entry and the hicolor icons into a tarball; on Windows it
-writes the portable zip and the Inno Setup installer. The assets stay here
-under `packaging/linux/` and `packaging/windows/`.
 
 ## License
 
