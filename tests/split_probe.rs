@@ -3146,6 +3146,82 @@ fn the_tag_menu_filters_the_list(cx: &mut TestAppContext) {
     assert!(store.read_with(cx, |s, _| s.tag_filters.is_empty()));
 }
 
+/// The sort menu keeps the design's three orders readable as their own run,
+/// with the app's data-shaped orders below a rule instead of mixed in.
+#[gpui::test]
+fn the_sort_menu_separates_the_designs_orders(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "sort-groups", vec![entry("alpha", "/probe/alpha")]);
+    let cx = open_window(&store, cx);
+    draw(cx);
+
+    click(cx, "sort-button");
+    draw(cx);
+    assert!(cx.debug_bounds("sort-menu").is_some());
+
+    // The design's three, in the design's order.
+    let design = ["Last activity", "Name", "Attention first"];
+    let mut last = None;
+    for label in design {
+        let key = match label {
+            "Last activity" => "sort-mode-Last activity",
+            "Name" => "sort-mode-Name",
+            _ => "sort-mode-Attention first",
+        };
+        let at = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("{key} renders"));
+        if let Some(previous) = last {
+            assert!(at.origin.y > previous, "{label} follows the one before it");
+        }
+        last = Some(at.origin.y);
+    }
+    // The app's own orders come after, and the first one sits below the rule.
+    let app = cx
+        .debug_bounds("sort-mode-Changes")
+        .expect("the app's own order renders");
+    let design_last = last.expect("the design's orders rendered");
+    assert!(
+        f32::from(app.origin.y) > f32::from(design_last) + 6.,
+        "a rule separates the design's run from the app's: {} vs {}",
+        app.origin.y,
+        design_last
+    );
+}
+
+/// A store with no tags has nothing to filter by, so the menu says so instead
+/// of opening on a single "Any" row that can only close it again.
+#[gpui::test]
+fn the_tag_menu_explains_an_empty_store(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "tag-empty", vec![entry("alpha", "/probe/alpha")]);
+    let cx = open_window(&store, cx);
+    draw(cx);
+
+    click(cx, "tag-button");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("tag-menu").is_some(),
+        "the button still opens its menu"
+    );
+    assert!(
+        cx.debug_bounds("tag-empty").is_some(),
+        "the menu names the empty state"
+    );
+    assert!(
+        cx.debug_bounds("tag-any").is_none(),
+        "a lone Any row is a menu that can only close itself"
+    );
+
+    // With a filter still on, Any is the way to let go of it and must stay.
+    cx.update_entity(&store, |s, cx| {
+        s.toggle_tag_filter("ghost", cx);
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("tag-any").is_some(),
+        "Any stays reachable while a filter is on"
+    );
+}
+
 /// Open tabs come back on restart, and one whose repo left the list doesn't.
 #[gpui::test]
 fn repo_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
@@ -4455,6 +4531,7 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
                 branches: Vec::new(),
                 recent: Vec::new(),
                 unpushed: None,
+                stashes: Vec::new(),
             },
             cx,
         );

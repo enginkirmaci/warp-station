@@ -1676,16 +1676,30 @@ impl ReposPage {
             .occlude()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .child(
-                row("tag-any".into(), "Any".to_string(), active.is_empty()).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| s.clear_tag_filters(cx));
-                        this.tag_menu_open = false;
-                        cx.notify();
-                    },
-                )),
-            );
+            .gap(px(2.));
+        // A store with no tags has nothing to pick: a lone "Any" row would be
+        // a menu that only says "no". `Any` stays only when a filter is still
+        // on, because then it is the way to let go of it.
+        if self.tag_counts.is_empty() && active.is_empty() {
+            return Some(crate::ui::pull_request::menu_layer(
+                "tag-menu-catcher",
+                menu.child(no_tags_row()),
+                &self.tag_trigger,
+                {
+                    let page = cx.entity();
+                    move |_, _, cx| page.update(cx, |this, cx| this.close_popups(cx))
+                },
+            ));
+        }
+        menu = menu.child(
+            row("tag-any".into(), "Any".to_string(), active.is_empty()).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| s.clear_tag_filters(cx));
+                    this.tag_menu_open = false;
+                    cx.notify();
+                },
+            )),
+        );
         for (tag, count) in &self.tag_counts {
             let on = active.iter().any(|t| t.eq_ignore_ascii_case(tag));
             let target = tag.clone();
@@ -1738,9 +1752,14 @@ impl ReposPage {
             .flex()
             .flex_col()
             .gap(px(2.));
-        for (mode, label) in SORT_MODES {
+        let mut rule_drawn = false;
+        for (mode, label, group) in SORT_MODES {
             if mode == RepoSortMode::GitHub && !github {
                 continue;
+            }
+            if group == SortGroup::App && !rule_drawn {
+                rule_drawn = true;
+                menu = menu.child(div().h(px(1.)).mx(px(4.)).my(px(2.)).bg(theme::hairline()));
             }
             let active = mode == current;
             let selector = format!("sort-mode-{label}");
@@ -1785,22 +1804,40 @@ impl ReposPage {
     }
 }
 
-/// The sort menu's modes: the design's three first, then the app's own
-/// orders (they rank by data the design's list does not show).
-const SORT_MODES: [(RepoSortMode, &str); 6] = [
-    (RepoSortMode::LastActivity, "Last activity"),
-    (RepoSortMode::Name, "Name"),
-    (RepoSortMode::Attention, "Attention first"),
-    (RepoSortMode::Changes, "Changes"),
-    (RepoSortMode::GitHub, "GitHub"),
-    (RepoSortMode::Branch, "Branch"),
+/// The sort menu's modes, in the two groups the menu draws. The first three
+/// are the design's list; the second three rank by data the design's list does
+/// not show (the change count, the GitHub column, the branch), so they are the
+/// app's own and sit under a rule rather than in the design's run. A separator
+/// keeps the design's three readable as that group without hiding the rest.
+const SORT_MODES: [(RepoSortMode, &str, SortGroup); 6] = [
+    (
+        RepoSortMode::LastActivity,
+        "Last activity",
+        SortGroup::Design,
+    ),
+    (RepoSortMode::Name, "Name", SortGroup::Design),
+    (
+        RepoSortMode::Attention,
+        "Attention first",
+        SortGroup::Design,
+    ),
+    (RepoSortMode::Changes, "Changes", SortGroup::App),
+    (RepoSortMode::GitHub, "GitHub", SortGroup::App),
+    (RepoSortMode::Branch, "Branch", SortGroup::App),
 ];
+
+/// Which run of the menu a mode belongs to; the first `App` row opens a rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortGroup {
+    Design,
+    App,
+}
 
 fn sort_label(mode: RepoSortMode) -> &'static str {
     SORT_MODES
         .iter()
-        .find(|(candidate, _)| *candidate == mode)
-        .map_or("Name", |(_, label)| label)
+        .find(|(candidate, _, _)| *candidate == mode)
+        .map_or("Name", |(_, label, _)| label)
 }
 
 fn sort_arrow(ascending: bool) -> &'static str {
@@ -1853,6 +1890,31 @@ fn icon_action(
             icon(icon_path, px(theme::icon_medium()), theme::text_dim()).into_any_element()
         })
         .into_any_element()
+}
+
+/// The tag menu's body when the store carries no user tags: a menu that
+/// explains the empty state instead of offering a single inert "Any" row.
+fn no_tags_row() -> gpui::Div {
+    div()
+        .debug_selector(|| "tag-empty".into())
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(theme::font_control()))
+                .text_color(theme::text_dim())
+                .child("No tags yet"),
+        )
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child("A repository's tags show up here."),
+        )
 }
 
 /// The segmented control's trough.
