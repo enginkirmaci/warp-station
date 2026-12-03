@@ -745,3 +745,153 @@ fn tree_keys_fold_the_changes_file_list(cx: &mut TestAppContext) {
         "the root file is still a row"
     );
 }
+
+/// `Space` on the focused Changes list stages or unstages the row under the
+/// cursor — the hover gutter's verb without the pointer — and on a folder row
+/// it does the subtree in one command, like the folder's own button.
+#[gpui::test]
+fn space_stages_the_focused_changes_row(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, scratch_service("space-stages-row"));
+        store.group_by_root = false;
+        store.replace_repos(vec![entry("alpha", "/probe/alpha")]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(warp_station::store::WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        store.set_changes(Some(changes(&["a.txt", "b.txt"])));
+        store
+    });
+    let handle = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
+    draw(cx);
+
+    click(cx, "u-a.txt");
+    while net_rx.try_recv().is_ok() {}
+
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    let mut sent = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Git { action, folder } = command {
+            sent.push((folder, action));
+        }
+    }
+    assert!(
+        sent.iter()
+            .any(|(folder, action)| folder == &PathBuf::from("/probe/alpha")
+                && matches!(action, warp_station::net::GitAction::Stage(path) if path == "a.txt")),
+        "Space stages the file under the cursor: {sent:?}"
+    );
+}
+
+/// The commit box belongs to the repository it was written for: typing into
+/// alpha's box, looking at beta and coming back leaves alpha's message intact,
+/// and beta never sees alpha's text.
+#[gpui::test]
+fn the_commit_draft_follows_its_repository(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, scratch_service("draft-follows-repo"));
+        store.group_by_root = false;
+        store.replace_repos(vec![
+            entry("alpha", "/probe/alpha"),
+            entry("beta", "/probe/beta"),
+        ]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(warp_station::store::WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        // one staged file keeps the commit box on screen
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: vec![GitChangedFile {
+                path: "a.txt".into(),
+                status_code: "M".into(),
+                additions: Some(1),
+                deletions: None,
+            }],
+            staged_files: vec![GitChangedFile {
+                path: "a.txt".into(),
+                status_code: "M".into(),
+                additions: Some(1),
+                deletions: None,
+            }],
+            unstaged_files: Vec::new(),
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        store
+    });
+    let handle = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
+    draw(cx);
+
+    click(cx, "commit-message");
+    cx.simulate_input("alpha message");
+    draw(cx);
+    assert_eq!(
+        commit_box_text(cx),
+        "alpha message",
+        "the field takes the typed message"
+    );
+
+    // Look at beta, then come back to alpha. A selection change also drops
+    // the loaded change snapshot (the views re-read it from the new repo), so
+    // the probe re-seeds alpha's staged file to keep the commit box on screen;
+    // what is under test is the message, not the snapshot.
+    cx.update_entity(&store, |s, cx| s.select_repo("/probe/beta", cx));
+    draw(cx);
+    assert_eq!(
+        commit_box_text(cx),
+        "",
+        "another repository opens its own empty box"
+    );
+    cx.update_entity(&store, |s, cx| {
+        s.select_repo("/probe/alpha", cx);
+        s.changes_loaded_for = Some("/probe/alpha".into());
+        s.set_changes(Some(staged_changes("a.txt")));
+    });
+    draw(cx);
+
+    assert_eq!(
+        commit_box_text(cx),
+        "alpha message",
+        "coming back to alpha restores the message written there"
+    );
+}
+
+/// One staged file: enough for the commit box to draw.
+fn staged_changes(path: &str) -> GitChangeSnapshot {
+    let file = GitChangedFile {
+        path: path.into(),
+        status_code: "M".into(),
+        additions: Some(1),
+        deletions: None,
+    };
+    GitChangeSnapshot {
+        status_files: vec![file.clone()],
+        staged_files: vec![file],
+        unstaged_files: Vec::new(),
+        worktree_counts: Default::default(),
+        cached_counts: Default::default(),
+    }
+}
+
+/// The commit box's live text, read off the accessibility tree.
+fn commit_box_text(cx: &mut gpui::VisualTestContext) -> String {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| {
+        // the commit well is the app's one multi-line field
+        window
+            .elements()
+            .into_iter()
+            .find(|element| element.role() == Some(gpui::Role::MultilineTextInput))
+            .and_then(|element| element.value().map(|value| value.to_string()))
+            .unwrap_or_default()
+    })
+}

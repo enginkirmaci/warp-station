@@ -785,6 +785,7 @@ fn refresh_asks_for_worktrees_with_another_tab_showing(cx: &mut gpui::TestAppCon
                 branches: Vec::new(),
                 recent: Vec::new(),
                 unpushed: None,
+                stashes: Vec::new(),
             },
             cx,
         );

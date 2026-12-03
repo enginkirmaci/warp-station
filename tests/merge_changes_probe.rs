@@ -322,6 +322,41 @@ fn a_whole_file_conflict_keeps_its_row(cx: &mut TestAppContext) {
 
 /// Nothing is stopped: no Merge Changes rail, and the Files list has the tab
 /// to itself.
+/// Staging the last path does not end the merge: the rail stays, with no rows
+/// and the one line that sends the reader back to the editor for Complete.
+#[gpui::test]
+fn a_fully_staged_operation_keeps_the_rail_with_its_sentence(cx: &mut TestAppContext) {
+    let vcx = open_changes(cx, "staged-all", &["a.txt"], Some(Vec::new()));
+    assert!(
+        vcx.debug_bounds("changes-merge").is_some(),
+        "a stopped operation keeps its rail after the last path is staged"
+    );
+    assert!(
+        vcx.debug_bounds("changes-merge-staged").is_some(),
+        "with no rows, the rail says what is left"
+    );
+    assert!(
+        vcx.debug_bounds("changes-merge-0").is_none(),
+        "no conflict row is drawn once every path is staged"
+    );
+}
+
+/// A merge resolved entirely to the branch's own side stages nothing, so the
+/// tree is clean while the operation is still stopped. The empty state must not
+/// swallow the rail: it is the only way back to Complete and Abort.
+#[gpui::test]
+fn a_clean_tree_keeps_the_rail_while_the_operation_is_stopped(cx: &mut TestAppContext) {
+    let vcx = open_changes(cx, "clean-stopped", &[], Some(Vec::new()));
+    assert!(
+        vcx.debug_bounds("changes-merge").is_some(),
+        "a stopped operation keeps its rail on a clean tree"
+    );
+    assert!(
+        vcx.debug_bounds("changes-merge-staged").is_some(),
+        "the rail says every path is staged"
+    );
+}
+
 #[gpui::test]
 fn a_quiet_repository_has_no_merge_rail(cx: &mut TestAppContext) {
     let vcx = open_changes(cx, "quiet", &["a.txt"], None);

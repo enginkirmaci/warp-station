@@ -43,6 +43,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub notifications: NotificationsSettings,
     #[serde(default)]
+    pub palette: PaletteSettings,
+    #[serde(default)]
     pub layout: LayoutSettings,
 }
 
@@ -523,6 +525,18 @@ impl Default for ChangesSettings {
     }
 }
 
+/// The command palette's memory: the commands a person actually uses, most
+/// recent first. Only ids are kept, never labels, so renaming a command does
+/// not lose its place in the list. The section is additive: an absent one
+/// reads as no history at all, which is the palette's first-run state.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case", default)]
+pub struct PaletteSettings {
+    /// The stable ids of the commands run, newest first. Capped where it is
+    /// written, so a long-lived settings file cannot grow without bound.
+    pub recent: Vec<String>,
+}
+
 /// How the file lists lay their rows out. The section is additive: an absent
 /// section reads the tree on, and every list follows the one switch.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -884,6 +898,30 @@ mod tests {
         assert!(json.contains("\"max_scan_depth\""));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.repos.sort_mode, s.repos.sort_mode);
+    }
+
+    /// The palette's history is additive: an older file has no section and
+    /// reads an empty list, and the ids a newer build wrote survive a load and
+    /// a save unchanged.
+    #[test]
+    fn palette_history_round_trips_and_absent_means_empty() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(
+            missing.palette.recent.is_empty(),
+            "a file written before the palette existed has no history"
+        );
+
+        let written: AppSettings =
+            serde_json::from_str(r#"{"palette":{"recent":["next_tab","open_notes"]}}"#).unwrap();
+        assert_eq!(written.palette.recent, ["next_tab", "open_notes"]);
+
+        let json = serde_json::to_string(&written).unwrap();
+        assert!(
+            json.contains(r#""recent":["next_tab","open_notes"]"#),
+            "{json}"
+        );
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.palette.recent, written.palette.recent);
     }
 
     #[test]

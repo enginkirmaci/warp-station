@@ -6,12 +6,14 @@
 
 use crate::store::Store;
 use crate::theme;
-use crate::ui::{A11y, icon};
+use crate::ui::{A11y, icon, with_tooltip};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, ScrollHandle, div, px};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use warp_station_core::settings::DiffViewMode;
+use warpui_kit_core::controls::icon_button;
 use warpui_kit_diff::DiffScrollHandles;
 
 /// The kit's mode for the app's setting.
@@ -21,6 +23,11 @@ pub fn kit_mode(mode: DiffViewMode) -> warpui_kit_diff::DiffMode {
         DiffViewMode::Split => warpui_kit_diff::DiffMode::Split,
     }
 }
+
+/// The diff body's row pitch as a multiple of the detail font: one mono line
+/// plus its leading. It mirrors the kit's own private `DIFF_LINE_HEIGHT`, so a
+/// change there has to move this with it, or a find jump lands a row off.
+pub const ROW_SCALE: f32 = 21.0 / 13.0;
 
 /// The header's single icon button. The glyph names the other mode and the
 /// tooltip says the action; a click flips the setting and hands the new value
@@ -140,6 +147,205 @@ pub fn scrollbars(prefix: &'static str, handles: &DiffScrollHandles, split: bool
     footer.into_any_element()
 }
 
+/// The rows a diff body draws, in draw order, as the text a find term is
+/// matched against. The counter and the jump target must name the row the
+/// body paints, so this walks the same document the renderer does rather
+/// than the patch's raw lines: file headers and state lines take rows, and a
+/// split body pairs two rows into one. Metadata and hunk headers draw no row,
+/// so they are left out here too.
+pub fn find_rows(document: &warpui_kit_diff::DiffDocument, split: bool) -> Vec<String> {
+    let split_file = (split
+        && document.files.len() == 1
+        && !document.files[0].binary
+        && !document.files[0].truncated
+        && !document.files[0].hunks.is_empty())
+    .then(|| &document.files[0]);
+    if let Some(file) = split_file {
+        let mut rows = Vec::new();
+        for hunk in &file.hunks {
+            for pair in hunk.split_rows() {
+                let mut text = String::new();
+                if let Some(index) = pair.left {
+                    text.push_str(&hunk.rows[index].text);
+                }
+                if let Some(index) = pair.right {
+                    text.push('\n');
+                    text.push_str(&hunk.rows[index].text);
+                }
+                rows.push(text);
+            }
+        }
+        return rows;
+    }
+    let mut rows = Vec::new();
+    for file in &document.files {
+        if document.files.len() > 1 {
+            rows.push(file.path().unwrap_or_default().to_string());
+        }
+        if file.binary {
+            rows.push("Binary file — no textual diff".into());
+            continue;
+        }
+        if file.hunks.is_empty() {
+            rows.push("No textual changes".into());
+            continue;
+        }
+        for hunk in &file.hunks {
+            for row in &hunk.rows {
+                rows.push(row.text.clone());
+            }
+        }
+        if file.truncated {
+            rows.push("Patch truncated at 64 KB".into());
+        }
+    }
+    rows
+}
+
+/// What a find bar states about the term it is showing: the term itself, how
+/// many rows it matches and which of them is current. The three travel
+/// together, so the band can never draw a counter for another term than the
+/// one in its field.
+pub struct FindState<'a> {
+    pub query: &'a str,
+    pub count: usize,
+    pub cursor: usize,
+}
+
+/// The diff head's find controls: a field that counts the rows matching its
+/// term without narrowing the patch, the counter beside it and the two
+/// buttons that walk the matches. The field is a view over the body, never a
+/// filter, so the body keeps every row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the bar carries the field, its state and the two callbacks that drive it"
+)]
+pub fn find_bar(
+    field: &Entity<gpui_kit::component::input::InputState>,
+    state: FindState<'_>,
+    window: &gpui::Window,
+    cx: &App,
+    show_tooltips: bool,
+    on_clear: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_step: impl Fn(i32, &gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    // Enter and Shift+Enter. The field's own binding consumes both before any
+    // `on_key_down` above it sees them, so the capture phase is the only seam —
+    // without it the key falls through to the window, which reads a bare Enter
+    // as "open the selected repository in a tab".
+    on_enter: impl Fn(bool, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let FindState {
+        query,
+        count,
+        cursor,
+    } = state;
+    let typed = !query.is_empty();
+    let step = std::rc::Rc::new(on_step);
+    let enter = std::rc::Rc::new(on_enter);
+    let clear = typed.then(|| {
+        div()
+            .id("diff-find-clear")
+            .debug_selector(|| "diff-find-clear".into())
+            .a11y_button("Clear the diff search")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .rounded_md()
+            .p_0p5()
+            .hover(|s| s.bg(theme::raised()))
+            .on_click(on_clear)
+            .child(icon(
+                "icons/icon-close.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+    });
+    // a term that matches nothing is a state of its own: "0 of 0" would read
+    // as a count that has not answered yet
+    let counter = typed.then(|| {
+        let text = if count == 0 {
+            "No matches".to_string()
+        } else {
+            format!("{} of {}", cursor + 1, count)
+        };
+        div()
+            .id("diff-find-count")
+            .debug_selector(|| "diff-find-count".into())
+            // the count is a label, not a control: assistive tech reads the
+            // same sentence the band paints
+            .role(gpui::Role::Label)
+            .aria_label(text.clone())
+            // the count is the find's only state a probe can read, and the
+            // headless harness only sees elements that ask to be observed;
+            // this is inert in a normal build
+            .test_support()
+            .flex_shrink_0()
+            .text_color(if count == 0 {
+                theme::text_muted()
+            } else {
+                theme::text()
+            })
+            .child(text)
+    });
+    let prev = icon_button("diff-find-prev", "Previous match")
+        .debug_selector(|| "diff-find-prev".into())
+        .on_click({
+            let step = step.clone();
+            move |event, window, cx| step(-1, event, window, cx)
+        })
+        .child(icon(
+            "icons/icon-arrow-up.svg",
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ));
+    let next = icon_button("diff-find-next", "Next match")
+        .debug_selector(|| "diff-find-next".into())
+        .on_click({
+            let step = step.clone();
+            move |event, window, cx| step(1, event, window, cx)
+        })
+        .child(icon(
+            "icons/icon-arrow-down.svg",
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ));
+    div()
+        .debug_selector(|| "diff-find-bar".into())
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w(px(280.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .capture_action({
+                    let enter = enter.clone();
+                    // the action carries no modifiers, so Shift comes off the
+                    // window: it is the one modifier that changes what Enter
+                    // means here, and reading it beats a second action the kit
+                    // does not define
+                    move |_: &gpui_kit::component::input::Enter,
+                          window: &mut gpui::Window,
+                          cx: &mut gpui::App| {
+                        enter(window.modifiers().shift, window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    warpui_kit_core::field::custom("diff-find-field", field, window, cx, |input| {
+                        input
+                    })
+                    .children(clear),
+                ),
+        )
+        .children(counter)
+        .child(with_tooltip(prev, show_tooltips, "Previous match"))
+        .child(with_tooltip(next, show_tooltips, "Next match"))
+        .into_any_element()
+}
+
 /// Wraps a full-pane selectable surface in the Copy menu. `text_menu::attach`
 /// sizes to its content, which is right for a text block in flow but collapses
 /// a surface that owns a scroller; this wrapper grows in the pane's flex
@@ -190,4 +396,50 @@ pub fn status_color(code: &str) -> gpui::Rgba {
         "R" => theme::accent_ink(),
         _ => theme::AMBER_BRIGHT,
     }
+}
+
+/// The match offsets of one find term over the body's rows: the row indices
+/// whose text contains the term, case folded both ways. Empty term means no
+/// search at all, so the caller draws no counter and no step buttons.
+pub fn find_matches(rows: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let term = query.to_lowercase();
+    rows.iter()
+        .enumerate()
+        .filter(|(_, text)| text.to_lowercase().contains(&term))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Scrolls the diff body so `row` comes into view. The two bodies are two
+/// different scrollers, so the two cases are two calls rather than one.
+///
+/// The unwrapped body is the kit's vertical `ScrollHandle`, whose offset grows
+/// negative as the body scrolls down; `max_offset` is the range the frame
+/// clamped to last time, so the target is clamped by it rather than fighting
+/// it. The row lands in the middle of the viewport, so it reads with its
+/// neighbours above and below rather than pinned to an edge.
+///
+/// The wrapped body virtualises its rows with a list that owns its offset
+/// privately: `scroll_wrapped_to` is that list's one door, and it answers
+/// whether it moved. A wrapped body that has not been drawn yet has no list,
+/// so the unwrapped handle is left alone rather than moved to a stale place.
+pub fn reveal_row(
+    handles: &DiffScrollHandles,
+    wrap: bool,
+    row: usize,
+    row_h: gpui::Pixels,
+) -> bool {
+    if wrap {
+        return handles.scroll_wrapped_to(row);
+    }
+    let handle = &handles.vertical;
+    let viewport = handle.bounds().size.height;
+    let max = handle.max_offset().y;
+    let centred = row as f32 * f32::from(row_h) - f32::from(viewport) / 2. + f32::from(row_h) / 2.;
+    let target = px(-centred.max(0.)).min(px(0.)).max(-max);
+    handle.set_offset(gpui::point(px(0.), target));
+    true
 }

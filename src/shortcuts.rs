@@ -51,6 +51,10 @@ pub fn groups(settings: &AppSettings, repo: Option<&RepoEntry>) -> Vec<Group> {
         "Window",
         vec![
             row("Ctrl K", "Focus the search field"),
+            row("Ctrl P", "Open the command palette"),
+            row("↑ / ↓", "Walk the search results"),
+            row("Enter", "Open the highlighted search result"),
+            row("Ctrl Enter", "Open a repository hit in its own tab"),
             row("? / Ctrl /", "Show this shortcut sheet"),
             row("Ctrl \\", "Show or hide the repository list"),
             row(
@@ -89,6 +93,11 @@ pub fn groups(settings: &AppSettings, repo: Option<&RepoEntry>) -> Vec<Group> {
         vec![
             row("Alt ↑ / Alt ↓", "Previous / next conflict"),
             row("Alt B", "Show or hide the base column"),
+            row("Stage", "Stage the resolved file"),
+            row(
+                "Complete / Abort",
+                "Finish the operation, or throw it away (abort confirms)",
+            ),
         ],
     );
     let mut repository_rows = vec![
@@ -110,12 +119,31 @@ pub fn groups(settings: &AppSettings, repo: Option<&RepoEntry>) -> Vec<Group> {
     let repositories = Group::new("Repositories", repository_rows);
     let changes = Group::new(
         "Changes",
-        vec![row(
-            "Ctrl Enter",
-            "Commit the staged changes, from the message box",
-        )],
+        vec![
+            row(
+                "Ctrl Enter",
+                "Commit the staged changes, from the message box",
+            ),
+            row("Space", "Stage or unstage the row under the cursor"),
+            row("O", "Open the selected file in the editor"),
+            // the diff's find has no chord: a magnifier in its head bar is the
+            // only way in, so the sheet is where it is discoverable at all
+            row(
+                "Find in diff",
+                "The magnifier in the diff head bar · Enter next, Shift Enter previous",
+            ),
+        ],
     );
-    vec![window, tabs, lists, merge, repositories, changes]
+    // The History tab's own keys: the list is a different workspace from the
+    // file list above it, and its filter is the one verb the tab adds.
+    let history = Group::new(
+        "History",
+        vec![
+            row("/", "Filter the loaded commits"),
+            row("Esc", "Clear the filter, then return the keys to the list"),
+        ],
+    );
+    vec![window, tabs, lists, merge, repositories, changes, history]
 }
 
 #[cfg(test)]
@@ -195,6 +223,27 @@ mod tests {
         for key in ["Enter", "Alt F", "Alt A", "Alt C"] {
             assert!(repositories.iter().any(|row| row == key), "{key}");
         }
+    }
+
+    /// The merge editor's two ending verbs are on the sheet: they are the only
+    /// way out of a stopped operation and have no chord of their own.
+    #[test]
+    fn the_merge_editor_lists_both_ending_verbs() {
+        let merge = keys(&groups(&all_enabled(), Some(&repo())), "Merge editor");
+        for key in ["Alt ↑ / Alt ↓", "Alt B", "Stage", "Complete / Abort"] {
+            assert!(merge.iter().any(|row| row == key), "{key}");
+        }
+    }
+
+    /// The diff pane's find has no chord, so the sheet is the only place a
+    /// reader can learn it exists; the row must stay in the Changes group.
+    #[test]
+    fn the_changes_group_lists_the_diff_find() {
+        let changes = keys(&groups(&all_enabled(), Some(&repo())), "Changes");
+        assert!(
+            changes.iter().any(|key| key == "Find in diff"),
+            "{changes:?}"
+        );
     }
 
     #[test]

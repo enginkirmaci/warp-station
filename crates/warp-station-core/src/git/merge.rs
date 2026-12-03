@@ -72,6 +72,93 @@ impl MergeOperation {
             Self::Revert => ("Current", "Reverted commit"),
         }
     }
+
+    /// The verb that finishes this operation once every path is staged:
+    /// `git merge --continue`, `git rebase --continue` and so on.
+    pub fn continue_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Merge => &["merge", "--continue"],
+            Self::Rebase => &["rebase", "--continue"],
+            Self::CherryPick => &["cherry-pick", "--continue"],
+            Self::Revert => &["revert", "--continue"],
+        }
+    }
+
+    /// The verb that puts the repository back where it stood before the
+    /// operation started: every stopped shape has one, and none of them
+    /// keeps a half-made result.
+    pub fn abort_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Merge => &["merge", "--abort"],
+            Self::Rebase => &["rebase", "--abort"],
+            Self::CherryPick => &["cherry-pick", "--abort"],
+            Self::Revert => &["revert", "--abort"],
+        }
+    }
+
+    /// What Abort gives back, for the confirmation and the toast: a merge
+    /// returns the branch to its own last commit, the other three restore
+    /// whatever was checked out before they started.
+    pub fn abort_gives_back(self) -> &'static str {
+        match self {
+            Self::Merge => "the branch goes back to its last commit",
+            Self::Rebase => "the branch goes back to where it was before the rebase",
+            Self::CherryPick => "the worktree goes back to before the pick",
+            Self::Revert => "the worktree goes back to before the revert",
+        }
+    }
+
+    /// The button that finishes the operation. It names the shape as well as
+    /// the verb, because the same page serves all four and "Complete" alone
+    /// would not say what it completes.
+    pub fn complete_label(self) -> &'static str {
+        match self {
+            Self::Merge => "Complete merge",
+            Self::Rebase => "Complete rebase",
+            Self::CherryPick => "Complete cherry-pick",
+            Self::Revert => "Complete revert",
+        }
+    }
+
+    /// The verb that throws the operation away. It is destructive, so the
+    /// label spells out what it ends rather than saying "Abort".
+    pub fn abort_label(self) -> &'static str {
+        match self {
+            Self::Merge => "Abort merge",
+            Self::Rebase => "Abort rebase",
+            Self::CherryPick => "Abort cherry-pick",
+            Self::Revert => "Abort revert",
+        }
+    }
+
+    /// The success toast's past tense for Continue.
+    pub fn continue_done_word(self) -> &'static str {
+        match self {
+            Self::Merge => "Merged",
+            Self::Rebase => "Rebased",
+            Self::CherryPick => "Cherry-picked",
+            Self::Revert => "Reverted",
+        }
+    }
+
+    /// The toast's past tense for Abort.
+    pub fn abort_done_word(self) -> &'static str {
+        match self {
+            Self::Merge => "Aborted the merge",
+            Self::Rebase => "Aborted the rebase",
+            Self::CherryPick => "Aborted the cherry-pick",
+            Self::Revert => "Aborted the revert",
+        }
+    }
+}
+
+/// The operation the repository is stopped in right now, read from its own
+/// state. The verbs act on what git says rather than on a UI snapshot another
+/// process may have moved since the page drew.
+pub fn operation(folder: &Path) -> Option<MergeOperation> {
+    Repository::discover(folder)
+        .ok()
+        .and_then(|repo| MergeOperation::of_state(repo.state()))
 }
 
 /// One stopped operation and its unmerged paths, sorted by path.
@@ -335,8 +422,9 @@ impl WholeFileReason {
     }
 }
 
-/// Reads the stopped operation at `folder`, or `None` when nothing is stopped
-/// or the index has no unmerged paths left.
+/// Reads the stopped operation at `folder`, or `None` when nothing is stopped.
+/// A stopped operation whose every path is already staged still answers, with
+/// no files: it is waiting on Continue or Abort, not on a resolution.
 pub fn session(folder: &Path) -> Option<MergeSession> {
     session_with_cap(folder, MAX_MERGE_FILE_BYTES)
 }
@@ -344,6 +432,10 @@ pub fn session(folder: &Path) -> Option<MergeSession> {
 /// [`session`] with the caller's own per-file cap: a file larger than
 /// `max_bytes` on either side becomes a whole-file entry instead of a text
 /// merge. The settings' `repos.merge_max_kb` reaches here through the store.
+///
+/// A session with no files is a stopped operation whose every path is already
+/// staged. It is still `Some`, because only Continue or Abort ends the
+/// operation and the page that offers them needs the session to draw its head.
 pub fn session_with_cap(folder: &Path, max_bytes: usize) -> Option<MergeSession> {
     let repo = Repository::discover(folder).ok()?;
     let operation = MergeOperation::of_state(repo.state())?;
@@ -354,9 +446,6 @@ pub fn session_with_cap(folder: &Path, max_bytes: usize) -> Option<MergeSession>
     for conflict in conflicts.flatten() {
         let path = conflict_path(&conflict);
         files.push(build_file(&repo, folder, &conflict, &path, max_bytes));
-    }
-    if files.is_empty() {
-        return None;
     }
     files.sort_by(|left, right| left.path().cmp(right.path()));
     Some(MergeSession { operation, files })

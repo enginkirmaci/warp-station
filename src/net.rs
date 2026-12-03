@@ -21,6 +21,10 @@ pub enum MergeActionKind {
     Stage,
     TakeOurs,
     TakeTheirs,
+    /// Finish the stopped operation once every path is staged.
+    Continue,
+    /// Throw the stopped operation away and restore what it replaced.
+    Abort,
 }
 
 pub enum NetCommand {
@@ -408,6 +412,19 @@ pub enum GitAction {
         is_staged: bool,
     },
     Commit(String),
+    /// `git commit --amend -F`: the same message box, rewriting the tip.
+    Amend(String),
+    /// Commit the staged changes, then push them. A workflow verb, so one arm
+    /// and one button cover it; a failed commit skips the push.
+    CommitAndPush(String),
+    /// `git reset --soft HEAD~1`: the tip goes back into the index.
+    UndoCommit,
+    /// `git stash push -m <message>`: park the tracked changes.
+    StashPush(String),
+    /// `git stash pop <stash@{n}>`: apply and drop one entry.
+    StashPop(String),
+    /// `git stash drop <stash@{n}>`: drop one entry without touching the tree.
+    StashDrop(String),
     Checkout(String),
     CreateBranch {
         name: String,
@@ -456,6 +473,12 @@ pub fn git_working_word(label: &str) -> &'static str {
         "publish" => "Publishing…",
         "sync" => "Syncing…",
         "commit" => "Committing…",
+        "amend" => "Amending…",
+        "commit and push" => "Committing…",
+        "undo commit" => "Undoing…",
+        "stash" => "Stashing…",
+        "stash pop" => "Restoring…",
+        "stash drop" => "Dropping…",
         "checkout" => "Switching…",
         "revert" => "Reverting…",
         _ => "Working…",
@@ -471,6 +494,12 @@ pub fn git_done_word(label: &str) -> &'static str {
         "publish" => "Published",
         "sync" => "Synced",
         "commit" => "Committed",
+        "amend" => "Amended",
+        "commit and push" => "Pushed",
+        "undo commit" => "Undone",
+        "stash" => "Stashed",
+        "stash pop" => "Restored",
+        "stash drop" => "Dropped",
         _ => "Done",
     }
 }
@@ -488,6 +517,12 @@ impl GitAction {
             GitAction::DiscardUnstaged(_) => "discard unstaged",
             GitAction::DiscardFile { .. } => "discard",
             GitAction::Commit(_) => "commit",
+            GitAction::Amend(_) => "amend",
+            GitAction::CommitAndPush(_) => "commit and push",
+            GitAction::UndoCommit => "undo commit",
+            GitAction::StashPush(_) => "stash",
+            GitAction::StashPop(_) => "stash pop",
+            GitAction::StashDrop(_) => "stash drop",
             GitAction::Checkout(_) => "checkout",
             GitAction::CreateBranch { .. } => "create branch",
             GitAction::DeleteBranch(_) => "delete branch",
@@ -507,6 +542,9 @@ impl GitAction {
             GitAction::Checkout(target) | GitAction::Revert(target) | GitAction::Merge(target) => {
                 Some(target.clone())
             }
+            GitAction::StashPop(reference) | GitAction::StashDrop(reference) => {
+                Some(reference.clone())
+            }
             GitAction::DeleteBranch(name) => Some(name.clone()),
             GitAction::CreateBranch { name, .. } | GitAction::Publish { branch: name } => {
                 Some(name.clone())
@@ -522,7 +560,8 @@ impl GitAction {
     fn talks_to_remote(&self) -> bool {
         matches!(
             self,
-            GitAction::Fetch
+            GitAction::CommitAndPush(_)
+                | GitAction::Fetch
                 | GitAction::Pull
                 | GitAction::Push
                 | GitAction::Publish { .. }
@@ -608,6 +647,10 @@ pub enum UiEvent {
         branches: Vec<warp_station_core::model::GitBranchRef>,
         recent: Vec<warp_station_core::model::GitCommitInfo>,
         unpushed: Option<std::collections::HashSet<String>>,
+        /// The repository's stash entries, newest first: one `git stash list`
+        /// rides the same read, so a stash verb's settle shows the new list
+        /// without a second round trip.
+        stashes: Vec<warp_station_core::git::cli::StashEntry>,
     },
     MergeLoaded {
         folder: String,
@@ -617,6 +660,12 @@ pub enum UiEvent {
         folder: String,
         path: String,
         error: Option<String>,
+        /// Which verb answered: a stage or a side leaves the page on the same
+        /// session, the whole-operation verbs end it.
+        action: MergeActionKind,
+        /// The operation the whole-operation verbs finished, for the toast's
+        /// wording: read before the call, since the call itself ends it.
+        operation: Option<warp_station_core::git::merge::MergeOperation>,
     },
     GitDone {
         folder: String,
@@ -987,7 +1036,7 @@ async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>) {
 /// Reads a repo's workspace off the async threads, as the event the views
 /// take it from.
 async fn workspace_loaded(folder: PathBuf) -> UiEvent {
-    let (snapshot, branches, recent, unpushed) = tokio::task::spawn_blocking({
+    let (snapshot, branches, recent, unpushed, stashes) = tokio::task::spawn_blocking({
         let folder = folder.clone();
         move || {
             (
@@ -995,17 +1044,19 @@ async fn workspace_loaded(folder: PathBuf) -> UiEvent {
                 warp_station_core::git::read::branches(&folder).unwrap_or_default(),
                 warp_station_core::git::read::recent_commits(&folder).unwrap_or_default(),
                 warp_station_core::git::read::unpushed_hashes(&folder),
+                warp_station_core::git::cli::stash_entries(&folder),
             )
         }
     })
     .await
-    .unwrap_or((None, Vec::new(), Vec::new(), None));
+    .unwrap_or((None, Vec::new(), Vec::new(), None, Vec::new()));
     UiEvent::ChangesLoaded {
         folder: folder.to_string_lossy().to_string(),
         snapshot,
         branches,
         recent,
         unpushed,
+        stashes,
     }
 }
 
@@ -2318,6 +2369,16 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 path,
                 action,
             } => {
+                // the whole-operation verbs end what they act on, so the name
+                // for the toast is read before the call, not after
+                let operation = match action {
+                    MergeActionKind::Continue | MergeActionKind::Abort => {
+                        warp_station_core::git::merge::operation(&folder)
+                    }
+                    MergeActionKind::Stage
+                    | MergeActionKind::TakeOurs
+                    | MergeActionKind::TakeTheirs => None,
+                };
                 let outcome = match action {
                     MergeActionKind::Stage => {
                         warp_station_core::git::cli::stage(&folder, &path).await
@@ -2330,11 +2391,19 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         warp_station_core::git::cli::take_side(&folder, &path, MergeSide::Theirs)
                             .await
                     }
+                    // the two whole-operation verbs read the operation off the
+                    // repository itself: by the time they run the page may be
+                    // drawing a session another process already moved
+                    MergeActionKind::Continue | MergeActionKind::Abort => {
+                        operation_verb(&folder, action).await
+                    }
                 };
                 let _ = evt_tx.send_blocking(UiEvent::MergeActionDone {
                     folder: folder.to_string_lossy().to_string(),
                     path,
                     error: outcome.error,
+                    action,
+                    operation,
                 });
             }
             NetCommand::LoadHistory { folder } => {
@@ -2514,6 +2583,37 @@ where
     announce_warp(evt_tx, announced, false);
 }
 
+/// The two Merge page verbs that act on the whole stopped operation rather
+/// than one path. The operation is read from the repository, not from the page's
+/// session, because a rebase can stop again on its next commit: the answer is
+/// the new session either way, and the page reloads from the index.
+async fn operation_verb(
+    folder: &Path,
+    action: MergeActionKind,
+) -> warp_station_core::git::cli::GitOutcome {
+    let Some(operation) = warp_station_core::git::merge::operation(folder) else {
+        return warp_station_core::git::cli::GitOutcome {
+            ok: false,
+            error: Some("no operation is stopped".into()),
+        };
+    };
+    match action {
+        MergeActionKind::Continue => {
+            warp_station_core::git::cli::continue_operation(folder, operation).await
+        }
+        MergeActionKind::Abort => {
+            warp_station_core::git::cli::abort_operation(folder, operation).await
+        }
+        // the per-path verbs never reach here: their caller matches them first
+        MergeActionKind::Stage | MergeActionKind::TakeOurs | MergeActionKind::TakeTheirs => {
+            warp_station_core::git::cli::GitOutcome {
+                ok: false,
+                error: Some("not a whole-operation verb".into()),
+            }
+        }
+    }
+}
+
 /// Runs one git mutation and streams its settle events: the toast, the fresh
 /// workspace read and the repo's status probe, in that order. The caller holds
 /// the repo's lock for the whole call, so no read or probe sees the repo
@@ -2590,6 +2690,45 @@ async fn plain_git_action(
                 None,
             ),
         },
+        GitAction::Amend(message) => match cli::amend_commit(folder, message).await {
+            Some(hash) => (true, None, Some(hash)),
+            None => (
+                false,
+                Some("nothing to amend, or git rejected it".into()),
+                None,
+            ),
+        },
+        GitAction::CommitAndPush(message) => {
+            // the commit decides whether the push runs: pushing a tree that
+            // never got committed would move the previous tip instead
+            match cli::commit(folder, message).await {
+                Some(hash) => {
+                    let pushed = cli::push(folder).await;
+                    (pushed.ok, pushed.error, Some(hash))
+                }
+                None => (
+                    false,
+                    Some("nothing staged, or git rejected it".into()),
+                    None,
+                ),
+            }
+        }
+        GitAction::UndoCommit => {
+            let outcome = cli::undo_last_commit(folder).await;
+            (outcome.ok, outcome.error, None)
+        }
+        GitAction::StashPush(message) => {
+            let outcome = cli::stash_push(folder, message).await;
+            (outcome.ok, outcome.error, None)
+        }
+        GitAction::StashPop(reference) => {
+            let outcome = cli::stash_pop(folder, reference).await;
+            (outcome.ok, outcome.error, None)
+        }
+        GitAction::StashDrop(reference) => {
+            let outcome = cli::stash_drop(folder, reference).await;
+            (outcome.ok, outcome.error, None)
+        }
         GitAction::Checkout(branch) => {
             let outcome = cli::checkout(folder, branch).await;
             (outcome.ok, outcome.error, None)

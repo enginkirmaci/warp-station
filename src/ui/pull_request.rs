@@ -1342,6 +1342,7 @@ impl PullRequestView {
                         warpui_kit_diff::DiffOptions {
                             mode: diff_controls::kit_mode(self.diff_view),
                             wrap: self.diff_wrap,
+                            search: None,
                         },
                         &self.diff_scroll,
                         theme::font_mono_meta(),
@@ -1873,6 +1874,7 @@ impl PullRequestView {
                         warpui_kit_diff::DiffOptions {
                             mode: diff_controls::kit_mode(self.diff_view),
                             wrap: self.diff_wrap,
+                            search: None,
                         },
                         &self.commit_scroll,
                         theme::font_mono_meta(),

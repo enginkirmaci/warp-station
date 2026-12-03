@@ -99,10 +99,10 @@ pub fn probe(folder: &Path) -> Option<Probe> {
             has_remote,
             branch_on_remote,
             github_web_url,
-            // the rail follows the unmerged index, not just the operation:
-            // once every path is resolved the page has nothing left to show
-            merge: MergeOperation::of_state(repo.state())
-                .filter(|_| repo.index().is_ok_and(|index| index.has_conflicts())),
+            // the operation, not the unmerged index: once every path is
+            // staged the operation is still stopped and only Continue or
+            // Abort ends it, so the Merge page has to stay reachable
+            merge: MergeOperation::of_state(repo.state()),
         })
     })
     .flatten()

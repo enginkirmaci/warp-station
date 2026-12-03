@@ -103,7 +103,11 @@ impl Render for DiffDemo {
                 .child(render_diff_with(
                     patch,
                     None,
-                    DiffOptions { mode, wrap: false },
+                    DiffOptions {
+                        mode,
+                        wrap: false,
+                        search: None,
+                    },
                     theme::font_control(),
                     window,
                     cx,

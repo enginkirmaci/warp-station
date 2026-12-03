@@ -5,7 +5,7 @@
 //! never take this path). Args pass as a list; std applies the
 //! CommandLineToArgvW-compatible quoting, so no manual quoting helper exists.
 
-use crate::git::merge::MergeSide;
+use crate::git::merge::{MergeOperation, MergeSide};
 use crate::git::read;
 use crate::model::GitSyncResult;
 use crate::process::{self, ProcessRunOptions};
@@ -65,8 +65,8 @@ async fn run_git(
     run_git_with_env(working_dir, args, timeout, max_output_bytes, &[]).await
 }
 
-/// [`run_git`] with extra environment entries, for the one command that would
-/// otherwise open an editor (`git merge --continue`).
+/// [`run_git`] with extra environment entries, for the commands that would
+/// otherwise open an editor (`git merge --continue` and its siblings).
 async fn run_git_with_env(
     working_dir: &Path,
     args: &[String],
@@ -324,6 +324,22 @@ fn merge_stopped(folder: &Path) -> bool {
         .is_some()
 }
 
+/// How many paths the index still lists as unmerged. git's own continue verbs
+/// refuse on a non-zero count, and asking the index first lets the refusal
+/// name the count instead of echoing git's paragraph.
+fn unmerged_count(folder: &Path) -> usize {
+    let Ok(repo) = git2::Repository::open(folder) else {
+        return 0;
+    };
+    let Ok(index) = repo.index() else {
+        return 0;
+    };
+    let Ok(conflicts) = index.conflicts() else {
+        return 0;
+    };
+    conflicts.flatten().count()
+}
+
 /// `git merge --no-edit <branch>` into the checked-out branch. A merge that
 /// stops on conflicts is a state, not a failure: the index carries them and
 /// the merge editor takes over, so the outcome is ok either way, and only a
@@ -357,6 +373,62 @@ pub async fn publish_branch(folder: &Path, branch: &str) -> GitSyncResult {
     sync(folder, &["push".into(), "-u".into(), remote, branch.into()])
         .await
         .into_sync_result()
+}
+
+/// Finishes the stopped operation once every path is staged: `git merge
+/// --continue` and its rebase/cherry-pick/revert siblings. git opens the
+/// message editor for all four, and `GIT_EDITOR=:` answers it with the message
+/// the operation already prepared — the same text `--no-edit` would keep — so
+/// the call never blocks on a terminal this process does not own.
+pub async fn continue_operation(folder: &Path, operation: MergeOperation) -> GitOutcome {
+    // the page greys its Continue out on the same count, so this guard is the
+    // backstop for a stale draw rather than the usual path
+    let left = unmerged_count(folder);
+    if left > 0 {
+        return GitOutcome {
+            ok: false,
+            error: Some(format!(
+                "{left} path{} still unmerged — stage {them} first",
+                if left == 1 { "" } else { "s" },
+                them = if left == 1 { "it" } else { "them" },
+            )),
+        };
+    }
+    let args: Vec<String> = operation
+        .continue_args()
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    match run_git_with_env(folder, &args, SYNC_TIMEOUT, None, &[("GIT_EDITOR", ":")]).await {
+        Ok(result) => {
+            // a rebase that stops again on the next commit is a state, not a
+            // failure: the editor shows the remaining paths either way, and
+            // only an operation that ended with nothing left is done
+            if result.succeeded() || result.truncated || merge_stopped(folder) {
+                GitOutcome {
+                    ok: true,
+                    error: None,
+                }
+            } else {
+                GitOutcome::from(&result)
+            }
+        }
+        Err(err) => GitOutcome {
+            ok: false,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+/// Throws the stopped operation away: `git merge --abort` and its three
+/// siblings restore the state the repository had before it started.
+pub async fn abort_operation(folder: &Path, operation: MergeOperation) -> GitOutcome {
+    let args: Vec<String> = operation
+        .abort_args()
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    simple(folder, &args).await
 }
 
 async fn sync(folder: &Path, args: &[String]) -> GitOutcome {
@@ -539,6 +611,14 @@ pub async fn discard_file(folder: &Path, path: &str, is_staged: bool) -> bool {
 /// shell-style argument would mangle) and returns the short hash from git's
 /// "[branch abc1234] subject" output line.
 pub async fn commit(folder: &Path, message: &str) -> Option<String> {
+    commit_with_args(folder, message, &[]).await
+}
+
+/// [`commit`] with extra `git commit` flags (`--amend` is the only caller
+/// today). The message always rides a temp file: quotes, newlines and anything
+/// a shell-style argument would mangle survive, and an amend rewrites exactly
+/// the text the box showed.
+async fn commit_with_args(folder: &Path, message: &str, extra: &[&str]) -> Option<String> {
     let message_file = std::env::temp_dir().join(format!(
         "warp-station-commit-{}-{}.msg",
         std::process::id(),
@@ -551,17 +631,11 @@ pub async fn commit(folder: &Path, message: &str) -> Option<String> {
         tracing::debug!("commit message temp file failed: {err}");
         return None;
     }
-    let outcome = run_git(
-        folder,
-        &[
-            "commit".into(),
-            "-F".into(),
-            message_file.to_string_lossy().to_string(),
-        ],
-        PROCESS_TIMEOUT,
-        None,
-    )
-    .await;
+    let mut args: Vec<String> = vec!["commit".into()];
+    args.extend(extra.iter().map(|flag| flag.to_string()));
+    args.push("-F".into());
+    args.push(message_file.to_string_lossy().to_string());
+    let outcome = run_git(folder, &args, PROCESS_TIMEOUT, None).await;
     let _ = std::fs::remove_file(&message_file);
     let result = outcome.ok()?;
     let first_line = result.stdout.lines().next().unwrap_or("");
@@ -578,6 +652,121 @@ pub async fn revert_commit(folder: &Path, hash: &str) -> GitOutcome {
     simple(folder, &["revert".into(), "--no-edit".into(), hash.into()]).await
 }
 
+/// `git commit --amend -F`: the same message-file path a plain commit takes,
+/// so a subject with quotes, newlines or anything a shell would mangle is
+/// never re-quoted. An amend rewrites the tip, which is why the Changes UI
+/// only offers it behind a two-click arm.
+pub async fn amend_commit(folder: &Path, message: &str) -> Option<String> {
+    commit_with_args(folder, message, &["--amend"]).await
+}
+
+/// The last commit's full message, so the Amend arm can seed the box with
+/// what it is about to rewrite. `None` covers both "no commits yet" and a
+/// read git refused; the caller treats both as "nothing to amend".
+pub fn last_commit_message(folder: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%B"])
+        .current_dir(folder)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let message = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string();
+    (!message.is_empty()).then_some(message)
+}
+
+/// Takes the tip commit back into the index and the working tree, leaving
+/// every change staged: the one-tap undo for "I committed too early". It is
+/// on the History drill-down rather than a toolbar, because it is a rewrite
+/// and deserves the confirmation the drill-down's verbs already carry.
+pub async fn undo_last_commit(folder: &Path) -> GitOutcome {
+    simple(folder, &["reset".into(), "--soft".into(), "HEAD~1".into()]).await
+}
+
+/// `git stash push -m <message>`: parks every tracked change and returns the
+/// stash's reflog entry so the list can show it. Untracked files stay put —
+/// stashing them is the `-u` variant, which this app does not offer yet.
+/// An empty message keeps git's own `WIP on <branch>` line, which is what the
+/// toolbar's one-press Stash wants.
+pub async fn stash_push(folder: &Path, message: &str) -> GitOutcome {
+    let mut args: Vec<String> = vec!["stash".into(), "push".into()];
+    if !message.trim().is_empty() {
+        args.push("-m".into());
+        args.push(message.trim().to_string());
+    }
+    simple(folder, &args).await
+}
+
+/// One stash entry as the Changes toolbar lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    /// The index git's own commands take: `0` is the newest.
+    pub index: usize,
+    /// `stash@{0}`, the ref a person would type.
+    pub reference: String,
+    /// The message after `stash@{n}: `, or the branch name when the entry was
+    /// made without one.
+    pub message: String,
+}
+
+/// The repository's stash entries, newest first, read with one `git stash
+/// list`. A repository with no stash is an empty list, not an error: the
+/// toolbar simply shows no Stash verbs.
+pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
+    let Ok(output) = std::process::Command::new("git")
+        .args(["stash", "list", "--format=%gd%x00%gs"])
+        .current_dir(folder)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let (reference, subject) = line.split_once('\0')?;
+            // git wraps the subject two ways: an explicit `-m` becomes "On
+            // <branch>: <message>", and the no-message default is "WIP on
+            // <branch>: <sha> <subject>". The message is the useful half of
+            // the first; the branch is the useful half of the second, which
+            // is what one-press Stash produces.
+            let message = if let Some(rest) = subject.strip_prefix("WIP on ") {
+                rest.split_once(": ")
+                    .map(|(branch, _)| branch.to_string())
+                    .unwrap_or_else(|| subject.to_string())
+            } else {
+                subject
+                    .strip_prefix("On ")
+                    .and_then(|rest| rest.split_once(": "))
+                    .map(|(_, message)| message.to_string())
+                    .unwrap_or_else(|| subject.to_string())
+            };
+            Some(StashEntry {
+                index,
+                reference: reference.to_string(),
+                message,
+            })
+        })
+        .collect()
+}
+
+/// `git stash pop <ref>`: apply the entry and drop it. A conflict leaves the
+/// entry in place and the working tree stopped, which is git's own rule.
+pub async fn stash_pop(folder: &Path, reference: &str) -> GitOutcome {
+    simple(folder, &["stash".into(), "pop".into(), reference.into()]).await
+}
+
+/// `git stash drop <ref>`: throw one entry away without touching the tree.
+pub async fn stash_drop(folder: &Path, reference: &str) -> GitOutcome {
+    simple(folder, &["stash".into(), "drop".into(), reference.into()]).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +781,210 @@ mod tests {
             vec!["fetch", "--prune", "--no-tags", "origin"]
         );
         assert_eq!(fetch_args(None), vec!["fetch", "--prune"]);
+    }
+
+    /// A throwaway repository with one committed file, so the commit-shaped
+    /// verbs have a tip to rewrite and a tree to park.
+    fn repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ws-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+            .unwrap();
+        dir
+    }
+
+    fn run(folder: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(folder)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A repository stopped on one content conflict: `feature` wrote
+    /// "feature", the checked-out branch wrote "main", both from "base".
+    fn conflicted(name: &str) -> std::path::PathBuf {
+        let dir = repo(name);
+        // git2's init names the first branch after the machine's
+        // init.defaultBranch; the fixture needs one known name to come back to
+        run(&dir, &["branch", "-m", "main"]);
+        run(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+        run(&dir, &["commit", "-qam", "feature"]);
+        run(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run(&dir, &["commit", "-qam", "main"]);
+        let status = std::process::Command::new("git")
+            .args(["merge", "-q", "feature"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the merge must stop on a conflict");
+        dir
+    }
+
+    /// `--amend` keeps the subject when the box is empty and rewrites it when
+    /// the box carries text; both paths ride the same message file.
+    #[tokio::test]
+    async fn amend_rewrites_the_tip_message() {
+        let dir = repo("amend");
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+
+        let hash = amend_commit(&dir, "first, reworded").await.expect("amend");
+        assert_eq!(hash.len(), 7);
+        assert_eq!(
+            last_commit_message(&dir).as_deref(),
+            Some("first, reworded")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `reset --soft HEAD~1` puts the tip's changes back in the index, which
+    /// is the whole promise of Undo: nothing is lost, everything is staged.
+    #[tokio::test]
+    async fn undo_returns_the_tip_to_the_index() {
+        let dir = repo("undo");
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        assert!(commit(&dir, "second").await.is_some());
+
+        let outcome = undo_last_commit(&dir).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert_eq!(last_commit_message(&dir).as_deref(), Some("first"));
+
+        // the undone change is staged, not gone
+        let status = std::process::Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "a.txt");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stash round trip: park the change, read it back off the list, pop
+    /// it out, and the tree is dirty again with no entry left behind.
+    #[tokio::test]
+    async fn a_stash_reads_back_and_pops() {
+        let dir = repo("stash");
+        std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
+
+        let pushed = stash_push(&dir, "parked for later").await;
+        assert!(pushed.ok, "{:?}", pushed.error);
+
+        let entries = stash_entries(&dir);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].reference, "stash@{0}");
+        assert_eq!(entries[0].message, "parked for later");
+
+        let popped = stash_pop(&dir, &entries[0].reference).await;
+        assert!(popped.ok, "{:?}", popped.error);
+        assert!(stash_entries(&dir).is_empty(), "the pop drops the entry");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nchanged\n",
+            "the parked change is back in the working tree"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty message keeps git's own `WIP on <branch>` line and the list
+    /// turns it into the branch name, which is what the one-press Stash wants.
+    #[tokio::test]
+    async fn a_stash_without_a_message_reads_as_its_branch() {
+        let dir = repo("stash-default");
+        std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
+
+        assert!(stash_push(&dir, "").await.ok);
+        let entries = stash_entries(&dir);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].message.starts_with("WIP on "),
+            "the branch name replaces git's WIP banner: {:?}",
+            entries[0].message
+        );
+
+        let dropped = stash_drop(&dir, &entries[0].reference).await;
+        assert!(dropped.ok, "{:?}", dropped.error);
+        assert!(stash_entries(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Continue finishes the operation git had stopped: the staged resolution
+    /// becomes the merge commit, and nothing is left stopped.
+    #[tokio::test]
+    async fn continue_finishes_the_stopped_merge() {
+        let dir = conflicted("continue");
+        std::fs::write(dir.join("a.txt"), "resolved\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+
+        let outcome = continue_operation(&dir, MergeOperation::Merge).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert!(
+            crate::git::merge::session(&dir).is_none(),
+            "the operation is no longer stopped"
+        );
+        let message = last_commit_message(&dir).expect("a merge commit");
+        assert!(
+            message.starts_with("Merge branch 'feature'"),
+            "git's own merge message is kept: {message:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "resolved\n",
+            "the resolved text is what the merge committed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A continue with unmerged paths left is a refusal, not a half commit:
+    /// git says what is missing and the operation stays stopped.
+    #[tokio::test]
+    async fn continue_refuses_while_paths_are_unmerged() {
+        let dir = conflicted("continue-unmerged");
+
+        let outcome = continue_operation(&dir, MergeOperation::Merge).await;
+        assert!(!outcome.ok, "an unresolved index cannot commit");
+        assert!(
+            crate::git::merge::session(&dir).is_some(),
+            "the merge is still stopped"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Abort puts the branch back on its own last commit: the conflict text
+    /// is gone from the worktree and the index has nothing unmerged.
+    #[tokio::test]
+    async fn abort_puts_the_branch_back() {
+        let dir = conflicted("abort");
+
+        let outcome = abort_operation(&dir, MergeOperation::Merge).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert!(crate::git::merge::session(&dir).is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "main\n",
+            "the branch is back on its own commit"
+        );
+        assert_eq!(last_commit_message(&dir).as_deref(), Some("main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

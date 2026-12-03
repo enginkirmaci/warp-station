@@ -380,6 +380,17 @@ fn the_head_counts_the_patch_and_copies_its_path(cx: &mut TestAppContext) {
         "the copy button trails the counts: {copy:?} vs {removed:?}"
     );
 
+    // The head carries the way into the editor beside the copy button, so a
+    // reader is one press from fixing the line rather than a switch to a
+    // terminal or the file tree.
+    let open = vcx
+        .debug_bounds("diff-open-editor")
+        .expect("the head opens the file in the editor");
+    assert!(
+        open.origin.x > copy.origin.x,
+        "the editor verb trails the copy button: {open:?} vs {copy:?}"
+    );
+
     click(vcx, "diff-copy-path");
     let copied = vcx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(
@@ -412,6 +423,10 @@ fn a_patchless_file_shows_no_counts(cx: &mut TestAppContext) {
     assert!(
         vcx.debug_bounds("diff-copy-path").is_some(),
         "the path is still worth copying"
+    );
+    assert!(
+        vcx.debug_bounds("diff-open-editor").is_some(),
+        "and the file is still worth opening"
     );
 }
 

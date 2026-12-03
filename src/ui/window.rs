@@ -48,6 +48,351 @@ enum Tool {
 /// How wide the title bar's search field is.
 const SEARCH_W: f32 = 460.;
 
+/// One row the search popup drew, so the keyboard can open the row the cursor
+/// is on without re-deriving the group order (repositories, notes, then the
+/// code sweep). The popup's render fills it and the keys read it.
+#[derive(Clone, Debug)]
+enum SearchRow {
+    Hit(crate::store::GlobalSearchHit),
+    Code(warp_station_core::code_search::CodeHit),
+}
+
+/// One command the palette can run. The list is static and the label is the
+/// only thing filtered; the enum keeps a row from naming an action no store or
+/// view method backs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteAction {
+    FocusRepoSearch,
+    RefreshPanel,
+    ToggleRepoList,
+    ToggleFavorite,
+    ToggleArchived,
+    ShowChanges,
+    ShowHistory,
+    ShowOverview,
+    ShowPullRequests,
+    ShowIssues,
+    ShowPipelines,
+    ShowWorktrees,
+    GitFetch,
+    GitPull,
+    GitPush,
+    GitSync,
+    GitStash,
+    OpenMergeEditor,
+    CompleteMerge,
+    NextTab,
+    PreviousTab,
+    NewRepoTab,
+    CloseTab,
+    ShowArchived,
+    NeedsAttention,
+    ClearFilters,
+    OpenNotes,
+}
+
+/// One palette row: what it says, the group heading it sits under, the action
+/// it runs, and the id the recent list remembers. The id is separate from the
+/// action because two rows may run one action (a tab row and a window row),
+/// while the history has to name the row a person picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaletteCommand {
+    label: &'static str,
+    group: &'static str,
+    id: &'static str,
+    action: PaletteAction,
+}
+
+/// Every command the palette offers, in group order. A row appears only when
+/// the store state allows it, so this is the whole vocabulary rather than the
+/// screen's: [`palette_commands`] narrows it.
+const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        label: "Focus the search field",
+        group: "Window",
+        id: "focus_the_search_field",
+        action: PaletteAction::FocusRepoSearch,
+    },
+    PaletteCommand {
+        label: "Toggle the repository list",
+        group: "Window",
+        id: "toggle_the_repository_list",
+        action: PaletteAction::ToggleRepoList,
+    },
+    PaletteCommand {
+        label: "Refresh the selected repository",
+        group: "Window",
+        id: "refresh_the_selected_repository",
+        action: PaletteAction::RefreshPanel,
+    },
+    PaletteCommand {
+        label: "Open Notes",
+        group: "Window",
+        id: "open_notes",
+        action: PaletteAction::OpenNotes,
+    },
+    PaletteCommand {
+        label: "Open the selected repository in a tab",
+        group: "Repository tabs",
+        id: "open_the_selected_repository_in_a_tab",
+        action: PaletteAction::NewRepoTab,
+    },
+    PaletteCommand {
+        label: "Close the active tab",
+        group: "Repository tabs",
+        id: "close_the_active_tab",
+        action: PaletteAction::CloseTab,
+    },
+    PaletteCommand {
+        label: "Next tab",
+        group: "Repository tabs",
+        id: "next_tab",
+        action: PaletteAction::NextTab,
+    },
+    PaletteCommand {
+        label: "Previous tab",
+        group: "Repository tabs",
+        id: "previous_tab",
+        action: PaletteAction::PreviousTab,
+    },
+    PaletteCommand {
+        label: "Show the Overview tab",
+        group: "Detail",
+        id: "show_the_overview_tab",
+        action: PaletteAction::ShowOverview,
+    },
+    PaletteCommand {
+        label: "Show the Changes tab",
+        group: "Detail",
+        id: "show_the_changes_tab",
+        action: PaletteAction::ShowChanges,
+    },
+    PaletteCommand {
+        label: "Show the History tab",
+        group: "Detail",
+        id: "show_the_history_tab",
+        action: PaletteAction::ShowHistory,
+    },
+    PaletteCommand {
+        label: "Show the Worktrees tab",
+        group: "Detail",
+        id: "show_the_worktrees_tab",
+        action: PaletteAction::ShowWorktrees,
+    },
+    PaletteCommand {
+        label: "Show the Pull requests tab",
+        group: "Detail",
+        id: "show_the_pull_requests_tab",
+        action: PaletteAction::ShowPullRequests,
+    },
+    PaletteCommand {
+        label: "Show the Issues tab",
+        group: "Detail",
+        id: "show_the_issues_tab",
+        action: PaletteAction::ShowIssues,
+    },
+    PaletteCommand {
+        label: "Show the Pipelines tab",
+        group: "Detail",
+        id: "show_the_pipelines_tab",
+        action: PaletteAction::ShowPipelines,
+    },
+    PaletteCommand {
+        label: "Fetch from the remote",
+        group: "Git",
+        id: "fetch_from_the_remote",
+        action: PaletteAction::GitFetch,
+    },
+    PaletteCommand {
+        label: "Pull the remote changes",
+        group: "Git",
+        id: "pull_the_remote_changes",
+        action: PaletteAction::GitPull,
+    },
+    PaletteCommand {
+        label: "Push the local commits",
+        group: "Git",
+        id: "push_the_local_commits",
+        action: PaletteAction::GitPush,
+    },
+    PaletteCommand {
+        label: "Sync with the remote",
+        group: "Git",
+        id: "sync_with_the_remote",
+        action: PaletteAction::GitSync,
+    },
+    PaletteCommand {
+        label: "Stash the working changes",
+        group: "Git",
+        id: "stash_the_working_changes",
+        action: PaletteAction::GitStash,
+    },
+    PaletteCommand {
+        label: "Open the merge editor",
+        group: "Merge",
+        id: "open_the_merge_editor",
+        action: PaletteAction::OpenMergeEditor,
+    },
+    PaletteCommand {
+        label: "Complete the stopped operation",
+        group: "Merge",
+        id: "complete_the_stopped_operation",
+        action: PaletteAction::CompleteMerge,
+    },
+    PaletteCommand {
+        label: "Favorite or unfavorite the selected repository",
+        group: "Repositories",
+        id: "favorite_or_unfavorite_the_selected_repository",
+        action: PaletteAction::ToggleFavorite,
+    },
+    PaletteCommand {
+        label: "Archive or restore the selected repository",
+        group: "Repositories",
+        id: "archive_or_restore_the_selected_repository",
+        action: PaletteAction::ToggleArchived,
+    },
+    PaletteCommand {
+        label: "Show or hide the archived repositories",
+        group: "Repositories",
+        id: "show_or_hide_the_archived_repositories",
+        action: PaletteAction::ShowArchived,
+    },
+    PaletteCommand {
+        label: "Only the repositories that need attention",
+        group: "Repositories",
+        id: "only_the_repositories_that_need_attention",
+        action: PaletteAction::NeedsAttention,
+    },
+    PaletteCommand {
+        label: "Clear the filters",
+        group: "Repositories",
+        id: "clear_the_filters",
+        action: PaletteAction::ClearFilters,
+    },
+];
+
+/// Whether a command has something to act on right now. A row that cannot run
+/// is not drawn: a greyed row would still be a promise the palette keeps by
+/// doing nothing.
+fn palette_command_enabled(action: PaletteAction, store: &Store) -> bool {
+    let Some(entry) = store.selected_entry() else {
+        return matches!(
+            action,
+            PaletteAction::FocusRepoSearch
+                | PaletteAction::OpenNotes
+                | PaletteAction::ShowArchived
+                | PaletteAction::NeedsAttention
+                | PaletteAction::ClearFilters
+        );
+    };
+    let dirty = store.changes().is_some_and(|snapshot| {
+        !snapshot.staged_files.is_empty() || !snapshot.unstaged_files.is_empty()
+    });
+    // the rail's own flag, not the loaded session: the row must be there
+    // before the Merge page has read anything
+    let merged = store
+        .selected_repo
+        .as_ref()
+        .is_some_and(|folder| store.merge_ops.contains_key(folder));
+    // a tab row offers a move, so the tab it names must be one this repository
+    // has and is not the one already on screen
+    if let Some(tab) = palette_action_tab(action) {
+        return store.detail_tabs().contains(&tab) && store.active_detail_tab() != tab;
+    }
+    match action {
+        PaletteAction::FocusRepoSearch
+        | PaletteAction::OpenNotes
+        | PaletteAction::ShowArchived
+        | PaletteAction::NeedsAttention
+        | PaletteAction::ToggleRepoList => true,
+        PaletteAction::RefreshPanel => !store.panel_refreshing(),
+        PaletteAction::NewRepoTab => true,
+        // one tab is no strip to walk: the keys still answer, but a palette
+        // row would only say "nothing moves"
+        PaletteAction::NextTab | PaletteAction::PreviousTab => !store.repo_tabs.is_empty(),
+        PaletteAction::CloseTab => store.active_repo_tab.is_some(),
+        // the Changes toolbar's own gates: no remote offers no fetch, nothing
+        // behind offers no pull, nothing ahead offers no push
+        PaletteAction::GitFetch => entry.git_has_remote && !store.git_busy(),
+        PaletteAction::GitPull => {
+            entry.git_has_remote && entry.git_to_pull_count > 0 && !store.git_busy()
+        }
+        PaletteAction::GitPush => {
+            entry.git_has_remote
+                && entry.git_branch_published
+                && entry.git_to_push_count > 0
+                && !store.git_busy()
+        }
+        PaletteAction::GitSync => {
+            entry.git_has_remote
+                && (entry.git_to_pull_count > 0 || entry.git_to_push_count > 0)
+                && !store.git_busy()
+        }
+        PaletteAction::GitStash => dirty && !store.git_busy(),
+        PaletteAction::OpenMergeEditor | PaletteAction::CompleteMerge => merged,
+        PaletteAction::ToggleFavorite | PaletteAction::ToggleArchived => true,
+        PaletteAction::ClearFilters => {
+            !store.tag_filters.is_empty()
+                || store.group_filter.is_some()
+                || store.attention_only
+                || store.show_archived
+        }
+        // the tab rows left above; a tab action reaching here has no tab
+        PaletteAction::ShowOverview
+        | PaletteAction::ShowChanges
+        | PaletteAction::ShowHistory
+        | PaletteAction::ShowWorktrees
+        | PaletteAction::ShowPullRequests
+        | PaletteAction::ShowIssues
+        | PaletteAction::ShowPipelines => false,
+    }
+}
+
+/// The detail tab a row would open, for the rows that open one.
+fn palette_action_tab(action: PaletteAction) -> Option<crate::store::WorkspaceTab> {
+    use crate::store::WorkspaceTab;
+    match action {
+        PaletteAction::ShowOverview => Some(WorkspaceTab::Overview),
+        PaletteAction::ShowChanges => Some(WorkspaceTab::Changes),
+        PaletteAction::ShowHistory => Some(WorkspaceTab::History),
+        PaletteAction::ShowWorktrees => Some(WorkspaceTab::Worktrees),
+        PaletteAction::ShowPullRequests => Some(WorkspaceTab::PullRequests),
+        PaletteAction::ShowIssues => Some(WorkspaceTab::Issues),
+        PaletteAction::ShowPipelines => Some(WorkspaceTab::Pipelines),
+        _ => None,
+    }
+}
+
+/// The rows the palette shows right now: the static list narrowed by the
+/// context and by the field's term. Case-insensitive substring, because the
+/// labels are short and the list is small enough to read.
+///
+/// With no term the history leads: the commands a person actually runs are the
+/// ones they reach for first, and a list ordered by the source file makes them
+/// hunt every time. A term re-orders nothing — a search result list that moved
+/// under the cursor as it was typed would be worse than a fixed one.
+fn palette_commands(store: &Store, term: &str, recent: &[String]) -> Vec<PaletteCommand> {
+    let needle = term.trim().to_lowercase();
+    let mut rows: Vec<PaletteCommand> = PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| palette_command_enabled(command.action, store))
+        .filter(|command| needle.is_empty() || command.label.to_lowercase().contains(&needle))
+        .collect();
+    if needle.is_empty() {
+        // the history's order is the newest use first; a row the context has
+        // since ruled out is simply not in `rows` and keeps its place for when
+        // it comes back
+        rows.sort_by_key(|command| {
+            recent
+                .iter()
+                .position(|id| id == command.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    rows
+}
+
 /// The About screen's Legal card reads this out in the app: the license text
 /// ships with the binary, not only with the repository.
 const ABOUT_LICENSE: &str = include_str!("../../LICENSE");
@@ -80,6 +425,14 @@ pub struct MainWindow {
     summary_page: Entity<SummaryPage>,
     pomodoro_page: Entity<PomodoroPage>,
     global_search: Entity<InputState>,
+    /// The search popup's keyboard cursor: the row `Enter` opens, counted in
+    /// draw order across the popup's groups. A new term resets it to the
+    /// first row, and every render clamps it to the rows actually drawn.
+    search_cursor: usize,
+    /// The rows the last frame drew, in the same order, so the keyboard opens
+    /// exactly the row the cursor sits on. Rebuilt by every render; the popup
+    /// is one screenful at most.
+    search_openable: Vec<SearchRow>,
     /// The tools' pages, built the first time each opens.
     formatters: Option<Entity<FormattersDrawer>>,
     nuget_drawer: Option<Entity<NugetDrawer>>,
@@ -117,6 +470,26 @@ pub struct MainWindow {
     /// The sheet's focus, tracked by the card so the list underneath stops
     /// taking keys while it is open.
     shortcuts_focus: gpui::FocusHandle,
+    /// The command palette is up over everything.
+    palette_open: bool,
+    /// The palette's filter field: it owns the keys while the card is up, and
+    /// the card's keys arrive through its capture phase.
+    palette_input: Entity<InputState>,
+    /// The palette's keyboard cursor, counted in the rows the last frame drew.
+    palette_cursor: usize,
+    /// The ids of the rows the last frame drew, in draw order. The card is the
+    /// only reader besides the probes: a row's order is what the history
+    /// decides, and nothing else can name it without the list.
+    pub palette_row_ids: Vec<&'static str>,
+    /// The rows the last frame drew, in draw order, so `Enter` runs exactly the
+    /// row the cursor sits on.
+    palette_rows: Vec<PaletteCommand>,
+    /// The rows' scroll position, so a cursor that walks past the card's
+    /// height keeps its row on screen.
+    palette_scroll: gpui::ScrollHandle,
+    /// The palette's focus handle: the window root gets it back on close, so a
+    /// focused field that leaves the tree does not leave the keys dead.
+    palette_focus: gpui::FocusHandle,
 }
 
 impl MainWindow {
@@ -130,12 +503,18 @@ impl MainWindow {
         let global_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search repos, notes, code…"));
         let search_store = store.clone();
-        cx.subscribe(&global_search, move |_, field, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let term = field.read(cx).value().to_string();
-                search_store.update(cx, |store, cx| store.run_global_search(&term, cx));
-            }
-        })
+        cx.subscribe(
+            &global_search,
+            move |this, field, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let term = field.read(cx).value().to_string();
+                    // a new term is a new list: the cursor starts at its first row
+                    // instead of pointing at whatever index it held before
+                    this.search_cursor = 0;
+                    search_store.update(cx, |store, cx| store.run_global_search(&term, cx));
+                }
+            },
+        )
         .detach();
         cx.observe(&store, |this, _, cx| {
             // a second launch asked the single-instance door to bring this
@@ -199,6 +578,8 @@ impl MainWindow {
             summary_page,
             pomodoro_page,
             global_search,
+            search_cursor: 0,
+            search_openable: Vec::new(),
             formatters: None,
             nuget_drawer: None,
             clipboard_drawer: None,
@@ -218,6 +599,13 @@ impl MainWindow {
             // to open itself).
             shortcuts_open: matches!(std::env::var("WARP_STATION_SHORTCUTS").as_deref(), Ok("1")),
             shortcuts_focus: cx.focus_handle(),
+            palette_open: false,
+            palette_input: cx.new(|cx| InputState::new(window, cx).placeholder("Run a command")),
+            palette_cursor: 0,
+            palette_row_ids: Vec::new(),
+            palette_rows: Vec::new(),
+            palette_scroll: gpui::ScrollHandle::new(),
+            palette_focus: cx.focus_handle(),
         };
         // keep the root focus handle live so Escape / Ctrl+K work before the
         // first input click; inputs take focus back when the user clicks them
@@ -225,6 +613,15 @@ impl MainWindow {
         if this.shortcuts_open {
             window.focus(&this.shortcuts_focus, cx);
         }
+        // a new term is a new list: the cursor starts at its first row instead
+        // of pointing at whatever index it held before
+        cx.subscribe(&this.palette_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.palette_cursor = 0;
+                cx.notify();
+            }
+        })
+        .detach();
         // a focused field can leave the tree with its popup or page, and the
         // window's keys would die with it until the next root click
         cx.on_focus_lost(window, |this, window, cx| {
@@ -319,6 +716,27 @@ impl Render for MainWindow {
                     if key == "escape" {
                         this.close_shortcuts(window, cx);
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                // The palette's field owns the card's typing, and it has
+                // already seen the key by the time this handler runs. Escape
+                // is the card's one key here, and a chord is stopped so a
+                // Ctrl+K behind it cannot move the focus off the card.
+                if this.palette_open {
+                    if key == "escape" {
+                        this.close_palette(window, cx);
+                        cx.stop_propagation();
+                    } else if modifiers.control || modifiers.alt {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                // Ctrl+P is the palette. It stays out of the field's own
+                // chords: Ctrl+K/Ctrl+F remain the search, and the palette
+                // reaches the search as one of its rows.
+                if modifiers.control && !modifiers.shift && !modifiers.alt && key == "p" {
+                    this.open_palette(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -489,6 +907,9 @@ impl Render for MainWindow {
                     owner.update(cx, |this, cx| this.close_shortcuts(window, cx));
                 },
             ));
+        }
+        if self.palette_open {
+            root = root.child(self.render_palette(window, cx));
         }
         root
     }
@@ -1234,6 +1655,412 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Ctrl+P: the card opens on an empty term, so its rows are the whole
+    /// vocabulary it can offer in this state, and the field has the keys.
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a second Ctrl P while the card is up re-takes the field rather than
+        // closing it, so a click that moved the keys elsewhere cannot leave a
+        // card on screen that answers nothing
+        let was_open = self.palette_open;
+        self.palette_open = true;
+        self.palette_cursor = 0;
+        self.palette_input.update(cx, |field, cx| {
+            // the field is focused after the reset: a `set_value` can leave the
+            // caret anywhere, and the open card must take the keys first
+            if !was_open {
+                field.set_value("", window, cx);
+            }
+            field.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the card and hands the keyboard back to the window root.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        self.palette_open = false;
+        self.palette_input
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.palette_rows.clear();
+        self.palette_cursor = 0;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// The card's row keys. The cursor walks the drawn rows and clamps at the
+    /// ends instead of wrapping, like every other list here.
+    fn move_palette_cursor(
+        &mut self,
+        key: warpui_kit_core::list_nav::ListKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(next) = warpui_kit_core::list_nav::step(
+            Some(self.palette_cursor),
+            self.palette_rows.len(),
+            key,
+            warpui_kit_core::list_nav::DEFAULT_PAGE,
+        ) else {
+            return;
+        };
+        if next == self.palette_cursor {
+            return;
+        }
+        self.palette_cursor = next;
+        // the cursor scrolls into view on every move, like every other list
+        self.palette_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    /// The palette card: the family's scrim and chrome, one filter field, the
+    /// grouped rows and a footer. The card is the palette's own rather than
+    /// the shortcut sheet's, because that dialog draws a fixed `&[Group]` and
+    /// the list here is what the term narrows.
+    fn render_palette(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let term = self.palette_input.read(cx).value().to_string();
+        let recent = self.store.read(cx).settings().palette.recent.clone();
+        let rows = palette_commands(self.store.read(cx), &term, &recent);
+        // a shorter list pulls the cursor back with it; an empty one parks it
+        // at zero so the next term starts at the top again
+        let cursor = self.palette_cursor.min(rows.len().saturating_sub(1));
+        self.palette_cursor = cursor;
+        self.palette_row_ids = rows.iter().map(|command| command.id).collect();
+        self.palette_rows = rows.clone();
+        // the cursor scrolls into view on every move, including one a new term
+        // pulled back: a row the card cannot show is a row Enter cannot name
+        if !rows.is_empty() {
+            self.palette_scroll.scroll_to_item(cursor);
+        }
+
+        let mut list = div()
+            .id("palette-list")
+            .debug_selector(|| "palette-list".into())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .max_h(px(360.))
+            .track_scroll(&self.palette_scroll)
+            .overflow_y_scroll();
+        let mut group = "";
+        for (index, command) in rows.iter().enumerate() {
+            if command.group != group {
+                group = command.group;
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .text_size(px(theme::font_control()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_dim())
+                        .child(command.group),
+                );
+            }
+            list = list.child(self.palette_row(command, index, index == cursor, window, cx));
+        }
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .id("palette-empty")
+                    .debug_selector(|| "palette-empty".into())
+                    .px_2()
+                    .py_3()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_faint())
+                    .child("No command here answers that."),
+            );
+        }
+
+        let card = div()
+            .id("palette-card")
+            // the panel's own selector: a probe asks for the card, not the
+            // scrim behind it
+            .debug_selector(|| "palette".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Command palette")
+            .occlude()
+            .track_focus(&self.palette_focus)
+            .w(px(560.))
+            .max_w(gpui::relative(1.))
+            .max_h(gpui::relative(0.9))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::popup())
+            .shadow_lg()
+            .p_3()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    // The field's own bindings own the arrows and `Enter`, and
+                    // its handlers run before any listener above it, so the
+                    // capture phase is the one place these keys reach the
+                    // rows. Stopping there also keeps the caret still.
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveUp, _, cx| {
+                            this.move_palette_cursor(warpui_kit_core::list_nav::ListKey::Up, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveDown, _, cx| {
+                            this.move_palette_cursor(warpui_kit_core::list_nav::ListKey::Down, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MovePageUp, _, cx| {
+                            this.move_palette_cursor(
+                                warpui_kit_core::list_nav::ListKey::PageUp,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MovePageDown, _, cx| {
+                            this.move_palette_cursor(
+                                warpui_kit_core::list_nav::ListKey::PageDown,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveHome, _, cx| {
+                            this.move_palette_cursor(warpui_kit_core::list_nav::ListKey::Home, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveEnd, _, cx| {
+                            this.move_palette_cursor(warpui_kit_core::list_nav::ListKey::End, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::Enter, window, cx| {
+                            this.run_palette_selected(window, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .child(warpui_kit_core::field::text(
+                        "palette-input",
+                        &self.palette_input,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(list)
+            .child(
+                div()
+                    .debug_selector(|| "palette-keys".into())
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_faint())
+                    .child("↑↓ move")
+                    .child("↵ run")
+                    .child("Esc close"),
+            );
+        div()
+            .id("palette-scrim")
+            .debug_selector(|| "palette-scrim".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme::SCRIM)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(96.))
+            .px_4()
+            .pb_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_palette(window, cx);
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    /// One palette row: its label, its group's heading already drawn above,
+    /// and the highlight the cursor carries.
+    fn palette_row(
+        &self,
+        command: &PaletteCommand,
+        index: usize,
+        active: bool,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let action = command.action;
+        div()
+            .id(("palette-row", index as u64))
+            // the cursor's own selector rides the active row, so a probe can
+            // read where the keyboard is without a pixel comparison
+            .debug_selector(move || {
+                if active {
+                    format!("palette-row-cursor-{index}")
+                } else {
+                    format!("palette-row-{index}")
+                }
+            })
+            .a11y_option(command.label, active)
+            .cursor_pointer()
+            .rounded(px(6.))
+            .px_2()
+            .py_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::font_body()))
+            .text_color(theme::text())
+            .when(active, |row| row.bg(theme::raised()))
+            .hover(|row| row.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // a press is the same move Enter makes, in the same order
+                this.palette_cursor = index;
+                this.close_palette(window, cx);
+                this.run_palette_command(action, window, cx);
+            }))
+            .child(command.label)
+            .into_any_element()
+    }
+
+    /// Runs the row the cursor sits on and closes the card. Every arm names an
+    /// existing store or page method; the palette invents no behaviour.
+    fn run_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = self.palette_rows.get(self.palette_cursor).copied() else {
+            return;
+        };
+        // the card leaves first: a row that wants the keyboard itself (the
+        // search field) must not be handed it and then lose it to the close
+        self.close_palette(window, cx);
+        tracing::info!("PALETTE RUN id={}", command.id);
+        // the history is written before the verb runs, so a command that
+        // opens another surface is still the first row next time
+        self.store
+            .update(cx, |store, cx| store.note_palette_command(command.id, cx));
+        self.run_palette_command(command.action, window, cx);
+    }
+
+    fn run_palette_command(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // a tab row opens the tab its label names; no other arm moves the
+        // detail pane, so the tab rows keep one path
+        if let Some(tab) = palette_action_tab(action) {
+            self.store.update(cx, |s, cx| s.open_detail_tab(tab, cx));
+            return;
+        }
+        match action {
+            PaletteAction::FocusRepoSearch => {
+                self.global_search.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.select_all(window, cx);
+                });
+            }
+            PaletteAction::RefreshPanel => {
+                self.store.update(cx, |s, cx| s.refresh_panel(cx));
+            }
+            PaletteAction::ToggleRepoList => {
+                self.repos_page.update(cx, |page, cx| page.toggle_list(cx));
+            }
+            PaletteAction::OpenNotes => self.launch_notes(None, cx),
+            PaletteAction::NewRepoTab => {
+                self.open_selected_in_tab(cx);
+            }
+            PaletteAction::CloseTab => {
+                let active = self.store.read(cx).active_repo_tab.clone();
+                if let Some(folder) = active {
+                    self.store.update(cx, |s, cx| s.close_repo_tab(&folder, cx));
+                }
+            }
+            PaletteAction::NextTab => {
+                self.store.update(cx, |s, cx| s.cycle_repo_tab(1, cx));
+            }
+            PaletteAction::PreviousTab => {
+                self.store.update(cx, |s, cx| s.cycle_repo_tab(-1, cx));
+            }
+            PaletteAction::GitFetch => {
+                self.store
+                    .update(cx, |s, cx| s.run_git(crate::net::GitAction::Fetch, cx));
+            }
+            PaletteAction::GitPull => {
+                self.store
+                    .update(cx, |s, cx| s.run_git(crate::net::GitAction::Pull, cx));
+            }
+            PaletteAction::GitPush => {
+                self.store
+                    .update(cx, |s, cx| s.run_git(crate::net::GitAction::Push, cx));
+            }
+            PaletteAction::GitSync => {
+                self.store
+                    .update(cx, |s, cx| s.run_git(crate::net::GitAction::Sync, cx));
+            }
+            PaletteAction::GitStash => {
+                self.store.update(cx, |s, cx| {
+                    s.run_git(crate::net::GitAction::StashPush(String::new()), cx)
+                });
+            }
+            PaletteAction::OpenMergeEditor => {
+                self.store.update(cx, |s, cx| s.open_merge_editor(cx));
+            }
+            PaletteAction::CompleteMerge => {
+                if let Some(folder) = self.store.read(cx).merge_target() {
+                    self.store.update(cx, |s, cx| s.continue_merge(folder, cx));
+                }
+            }
+            PaletteAction::ToggleFavorite => {
+                let folder = self.store.read(cx).selected_repo.clone();
+                if let Some(folder) = folder {
+                    self.store
+                        .update(cx, |s, cx| s.toggle_favorite(&folder, cx));
+                }
+            }
+            PaletteAction::ToggleArchived => {
+                let folder = self.store.read(cx).selected_repo.clone();
+                if let Some(folder) = folder {
+                    self.store
+                        .update(cx, |s, cx| s.toggle_repo_archived(&folder, cx));
+                }
+            }
+            PaletteAction::ShowArchived => {
+                self.store.update(cx, |s, cx| s.toggle_show_archived(cx));
+            }
+            PaletteAction::NeedsAttention => {
+                let on = !self.store.read(cx).attention_only;
+                self.store.update(cx, |s, cx| s.set_attention_only(on, cx));
+            }
+            PaletteAction::ClearFilters => {
+                self.store.update(cx, |s, cx| s.clear_filters(cx));
+            }
+            PaletteAction::ShowOverview
+            | PaletteAction::ShowChanges
+            | PaletteAction::ShowHistory
+            | PaletteAction::ShowWorktrees
+            | PaletteAction::ShowPullRequests
+            | PaletteAction::ShowIssues
+            | PaletteAction::ShowPipelines => {}
+        }
+    }
+
     /// The global-search results popup under the titlebar field.
     fn render_search_popup(
         &mut self,
@@ -1256,6 +2083,9 @@ impl MainWindow {
             )
         };
         if hits.is_empty() && code_hits.is_empty() {
+            // an empty popup has no row to open, so the cursor goes with it
+            self.search_openable.clear();
+            self.search_cursor = 0;
             // the popup shows a footer while focused; a hint beats a stale
             // "No matches" during the debounced background search — either
             // half of it (repo/note or the ripgrep sweep)
@@ -1291,6 +2121,15 @@ impl MainWindow {
         let query = self.global_search.read(cx).value().trim().to_string();
         let mut rows = div().flex().flex_col().gap_0p5();
         let mut shown = 0usize;
+        // The rows this frame draws, in draw order: the keyboard's cursor
+        // indexes this list, so the highlight and `Enter` can never disagree
+        // about which row is current.
+        let mut openable: Vec<SearchRow> = Vec::new();
+        // the cursor starts where the previous frame's list put it: a term
+        // that narrowed the rows pulls it back into range
+        let cursor = self
+            .search_cursor
+            .min(self.search_openable.len().saturating_sub(1));
 
         let repos: Vec<&crate::store::GlobalSearchHit> = hits
             .iter()
@@ -1307,17 +2146,23 @@ impl MainWindow {
                     continue;
                 };
                 let hit_for_click = hit.clone();
+                let row_ix = openable.len();
+                openable.push(SearchRow::Hit(hit.clone()));
                 rows = rows.child(
-                    search_hit_row(
-                        index,
-                        "search-hit",
-                        "icons/icon-folder.svg",
-                        marked_text(name, &query, theme::text_dim(), false),
-                        marked_text(folder, &query, theme::text_faint(), true),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_search_hit(&hit_for_click, window, cx);
-                    })),
+                    search_row_shell(row_ix, row_ix == cursor).child(
+                        search_hit_row(
+                            index,
+                            "search-hit",
+                            "icons/icon-folder.svg",
+                            marked_text(name, &query, theme::text_dim(), false),
+                            marked_text(folder, &query, theme::text_faint(), true),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.activate_search_hit(&hit_for_click, window, cx);
+                            },
+                        )),
+                    ),
                 );
             }
         }
@@ -1337,17 +2182,23 @@ impl MainWindow {
                     continue;
                 };
                 let hit_for_click = hit.clone();
+                let row_ix = openable.len();
+                openable.push(SearchRow::Hit(hit.clone()));
                 rows = rows.child(
-                    search_hit_row(
-                        index,
-                        "search-note",
-                        "icons/icon-note.svg",
-                        marked_text(title, &query, theme::text_dim(), false),
-                        marked_text(excerpt, &query, theme::text_faint(), false),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_search_hit(&hit_for_click, window, cx);
-                    })),
+                    search_row_shell(row_ix, row_ix == cursor).child(
+                        search_hit_row(
+                            index,
+                            "search-note",
+                            "icons/icon-note.svg",
+                            marked_text(title, &query, theme::text_dim(), false),
+                            marked_text(excerpt, &query, theme::text_faint(), false),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.activate_search_hit(&hit_for_click, window, cx);
+                            },
+                        )),
+                    ),
                 );
             }
         }
@@ -1361,6 +2212,8 @@ impl MainWindow {
             }
             shown += 1;
             let hit_for_click = hit.clone();
+            let row_ix = openable.len();
+            openable.push(SearchRow::Code(hit.clone()));
             let file_name = hit
                 .abs_path
                 .file_name()
@@ -1380,87 +2233,93 @@ impl MainWindow {
                 hit.excerpt[safe_end..].to_string(),
             );
             rows = rows.child(
-                div()
-                    .id(("search-code-hit", index as u64))
-                    .debug_selector(move || format!("search-code-hit-{index}"))
-                    .a11y_button(format!("{}:{} — {}", file_name, hit.line, hit.rel_path))
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .overflow_hidden()
-                    .hover(|s| s.bg(theme::hover_bg()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_code_hit(hit_for_click.clone(), window, cx);
-                    }))
-                    .child(icon(
-                        "icons/icon-code.svg",
-                        px(theme::icon_small()),
-                        theme::text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::font_body()))
-                                            .text_color(theme::text_dim())
-                                            .child(file_name),
-                                    )
-                                    .when(!dir.is_empty(), |title| {
-                                        title.child(
+                search_row_shell(row_ix, row_ix == cursor).child(
+                    div()
+                        .id(("search-code-hit", index as u64))
+                        .debug_selector(move || format!("search-code-hit-{index}"))
+                        .a11y_button(format!("{}:{} — {}", file_name, hit.line, hit.rel_path))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .overflow_hidden()
+                        .hover(|s| s.bg(theme::hover_bg()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_code_hit(hit_for_click.clone(), window, cx);
+                        }))
+                        .child(icon(
+                            "icons/icon-code.svg",
+                            px(theme::icon_small()),
+                            theme::text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(
                                             div()
-                                                .text_size(px(theme::font_control()))
-                                                .text_color(theme::text_faint())
-                                                .child(dir),
+                                                .text_size(px(theme::font_body()))
+                                                .text_color(theme::text_dim())
+                                                .child(file_name),
                                         )
-                                    }),
-                            )
-                            // inline styling = one row of separately styled
-                            // text segments; nowrap keeps the three pieces on
-                            // the excerpt's single line
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(theme::font_control()))
-                                    .child(div().text_color(theme::text_faint()).child(before))
-                                    .child(
-                                        div()
-                                            .rounded(px(2.))
-                                            .bg(theme::accent_soft())
-                                            .text_color(theme::accent_ink())
-                                            .child(matched),
-                                    )
-                                    .child(div().text_color(theme::text_faint()).child(after)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .ml_auto()
-                            .text_size(px(theme::font_control()))
-                            .text_color(theme::text_faint())
-                            .child(format!(":{}", hit.line)),
-                    ),
+                                        .when(!dir.is_empty(), |title| {
+                                            title.child(
+                                                div()
+                                                    .text_size(px(theme::font_control()))
+                                                    .text_color(theme::text_faint())
+                                                    .child(dir),
+                                            )
+                                        }),
+                                )
+                                // inline styling = one row of separately styled
+                                // text segments; nowrap keeps the three pieces on
+                                // the excerpt's single line
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(theme::font_control()))
+                                        .child(div().text_color(theme::text_faint()).child(before))
+                                        .child(
+                                            div()
+                                                .rounded(px(2.))
+                                                .bg(theme::accent_soft())
+                                                .text_color(theme::accent_ink())
+                                                .child(matched),
+                                        )
+                                        .child(div().text_color(theme::text_faint()).child(after)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .ml_auto()
+                                .text_size(px(theme::font_control()))
+                                .text_color(theme::text_faint())
+                                .child(format!(":{}", hit.line)),
+                        ),
+                ),
             );
         }
+        // the keyboard walks this frame's rows: a shorter list (a sweep that
+        // settled, a term that narrowed) pulls the cursor back with it
+        self.search_cursor = cursor.min(openable.len().saturating_sub(1));
+        self.search_openable = openable;
         let mut popup = div()
             .id("search-popup")
             .debug_selector(|| "search-popup".into())
@@ -1487,6 +2346,25 @@ impl MainWindow {
                     .child("searching code…"),
             );
         }
+        // The rows answer the keyboard now, so the popup says so: a hint line
+        // is cheaper than a user discovering it by pressing Enter.
+        popup = popup.child(
+            div()
+                .debug_selector(|| "search-popup-keys".into())
+                .mt_1()
+                .pt_1()
+                .px_2()
+                .border_t_1()
+                .border_color(theme::hairline())
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_faint())
+                .child("↑↓ gezin")
+                .child("↵ aç")
+                .child("Ctrl ↵ sekmede aç"),
+        );
         Some(popup.into_any_element())
     }
 
@@ -1496,10 +2374,85 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_search_hit_in(hit, false, window, cx);
+    }
+
+    /// The row under the keyboard cursor, or `None` while the popup is closed.
+    /// The cursor addresses the frame's own row list, so it always names a row
+    /// that is actually on screen.
+    fn selected_search_row(&self) -> Option<SearchRow> {
+        self.search_openable.get(self.search_cursor).cloned()
+    }
+
+    /// Opens the row the keyboard cursor sits on. `new_tab` is the
+    /// `Ctrl`+`Enter` variant: a repository hit opens as its own tab instead of
+    /// a preview, the explorer's double click; every other kind has one place
+    /// to open and ignores it.
+    fn open_selected_search_row(
+        &mut self,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.selected_search_row() else {
+            return;
+        };
+        match row {
+            SearchRow::Hit(hit) => self.activate_search_hit_in(&hit, new_tab, window, cx),
+            SearchRow::Code(hit) => self.activate_code_hit(hit, window, cx),
+        }
+    }
+
+    /// The popup's row keys. The cursor steps through the drawn rows and
+    /// stops at the ends instead of wrapping, like every other list here.
+    fn move_search_cursor(
+        &mut self,
+        key: warpui_kit_core::list_nav::ListKey,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.search_openable.len();
+        if len == 0 {
+            return;
+        }
+        let Some(next) = warpui_kit_core::list_nav::step(
+            Some(self.search_cursor),
+            len,
+            key,
+            warpui_kit_core::list_nav::DEFAULT_PAGE,
+        ) else {
+            return;
+        };
+        self.search_cursor = next;
+        cx.notify();
+    }
+
+    /// Whether the search field owns the keyboard and its popup has rows: the
+    /// one state where `↑`/`↓`/`Enter` belong to the results instead of the
+    /// app.
+    fn search_popup_has_the_keys(&self, window: &Window, cx: &App) -> bool {
+        !self.search_openable.is_empty()
+            && self
+                .global_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn activate_search_hit_in(
+        &mut self,
+        hit: &crate::store::GlobalSearchHit,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match hit {
             crate::store::GlobalSearchHit::Repo { folder, .. } => {
                 self.section = Section::Repos;
-                self.store.update(cx, |s, cx| s.pick_repo(folder, cx));
+                if new_tab {
+                    self.store.update(cx, |s, cx| s.open_repo_tab(folder, cx));
+                } else {
+                    self.store.update(cx, |s, cx| s.pick_repo(folder, cx));
+                }
             }
             crate::store::GlobalSearchHit::Note { path, .. } => {
                 self.launch_notes(Some(path.clone()), cx);
@@ -1508,6 +2461,8 @@ impl MainWindow {
         self.global_search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.store.update(cx, |s, cx| s.run_global_search("", cx));
+        self.search_openable.clear();
+        self.search_cursor = 0;
         cx.notify();
     }
 
@@ -1535,6 +2490,8 @@ impl MainWindow {
         self.global_search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.store.update(cx, |s, cx| s.run_global_search("", cx));
+        self.search_openable.clear();
+        self.search_cursor = 0;
         cx.notify();
     }
 
@@ -1577,6 +2534,26 @@ fn search_group(title: &'static str) -> gpui::AnyElement {
 }
 
 /// One search hit's shell: the kind's glyph over a title and a detail line.
+/// The wrapper the keyboard cursor highlights. It carries the row's selector
+/// too, so a press-through target and the keyboard's target stay one element
+/// whatever the row's own internals are.
+fn search_row_shell(row_ix: usize, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("search-row", row_ix as u64))
+        // the cursor's own selector rides the highlighted row, so a probe can
+        // read where the keyboard is without a pixel comparison
+        .debug_selector(move || {
+            if active {
+                format!("search-cursor-{row_ix}")
+            } else {
+                format!("search-row-{row_ix}")
+            }
+        })
+        .relative()
+        .rounded_md()
+        .when(active, |d| d.bg(theme::raised()))
+}
+
 fn search_hit_row(
     index: usize,
     id: &'static str,
@@ -2002,6 +2979,85 @@ impl MainWindow {
                     .min_w(px(160.))
                     .flex_shrink_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // The results' keys. A single-line input binds `↑`/`↓`
+                    // and `Enter` to its own caret actions unconditionally, and
+                    // those handlers run before any key listener above it, so
+                    // the capture phase is the one place that sees the key
+                    // first — the same seam warp-notes' palette uses for Home
+                    // and End. A closed popup has no rows and leaves every key
+                    // to the field.
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveUp, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(warpui_kit_core::list_nav::ListKey::Up, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveDown, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(warpui_kit_core::list_nav::ListKey::Down, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MovePageUp, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(warpui_kit_core::list_nav::ListKey::PageUp, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MovePageDown, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(
+                                warpui_kit_core::list_nav::ListKey::PageDown,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveHome, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(warpui_kit_core::list_nav::ListKey::Home, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveEnd, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            this.move_search_cursor(warpui_kit_core::list_nav::ListKey::End, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, action: &gpui_kit::component::input::Enter, window, cx| {
+                            if !this.search_popup_has_the_keys(window, cx) {
+                                return;
+                            }
+                            // Ctrl+Enter is the "open in a second place" chord
+                            // every list here answers; for a repository row it
+                            // opens a tab of its own. The input's own binding
+                            // spells it `secondary`, so read that instead of
+                            // the live modifier state.
+                            let new_tab = action.secondary;
+                            this.open_selected_search_row(new_tab, window, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
                     .child(
                         warpui_kit_core::field::boxed(
                             "global-search-field",

@@ -7,6 +7,15 @@
 //! while it is off instead of disappearing. The AI section's harness radio
 //! scopes the Model and Variant pickers to warp-agent's catalog, and it manages
 //! the wand prompt templates.
+//!
+//! The filter field under the page title keeps the rows of every section whose
+//! visible label contains the term, each block under its section's heading, and
+//! says so quietly when nothing survives. It is a view over rows that are still
+//! built from the same fields, so autosave and every row selector stay live
+//! under it. It stays pointer-focusable and claims no chord: Ctrl+K and Ctrl+F
+//! are the window's global search, and plain letters belong to the lists. Escape
+//! clears a non-empty filter, and an empty one falls through to the window, which
+//! leaves the section.
 
 use crate::net::TemplateOp;
 use crate::store::{Pane, Store};
@@ -125,6 +134,9 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 10] = [
 
 pub struct SettingsPage {
     pub store: Entity<Store>,
+    /// The page's filter term: a view over the open section's rows, never a
+    /// setting, so it neither autosaves nor survives a launch.
+    filter: Entity<InputState>,
     // General
     show_tooltips: bool,
     start_minimized: bool,
@@ -331,6 +343,225 @@ fn topic(title: &'static str) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// A built row and the visible label the filter reads. The row is the real one:
+/// its listener, control and `settings-row-*` selector are the page's, so a
+/// surviving row behaves exactly as it does unfiltered.
+struct FilteredRow {
+    label: String,
+    element: gpui::AnyElement,
+}
+
+impl FilteredRow {
+    fn new(label: impl Into<String>, element: gpui::AnyElement) -> Self {
+        Self {
+            label: label.into(),
+            element,
+        }
+    }
+}
+
+/// One section's run of rows, filtered as it is built.
+///
+/// The term only decides whether a built row joins the run; nothing here changes
+/// the page's state. A topic leaves the run when no row under it survived, and
+/// the first surviving row keeps the run's top rule, so a filtered section reads
+/// as if it had always been that short. A switch whose child matched comes along
+/// even without a match of its own: its fields are inert without it, and the
+/// screen would ask the reader to flip something that is not there.
+struct SectionRows {
+    term: String,
+    items: Vec<SectionItem>,
+    /// A switch the term dropped, held until its own `children` run says whether
+    /// any of the rows it masters survived.
+    pending_master: Option<gpui::AnyElement>,
+}
+
+enum SectionItem {
+    Topic(&'static str),
+    Row(gpui::AnyElement),
+}
+
+impl SectionRows {
+    fn new(term: &str) -> Self {
+        Self {
+            term: term.trim().to_lowercase(),
+            items: Vec::new(),
+            pending_master: None,
+        }
+    }
+
+    /// Whether nothing survived yet: the `first` flag a kit row takes, and what
+    /// the section body passes for it.
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Whether this row's visible label contains the term. A blank term keeps
+    /// every row, so an unfiltered page draws exactly what it drew before.
+    fn matches(&self, label: &str) -> bool {
+        self.term.is_empty() || label.to_lowercase().contains(&self.term)
+    }
+
+    fn keep(&mut self, label: &str, element: gpui::AnyElement) {
+        // anything between a master and its children ends that chance
+        self.pending_master = None;
+        if self.matches(label) {
+            self.items.push(SectionItem::Row(element));
+        }
+    }
+
+    /// A row that masters the block after it: kept on its own label, or held
+    /// while the term decides whether its children survive.
+    fn keep_master(&mut self, label: &str, element: gpui::AnyElement) {
+        self.pending_master = None;
+        if self.matches(label) {
+            self.items.push(SectionItem::Row(element));
+        } else {
+            self.pending_master = Some(element);
+        }
+    }
+
+    fn topic(&mut self, title: &'static str) {
+        self.pending_master = None;
+        self.items.push(SectionItem::Topic(title));
+    }
+
+    // ---- the kit's row vocabulary, with the label the filter reads ----------
+
+    fn switch_row(
+        &mut self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        selector: impl Into<SharedString>,
+        checked: bool,
+        first: bool,
+        on_toggle: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    ) {
+        self.keep_master(
+            label,
+            kit_settings::switch_row(id, label, selector, checked, first, on_toggle),
+        );
+    }
+
+    // the kit's own seven parameters plus the run they join; the wrapper must
+    // mirror that signature or every call site would change shape
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `kit_settings::switch_row_with_desc` plus the run"
+    )]
+    fn switch_row_with_desc(
+        &mut self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        selector: impl Into<SharedString>,
+        desc: impl Into<SharedString>,
+        checked: bool,
+        first: bool,
+        on_toggle: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    ) {
+        self.keep_master(
+            label,
+            kit_settings::switch_row_with_desc(
+                id, label, selector, desc, checked, first, on_toggle,
+            ),
+        );
+    }
+
+    fn row_with_desc(
+        &mut self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        desc: impl Into<SharedString>,
+        control: impl IntoElement,
+        first: bool,
+    ) {
+        self.keep(
+            label,
+            kit_settings::row_with_desc(id, label, desc, control, first),
+        );
+    }
+
+    fn stack_row(
+        &mut self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        control: impl IntoElement,
+        first: bool,
+    ) {
+        self.keep(label, kit_settings::stack_row(id, label, control, first));
+    }
+
+    /// The rows a switch masters, filtered by their labels and indented as one
+    /// block. A dropped child leaves no indent behind, and a surviving child
+    /// keeps the switch above it: its fields are inert without their master.
+    fn children(&mut self, rows: Vec<FilteredRow>, master_off: bool) {
+        let kept: Vec<gpui::AnyElement> = rows
+            .into_iter()
+            .filter(|row| self.matches(&row.label))
+            .map(|row| row.element)
+            .collect();
+        // a dropped master with no surviving child stays dropped
+        let master = self.pending_master.take();
+        if kept.is_empty() {
+            return;
+        }
+        if let Some(master) = master {
+            self.items.push(SectionItem::Row(master));
+        }
+        for element in child_rows(kept, master_off) {
+            self.items.push(SectionItem::Row(element));
+        }
+    }
+
+    /// Keep a row a helper already labelled. The helper still builds its real
+    /// control and selector; only the decision to draw it is the term's.
+    fn filtered(&mut self, row: FilteredRow) {
+        self.keep(&row.label, row.element);
+    }
+
+    /// The rows as the section draws them: a topic whose block lost every row
+    /// does not draw, and neither does a trailing topic.
+    fn finish(self) -> Vec<gpui::AnyElement> {
+        let mut rows = Vec::with_capacity(self.items.len());
+        let mut pending: Option<&'static str> = None;
+        for item in self.items {
+            match item {
+                SectionItem::Topic(title) => pending = Some(title),
+                SectionItem::Row(element) => {
+                    if let Some(title) = pending.take() {
+                        rows.push(topic(title));
+                    }
+                    rows.push(element);
+                }
+            }
+        }
+        rows
+    }
+}
+
+/// The page's one quiet line instead of an empty filtered view.
+fn no_match_line() -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "settings-empty".into())
+        .py_6()
+        .text_size(px(theme::font_meta()))
+        .text_color(theme::text_muted())
+        .child("No settings match")
+        .into_any_element()
+}
+
+/// A section's heading over its surviving rows. The page shows one section at a
+/// time, but a term may survive in several, so the results name where each block
+/// came from.
+fn section_heading(id: &'static str, title: &'static str) -> gpui::AnyElement {
+    // the rail row's own id carries the prefix; the heading names the section
+    let name = id.trim_start_matches("settings-").to_string();
+    div()
+        .debug_selector(move || format!("settings-head-{name}"))
+        .child(kit_settings::subhead(title))
+        .into_any_element()
+}
+
 /// The rows a switch masters: indented under it and dimmed while it is off,
 /// never removed. A hidden setting cannot be found, and the section must not
 /// change height when the switch flips.
@@ -346,6 +577,61 @@ fn child_rows(rows: Vec<gpui::AnyElement>, master_off: bool) -> Vec<gpui::AnyEle
                 .into_any_element()
         })
         .collect()
+}
+
+/// The kit rows again, for the ones a switch masters: the section keeps writing
+/// the call it always did, and the row carries the label the filter reads so one
+/// dropped child cannot leave an indent behind.
+mod labelled {
+    use super::FilteredRow;
+    use gpui::prelude::*;
+    use gpui::{ElementId, SharedString, Window};
+
+    pub fn switch_row(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        selector: impl Into<SharedString>,
+        checked: bool,
+        first: bool,
+        on_toggle: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    ) -> FilteredRow {
+        let label: SharedString = label.into();
+        FilteredRow::new(
+            label.to_string(),
+            super::kit_settings::switch_row(id, label, selector, checked, first, on_toggle),
+        )
+    }
+
+    pub fn switch_row_with_desc(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        selector: impl Into<SharedString>,
+        desc: impl Into<SharedString>,
+        checked: bool,
+        first: bool,
+        on_toggle: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
+    ) -> FilteredRow {
+        let label: SharedString = label.into();
+        FilteredRow::new(
+            label.to_string(),
+            super::kit_settings::switch_row_with_desc(
+                id, label, selector, desc, checked, first, on_toggle,
+            ),
+        )
+    }
+
+    pub fn row(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        control: impl IntoElement,
+        first: bool,
+    ) -> FilteredRow {
+        let label: SharedString = label.into();
+        FilteredRow::new(
+            label.to_string(),
+            super::kit_settings::row(id, label, control, first),
+        )
+    }
 }
 
 impl SettingsPage {
@@ -412,9 +698,11 @@ impl SettingsPage {
         let variant_picker = variant_picker(&harness_scope, &model, &variant, &store, window, cx);
         let selected_harness = settings.warp_agent.selected_harness().to_string();
         let scan_folders_text = line_list(&repos.repo_scan_folders);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter settings"));
 
         let page = Self {
             store: store.clone(),
+            filter,
             notes_store_path: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(general.notes_store_path.clone())
@@ -551,11 +839,94 @@ impl SettingsPage {
             s.load_models_for(selected_harness, false, cx);
             s.load_harnesses(cx);
         });
+        // the filter is a view: a keystroke redraws the open section's rows and
+        // never joins the autosave subscribers
+        cx.subscribe(&page.filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         page
     }
 
     fn value(field: &Entity<InputState>, cx: &Context<Self>) -> String {
         field.read(cx).value().to_string()
+    }
+
+    /// The list column's filter: the family's `field` under the page title, with
+    /// an x to clear it. Pointer focus is the whole gesture — a chord would
+    /// either collide with the window's global search (Ctrl+K, Ctrl+F) or take a
+    /// plain letter from the repo list's keymap.
+    ///
+    /// Escape clears a non-empty term and stops there; on an empty term it falls
+    /// through to the window, whose handler still leaves the section. A field
+    /// that swallowed both would strand the page.
+    fn filter_field(&self, empty: bool, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+        let field = &self.filter;
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .pb_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(warpui_kit_core::field::text(
+                "settings-filter",
+                field,
+                window,
+                cx,
+            )))
+            .when(!empty, |row| {
+                row.child(
+                    div()
+                        .id("settings-filter-clear")
+                        .debug_selector(|| "settings-filter-clear".into())
+                        .a11y_button("Clear the settings filter")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .size(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .text_color(theme::text_dim())
+                        .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                        .child(crate::ui::icon(
+                            "icons/icon-close.svg",
+                            px(theme::icon_small()),
+                            theme::text_dim(),
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_filter(window, cx);
+                        })),
+                )
+            })
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                // an empty filter is not this field's to consume: the window's
+                // Escape leaves the section, and stopping it here would trap the
+                // page
+                if this.filter.read(cx).value().trim().is_empty() {
+                    return;
+                }
+                this.clear_filter(window, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+    }
+
+    /// Empty the filter and hand the keys back to the page. Set through the
+    /// state so the redraw rides the same subscription a keystroke uses; the
+    /// term is no setting, so nothing here reaches the store.
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
     }
 
     fn lines(field: &Entity<TextareaState>, cx: &Context<Self>) -> Vec<String> {
@@ -830,6 +1201,7 @@ impl Render for SettingsPage {
             .map(|at| at.elapsed() < std::time::Duration::from_secs(2))
             .unwrap_or(false);
         let section = self.section;
+        let term = self.filter.read(cx).value().to_string();
         let mut rows = div().flex().flex_col().pt_1();
         let mut family = "";
         for (item, item_family, id, title, hint) in SECTIONS {
@@ -868,14 +1240,17 @@ impl Render for SettingsPage {
                     .flex_shrink_0()
                     .px_4()
                     .pt_3p5()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(theme::hairline())
+                    .pb_2()
                     .text_size(px(theme::font_list_title()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .child("Settings"),
             )
+            // the filter sits above the rail scroll so its term never scrolls
+            // out of reach, and every section stays clickable while a term is on
+            // (a blank rail row still switches the page under the results)
+            .child(self.filter_field(term.is_empty(), window, cx))
+            .child(div().flex_shrink_0().h(px(1.)).bg(theme::hairline()))
             // ten sections and three family headings do not fit a short
             // window; the selected section must stay reachable instead of
             // being clipped by the pane
@@ -888,10 +1263,16 @@ impl Render for SettingsPage {
                     .child(rows),
             );
 
-        let (title, hint) = SECTIONS
-            .iter()
-            .find(|entry| entry.0 == section)
-            .map_or(("Settings", ""), |entry| (entry.3, entry.4));
+        // a live term searches the whole page, so the head cannot claim the
+        // selected section's hint for blocks that came from the others
+        let (title, hint) = if term.trim().is_empty() {
+            SECTIONS
+                .iter()
+                .find(|entry| entry.0 == section)
+                .map_or(("Settings", ""), |entry| (entry.3, entry.4))
+        } else {
+            ("Settings", "What this search keeps")
+        };
         let head = div()
             .flex_shrink_0()
             .w_full()
@@ -981,7 +1362,25 @@ impl Render for SettingsPage {
                 )
             });
 
-        let rows = self.section_rows(section, window, cx);
+        let rows = if term.trim().is_empty() {
+            self.section_rows(section, "", window, cx)
+        } else {
+            // a term searches the whole page, not only the open section: a
+            // person looking for a setting does not know which section holds it
+            let mut found: Vec<gpui::AnyElement> = Vec::new();
+            for (item, _, id, title, _) in SECTIONS {
+                let rows = self.section_rows(item, &term, window, cx);
+                if rows.is_empty() {
+                    continue;
+                }
+                found.push(section_heading(id, title));
+                found.extend(rows);
+            }
+            if found.is_empty() {
+                found.push(no_match_line());
+            }
+            found
+        };
 
         resize::row(
             &self.store,
@@ -1029,14 +1428,15 @@ impl SettingsPage {
     fn section_rows(
         &mut self,
         section: Section,
+        term: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut rows = SectionRows::new(term);
         match section {
             Section::General => {
                 // how the window comes up, and the one hover affordance
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-start-at-boot",
                     "Start at boot",
                     "settings-row-Start at boot".to_string(),
@@ -1047,8 +1447,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.switch_row(
                     "set-start-minimized",
                     "Start minimized",
                     "settings-row-Start minimized".to_string(),
@@ -1059,8 +1459,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.switch_row(
                     "set-tooltips",
                     "Show tooltips",
                     "settings-row-Show tooltips".to_string(),
@@ -1071,28 +1471,28 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
+                );
             }
             Section::Appearance => {
                 // the shared suite values apply at once; motion is this app's
-                rows.push(kit_settings::row_with_desc(
+                rows.row_with_desc(
                     "settings-row-Palette".to_string(),
                     "Palette",
                     "Shared by every app in the suite",
                     warpui_kit_core::palette_control(),
                     rows.is_empty(),
-                ));
-                rows.push(kit_settings::row_with_desc(
+                );
+                rows.row_with_desc(
                     "settings-row-Text size".to_string(),
                     "Text size",
                     "Also shared by every app",
                     warpui_kit_core::text_size_control(),
                     rows.is_empty(),
-                ));
-                rows.push(topic("Motion"));
+                );
+                rows.topic("Motion");
                 let reduced = self.store.read(cx).settings().general.reduce_motion;
                 let store = self.store.clone();
-                rows.push(kit_settings::switch_row_with_desc(
+                rows.switch_row_with_desc(
                     "set-reduce-motion",
                     "Reduce motion",
                     "settings-row-Reduce motion".to_string(),
@@ -1105,12 +1505,12 @@ impl SettingsPage {
                         });
                         cx.refresh_windows();
                     },
-                ));
+                );
             }
             Section::Notifications => {
                 // the desktop mirror's master switch; what it arms stays on
                 // screen and dims while it is off
-                rows.push(kit_settings::switch_row_with_desc(
+                rows.switch_row_with_desc(
                     "set-notify-enabled",
                     "Desktop notifications",
                     "settings-row-Desktop notifications".to_string(),
@@ -1122,9 +1522,9 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
-                    vec![kit_settings::switch_row_with_desc(
+                );
+                rows.children(
+                    vec![labelled::switch_row_with_desc(
                         "set-notify-unfocused",
                         "Only while unfocused",
                         "settings-row-Only while unfocused".to_string(),
@@ -1138,11 +1538,11 @@ impl SettingsPage {
                         }),
                     )],
                     !self.notify_enabled,
-                ));
-                rows.push(topic("What to hear about"));
-                rows.extend(child_rows(
+                );
+                rows.topic("What to hear about");
+                rows.children(
                     vec![
-                        kit_settings::switch_row(
+                        labelled::switch_row(
                             "set-notify-errors",
                             "Errors",
                             "settings-row-Errors".to_string(),
@@ -1154,7 +1554,7 @@ impl SettingsPage {
                                 cx.notify();
                             }),
                         ),
-                        kit_settings::switch_row_with_desc(
+                        labelled::switch_row_with_desc(
                             "set-notify-actions",
                             "Action confirmations",
                             "settings-row-Action confirmations".to_string(),
@@ -1167,7 +1567,7 @@ impl SettingsPage {
                                 cx.notify();
                             }),
                         ),
-                        kit_settings::switch_row_with_desc(
+                        labelled::switch_row_with_desc(
                             "set-notify-pipelines",
                             "Pipeline results",
                             "settings-row-Pipeline results".to_string(),
@@ -1182,11 +1582,11 @@ impl SettingsPage {
                         ),
                     ],
                     !self.notify_enabled,
-                ));
+                );
             }
             Section::Scanning => {
                 // what the walker looks at, then what it counts as a repository
-                rows.push(kit_settings::stack_row(
+                rows.stack_row(
                     "settings-row-Scan folders".to_string(),
                     "Scan folders",
                     warpui_kit_core::field::mono_area(
@@ -1197,8 +1597,8 @@ impl SettingsPage {
                     )
                     .h(px(96.)),
                     rows.is_empty(),
-                ));
-                rows.push(kit_settings::stack_row(
+                );
+                rows.stack_row(
                     "settings-row-Excluded folders".to_string(),
                     "Excluded folders",
                     warpui_kit_core::field::mono_area(
@@ -1209,30 +1609,30 @@ impl SettingsPage {
                     )
                     .h(px(64.)),
                     rows.is_empty(),
-                ));
-                rows.push(topic("What counts as a repository"));
-                rows.push(field_row(
+                );
+                rows.topic("What counts as a repository");
+                rows.filtered(field_row(
                     "Git folder pattern",
                     &self.git_folder_pattern,
                     false,
                     window,
                     cx,
                 ));
-                rows.push(field_row(
+                rows.filtered(field_row(
                     "Solution file pattern",
                     &self.solution_file_pattern,
                     false,
                     window,
                     cx,
                 ));
-                rows.push(field_row(
+                rows.filtered(field_row(
                     "Platform folder name",
                     &self.platform_folder_name,
                     false,
                     window,
                     cx,
                 ));
-                rows.push(field_row(
+                rows.filtered(field_row(
                     "Max scan depth",
                     &self.max_scan_depth,
                     false,
@@ -1242,7 +1642,7 @@ impl SettingsPage {
             }
             Section::RepositoryList => {
                 // how the list is arranged, and when it refreshes itself
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-group-by-root",
                     "Group repos by folder",
                     "settings-row-Group repos by folder".to_string(),
@@ -1253,13 +1653,10 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
-                    vec![group_depth_row(self, cx, false)],
-                    !self.group_by_root,
-                ));
-                rows.push(topic("Refresh"));
-                rows.push(kit_settings::switch_row_with_desc(
+                );
+                rows.children(vec![group_depth_row(self, cx, false)], !self.group_by_root);
+                rows.topic("Refresh");
+                rows.switch_row_with_desc(
                     "set-auto-refresh-focus",
                     "Refresh on focus",
                     "settings-row-Refresh on focus".to_string(),
@@ -1271,20 +1668,20 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.push(auto_refresh_minutes_row(self, window, cx, false));
+                );
+                rows.filtered(auto_refresh_minutes_row(self, window, cx, false));
             }
             Section::Workflow => {
                 // the branch name, then what the app does with the branch
-                rows.push(field_row(
+                rows.filtered(field_row(
                     "Branch name prefix",
                     &self.branch_name_prefix,
                     rows.is_empty(),
                     window,
                     cx,
                 ));
-                rows.push(topic("Flow"));
-                rows.push(kit_settings::switch_row_with_desc(
+                rows.topic("Flow");
+                rows.switch_row_with_desc(
                     "set-flow-auto",
                     "Automate the flow",
                     "settings-row-Automate the flow".to_string(),
@@ -1296,10 +1693,10 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![
-                        kit_settings::switch_row_with_desc(
+                        labelled::switch_row_with_desc(
                             "set-flow-push",
                             "Open the PR step after push",
                             "settings-row-Open the PR step after push".to_string(),
@@ -1312,7 +1709,7 @@ impl SettingsPage {
                                 cx.notify();
                             }),
                         ),
-                        kit_settings::switch_row_with_desc(
+                        labelled::switch_row_with_desc(
                             "set-flow-merge",
                             "Open Pipelines after merge",
                             "settings-row-Open Pipelines after merge".to_string(),
@@ -1327,9 +1724,9 @@ impl SettingsPage {
                         ),
                     ],
                     !self.flow_auto_advance,
-                ));
-                rows.push(topic("Watching"));
-                rows.push(kit_settings::switch_row_with_desc(
+                );
+                rows.topic("Watching");
+                rows.switch_row_with_desc(
                     "set-flow-watch",
                     "Keep watching in the background",
                     "settings-row-Keep watching in the background".to_string(),
@@ -1341,8 +1738,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.push(kit_settings::switch_row_with_desc(
+                );
+                rows.switch_row_with_desc(
                     "set-flow-watch-all",
                     "Watch every run on the branch",
                     "settings-row-Watch every run on the branch".to_string(),
@@ -1354,11 +1751,11 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
+                );
             }
             Section::ExternalTools => {
                 // one block per tool: its switch, then the fields it arms
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-vscode",
                     "Enable VS Code",
                     "settings-row-Enable VS Code".to_string(),
@@ -1369,8 +1766,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![
                         field_row(
                             "VS Code executable",
@@ -1382,11 +1779,11 @@ impl SettingsPage {
                         field_row("VS Code profile", &self.vscode_profile, false, window, cx),
                     ],
                     !self.enable_vscode,
-                ));
+                );
                 // Visual Studio opens a solution, and that launcher is
                 // Windows-only, so its block is too
                 if cfg!(windows) {
-                    rows.push(kit_settings::switch_row(
+                    rows.switch_row(
                         "set-vs",
                         "Enable Visual Studio",
                         "settings-row-Enable Visual Studio".to_string(),
@@ -1397,8 +1794,8 @@ impl SettingsPage {
                             this.save(cx);
                             cx.notify();
                         }),
-                    ));
-                    rows.extend(child_rows(
+                    );
+                    rows.children(
                         vec![field_row(
                             "Visual Studio executable",
                             &self.ide_executable,
@@ -1407,10 +1804,10 @@ impl SettingsPage {
                             cx,
                         )],
                         !self.enable_visual_studio,
-                    ));
+                    );
                 }
-                rows.push(topic("Terminal"));
-                rows.push(kit_settings::switch_row(
+                rows.topic("Terminal");
+                rows.switch_row(
                     "set-terminal",
                     "Enable Terminal",
                     "settings-row-Enable Terminal".to_string(),
@@ -1421,8 +1818,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "Terminal executable",
                         &self.terminal_executable,
@@ -1431,9 +1828,9 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.enable_terminal,
-                ));
-                rows.push(topic("Code search"));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.topic("Code search");
+                rows.switch_row(
                     "set-code-search",
                     "Cross-repo code search",
                     "settings-row-Cross-repo code search".to_string(),
@@ -1444,8 +1841,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "ripgrep executable",
                         &self.code_search_executable,
@@ -1454,9 +1851,9 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.enable_code_search,
-                ));
-                rows.push(topic("CLI launchers"));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.topic("CLI launchers");
+                rows.switch_row(
                     "set-opencode",
                     "Enable OpenCode",
                     "settings-row-Enable OpenCode".to_string(),
@@ -1467,8 +1864,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "OpenCode executable",
                         &self.opencode_executable,
@@ -1477,8 +1874,8 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.enable_opencode,
-                ));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.switch_row(
                     "set-deepseek",
                     "Enable DeepSeek",
                     "settings-row-Enable DeepSeek".to_string(),
@@ -1489,8 +1886,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "DeepSeek executable",
                         &self.deepseek_executable,
@@ -1499,9 +1896,9 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.enable_deepseek,
-                ));
-                rows.push(topic("Station tools"));
-                rows.push(kit_settings::switch_row_with_desc(
+                );
+                rows.topic("Station tools");
+                rows.switch_row_with_desc(
                     "set-clipboard-password",
                     "Enable Clipboard Password",
                     "settings-row-Enable Clipboard Password".to_string(),
@@ -1513,12 +1910,12 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
+                );
             }
             Section::Ai => {
                 // the assistant, the defaults its catalog seeds, and the wand
                 // prompt templates it runs
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-warp-agent",
                     "Enable warp-agent",
                     "settings-row-Enable warp-agent".to_string(),
@@ -1529,8 +1926,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "warp-agent executable",
                         &self.warp_executable,
@@ -1539,12 +1936,12 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.warp_enabled,
-                ));
-                rows.push(topic("Defaults"));
-                rows.extend(child_rows(
+                );
+                rows.topic("Defaults");
+                rows.children(
                     vec![
                         self.harness_row(cx, false),
-                        kit_settings::row(
+                        labelled::row(
                             "settings-row-Model".to_string(),
                             "Model",
                             div()
@@ -1553,7 +1950,7 @@ impl SettingsPage {
                                 .child(self.model_picker.clone()),
                             false,
                         ),
-                        kit_settings::row(
+                        labelled::row(
                             "settings-row-Variant".to_string(),
                             "Variant",
                             div()
@@ -1564,14 +1961,17 @@ impl SettingsPage {
                         ),
                     ],
                     !self.warp_enabled,
+                );
+                rows.topic("Prompt templates");
+                rows.filtered(FilteredRow::new(
+                    "Prompt templates",
+                    self.templates_section(window, cx),
                 ));
-                rows.push(topic("Prompt templates"));
-                rows.push(self.templates_section(window, cx));
             }
             Section::SuiteApps => {
                 // the suite's siblings: warp-notes, warp-pomodoro and, on
                 // Windows, SnapIt
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-notes",
                     "Enable warp-notes",
                     "settings-row-Enable warp-notes".to_string(),
@@ -1582,8 +1982,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![
                         field_row(
                             "warp-notes executable",
@@ -1601,8 +2001,8 @@ impl SettingsPage {
                         ),
                     ],
                     !self.warp_notes_enabled,
-                ));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.switch_row(
                     "set-pomodoro",
                     "Enable Pomodoro",
                     "settings-row-Enable Pomodoro".to_string(),
@@ -1613,8 +2013,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "warp-pomodoro executable",
                         &self.pomodoro_executable,
@@ -1623,9 +2023,9 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.pomodoro_enabled,
-                ));
+                );
                 if cfg!(windows) {
-                    rows.push(kit_settings::switch_row(
+                    rows.switch_row(
                         "set-snapit",
                         "Start SnapIt automatically",
                         "settings-row-Start SnapIt automatically".to_string(),
@@ -1636,8 +2036,8 @@ impl SettingsPage {
                             this.save(cx);
                             cx.notify();
                         }),
-                    ));
-                    rows.extend(child_rows(
+                    );
+                    rows.children(
                         vec![field_row(
                             "SnapIt executable",
                             &self.snapit_executable,
@@ -1646,12 +2046,12 @@ impl SettingsPage {
                             cx,
                         )],
                         !self.snapit_auto_start,
-                    ));
+                    );
                 }
             }
             Section::Platforms => {
                 // the two hosts Station reads a repository's work from
-                rows.push(kit_settings::switch_row(
+                rows.switch_row(
                     "set-github",
                     "Enable GitHub",
                     "settings-row-Enable GitHub".to_string(),
@@ -1662,8 +2062,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![field_row(
                         "GitHub CLI executable",
                         &self.github_executable,
@@ -1672,8 +2072,8 @@ impl SettingsPage {
                         cx,
                     )],
                     !self.enable_github,
-                ));
-                rows.push(kit_settings::switch_row(
+                );
+                rows.switch_row(
                     "set-azure",
                     "Enable Azure DevOps",
                     "settings-row-Enable Azure DevOps".to_string(),
@@ -1684,8 +2084,8 @@ impl SettingsPage {
                         this.save(cx);
                         cx.notify();
                     }),
-                ));
-                rows.extend(child_rows(
+                );
+                rows.children(
                     vec![
                         field_row("Azure DevOps PAT", &self.azure_pat, false, window, cx),
                         field_row(
@@ -1697,10 +2097,10 @@ impl SettingsPage {
                         ),
                     ],
                     !self.enable_azure,
-                ));
+                );
             }
         }
-        rows
+        rows.finish()
     }
 }
 
@@ -2013,7 +2413,7 @@ fn field_row(
     first: bool,
     window: &Window,
     cx: &App,
-) -> gpui::AnyElement {
+) -> FilteredRow {
     // a stable per-row selector so probes can reach the field through its row
     let selector = format!("settings-field-{label_text}");
     let control = div()
@@ -2035,11 +2435,14 @@ fn field_row(
                     .text_size(px(theme::font_mono_meta()))
             },
         ));
-    kit_settings::row(
-        format!("settings-field-row-{label_text}"),
+    FilteredRow::new(
         label_text,
-        control,
-        first,
+        kit_settings::row(
+            format!("settings-field-row-{label_text}"),
+            label_text,
+            control,
+            first,
+        ),
     )
 }
 
@@ -2050,7 +2453,7 @@ fn auto_refresh_minutes_row(
     window: &Window,
     cx: &App,
     first: bool,
-) -> gpui::AnyElement {
+) -> FilteredRow {
     let control = div()
         .debug_selector(|| "settings-field-Auto-refresh every".into())
         .w(px(160.))
@@ -2067,12 +2470,15 @@ fn auto_refresh_minutes_row(
                     .text_size(px(theme::font_mono_meta()))
             },
         ));
-    kit_settings::row_with_desc(
-        "settings-row-Auto-refresh every",
+    FilteredRow::new(
         "Auto-refresh every",
-        "Minutes between scans while the window is focused; 0 = off",
-        control,
-        first,
+        kit_settings::row_with_desc(
+            "settings-row-Auto-refresh every",
+            "Auto-refresh every",
+            "Minutes between scans while the window is focused; 0 = off",
+            control,
+            first,
+        ),
     )
 }
 
@@ -2082,7 +2488,7 @@ fn group_depth_row(
     this: &SettingsPage,
     cx: &mut Context<SettingsPage>,
     first: bool,
-) -> gpui::AnyElement {
+) -> FilteredRow {
     let options = (1..=4usize)
         .map(|level| {
             kit_settings::Choice::new(
@@ -2102,12 +2508,15 @@ fn group_depth_row(
                 cx.notify();
             });
         });
-    kit_settings::row_with_desc(
-        "group-depth-row",
+    FilteredRow::new(
         "Group depth",
-        "1 names the folder containing each repo; 2 its parent, and so on",
-        control,
-        first,
+        kit_settings::row_with_desc(
+            "group-depth-row",
+            "Group depth",
+            "1 names the folder containing each repo; 2 its parent, and so on",
+            control,
+            first,
+        ),
     )
 }
 
@@ -2136,7 +2545,7 @@ impl SettingsPage {
     /// The harness picker: the design's `.seg` over whatever harnesses the
     /// door reports (the prototype draws Harness as a segmented control, not a
     /// radio list).
-    fn harness_row(&self, cx: &mut Context<Self>, first: bool) -> gpui::AnyElement {
+    fn harness_row(&self, cx: &mut Context<Self>, first: bool) -> FilteredRow {
         let harnesses = self.store.read(cx).harnesses.clone();
         let states = self.store.read(cx).harness_states.clone();
         let selected = self.harness_scope.read(cx).harness.clone();
@@ -2163,7 +2572,10 @@ impl SettingsPage {
                 });
             },
         );
-        kit_settings::row("settings-row-Harness", "Harness", control, first)
+        FilteredRow::new(
+            "Harness",
+            kit_settings::row("settings-row-Harness", "Harness", control, first),
+        )
     }
 }
 

@@ -26,7 +26,9 @@ needs the usual Wayland/Vulkan development packages.
 
 - **Repositories** in a rail, each opening as a tab: Changes, History,
   Worktrees, pull requests, issues and pipelines, with a diff pane and a merge
-  editor for a stopped merge, rebase, cherry-pick or revert.
+  editor for a stopped merge, rebase, cherry-pick or revert: pick each conflict
+  line from the two sides, stage the file, and Complete or Abort the operation
+  without leaving the app.
 - **The AI surface** — the commit-message and README wands, the daily summary,
   the harness/model/variant catalog — runs in Warp Agent. A missing Warp Agent
   binary turns those features off; a merely closed one is launched on demand.

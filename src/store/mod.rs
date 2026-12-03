@@ -167,6 +167,10 @@ pub struct Store {
     /// against it instead of re-cloning the snapshot each frame.
     changes_generation: u64,
     pub changes_loaded_for: Option<String>,
+    /// The selected repository's stash entries, newest first. Read once per
+    /// workspace load and after every stash verb: `git stash list` is cheap
+    /// but it is still a process, so the render never runs it.
+    pub stashes: Vec<warp_station_core::git::cli::StashEntry>,
     /// Folders with a stopped merge-shaped operation, rebuilt by every status
     /// pass; the Merge rail item exists only while one is listed.
     pub merge_ops: std::collections::HashMap<String, MergeOperation>,
@@ -545,6 +549,7 @@ impl Store {
             changes: None,
             changes_generation: 0,
             changes_loaded_for: None,
+            stashes: Vec::new(),
             merge_ops: std::collections::HashMap::new(),
             merge_folder: None,
             merge: None,
@@ -825,6 +830,26 @@ impl Store {
         self.changes_generation
     }
 
+    /// The tip commit's subject, or `None` in a repository with no commits.
+    /// The Changes card reads it to decide whether Amend is offered and what
+    /// it would rewrite; it comes off the already-loaded recent list, so a
+    /// render never spawns `git log`.
+    pub fn head_commit_message(&self) -> Option<String> {
+        self.recent_commits
+            .first()
+            .map(|commit| commit.subject.clone())
+            .filter(|subject| !subject.is_empty())
+    }
+
+    /// Whether `hash` is the branch's tip, so the drill-down only offers the
+    /// verbs that rewrite it where they mean what they say. The subject is
+    /// not enough on its own: two commits can share one.
+    pub fn is_head_commit(&self, hash: &str) -> bool {
+        self.recent_commits
+            .first()
+            .is_some_and(|commit| commit.hash == hash)
+    }
+
     /// Replaces the change snapshot, bumping the generation views cache
     /// against (the direct field is private for that reason).
     pub fn set_changes(&mut self, snapshot: Option<warp_station_core::model::GitChangeSnapshot>) {
@@ -861,6 +886,24 @@ impl Store {
         if let Err(err) = self.settings.update(mutate) {
             tracing::warn!("could not save settings: {err}");
         }
+    }
+
+    /// How many commands the palette remembers. Ten is a screenful and a
+    /// half: long enough that the rows a person runs stay up top, short
+    /// enough that a settings file never grows into a log.
+    const PALETTE_RECENT_LIMIT: usize = 10;
+
+    /// Records that the palette ran a command, so the next open leads with it.
+    /// A command already in the list moves to the front rather than appearing
+    /// twice, and the tail falls off at the limit.
+    pub fn note_palette_command(&mut self, id: &str, cx: &mut Context<Self>) {
+        let limit = Self::PALETTE_RECENT_LIMIT;
+        self.update_settings(|settings| {
+            settings.palette.recent.retain(|entry| entry != id);
+            settings.palette.recent.insert(0, id.to_string());
+            settings.palette.recent.truncate(limit);
+        });
+        cx.notify();
     }
 
     // ---- NuGet Local watch controls (config captured at press time) ----
@@ -1066,6 +1109,7 @@ impl Store {
                 branches,
                 recent,
                 unpushed,
+                stashes,
             } => {
                 self.settle_panel_refresh(&folder);
                 if self.selected_repo.as_deref() == Some(folder.as_str()) {
@@ -1076,6 +1120,7 @@ impl Store {
                         self.recent_commits = recent;
                     }
                     self.unpushed = unpushed;
+                    self.stashes = stashes;
                 }
                 cx.notify();
             }
@@ -1087,8 +1132,14 @@ impl Store {
                 }
                 cx.notify();
             }
-            UiEvent::MergeActionDone { folder, error, .. } => {
-                self.merge_action_done(folder, error, cx);
+            UiEvent::MergeActionDone {
+                folder,
+                error,
+                action,
+                operation,
+                ..
+            } => {
+                self.merge_action_done(folder, error, action, operation, cx);
             }
             UiEvent::ChangePatchLoaded {
                 folder,
@@ -2149,12 +2200,30 @@ impl Store {
                         self.notify_info(format!("Commit message ready for {name}"));
                     }
                 } else {
-                    if matches!(label, "push" | "publish") {
+                    // commit-and-push moves the branch too, so the flow's
+                    // push steps follow it exactly as they follow a push
+                    if matches!(label, "push" | "publish" | "commit and push") {
                         self.arm_pull_advance(&folder);
                         self.note_flow_push(&folder);
                     }
                     self.notify_success(match (label, commit_hash.as_deref()) {
                         ("commit", Some(hash)) => format!("Committed {hash} to {name}"),
+                        ("amend", Some(hash)) => format!("Amended {hash} in {name}"),
+                        ("commit and push", Some(hash)) => {
+                            format!("Committed {hash} and pushed {name}")
+                        }
+                        ("undo commit", _) => {
+                            format!("Took the last commit back in {name} — its changes are staged")
+                        }
+                        ("stash", _) => format!("Stashed the changes in {name}"),
+                        ("stash pop", _) => format!(
+                            "Restored {} in {name}",
+                            detail.as_deref().unwrap_or("the stash")
+                        ),
+                        ("stash drop", _) => format!(
+                            "Dropped {} in {name}",
+                            detail.as_deref().unwrap_or("the stash")
+                        ),
                         ("fetch", _) => format!("Fetched {name}"),
                         ("pull", _) => format!("Pulled {name}"),
                         ("push", _) => format!("Pushed {name}"),
@@ -2179,7 +2248,10 @@ impl Store {
                     if let Some(hash) = commit_hash {
                         tracing::info!("committed {hash} in {folder}");
                     }
-                    if label == "commit" {
+                    // an amend and a commit-and-push both consumed the box's
+                    // message, so they clear it by the same rule a plain
+                    // commit does
+                    if matches!(label, "commit" | "amend" | "commit and push") {
                         // a store-fired commit never filled the box, so it
                         // must not empty a draft the user typed meanwhile
                         if wand_message.is_none()
@@ -6649,12 +6721,60 @@ impl Store {
         cx.notify();
     }
 
+    /// Finishes the stopped operation: every path is staged, so git only has
+    /// to make the commit. The page greys the button out until the session has
+    /// nothing left, so this is the one place the count is not re-checked —
+    /// git's own refusal covers a stale draw.
+    pub fn continue_merge(&mut self, folder: String, cx: &mut Context<Self>) {
+        let _ = self.net.send_blocking(NetCommand::MergeAction {
+            folder: folder.into(),
+            path: String::new(),
+            action: MergeActionKind::Continue,
+        });
+        cx.notify();
+    }
+
+    /// Throws the stopped operation away and puts the repository back where it
+    /// stood before it started. Destructive, so the page arms it first.
+    pub fn abort_merge(&mut self, folder: String, cx: &mut Context<Self>) {
+        let _ = self.net.send_blocking(NetCommand::MergeAction {
+            folder: folder.into(),
+            path: String::new(),
+            action: MergeActionKind::Abort,
+        });
+        cx.notify();
+    }
+
     /// One merge mutation landed: reload that repository's session and its
-    /// rail flag, or toast the failure over the page.
-    fn merge_action_done(&mut self, folder: String, error: Option<String>, cx: &mut Context<Self>) {
+    /// rail flag, or toast the failure over the page. The whole-operation verbs
+    /// also say in words what just ended, because the page they leave is a
+    /// different one (the conflict list is gone, the branch moved back).
+    fn merge_action_done(
+        &mut self,
+        folder: String,
+        error: Option<String>,
+        action: MergeActionKind,
+        operation: Option<MergeOperation>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.repo_name(&folder);
         match error {
             Some(error) => self.notify_error(format!("Merge action failed: {error}")),
             None => {
+                // a whole-operation verb ends the page the toast is drawn
+                // over, so it says in words what happened; a stage or a side
+                // only changes the rows and needs no toast
+                match (action, operation) {
+                    (MergeActionKind::Continue, Some(operation)) => {
+                        self.notify_success(format!("{} in {name}", operation.continue_done_word()))
+                    }
+                    (MergeActionKind::Abort, Some(operation)) => self.notify_info(format!(
+                        "{} in {name} — {}",
+                        operation.abort_done_word(),
+                        operation.abort_gives_back()
+                    )),
+                    _ => {}
+                }
                 // claim the load slot before asking, so the answer applies
                 self.merge = None;
                 self.merge_loaded_for = Some(folder.clone());
@@ -6692,15 +6812,15 @@ impl Store {
     /// The selected repository's stopped operation, once its session has
     /// loaded: what the Changes tab's Merge Changes rail lists. `None` while
     /// another repository's session is loaded, before the answer lands, or
-    /// when nothing is stopped.
+    /// when nothing is stopped. A stopped operation whose every path is
+    /// already staged is still `Some` with no files — only Complete or Abort
+    /// ends it, so the tab must keep offering the way back to the page.
     pub fn merge_session(&self) -> Option<&MergeSession> {
         let folder = self.selected_repo.as_deref()?;
         if self.merge_loaded_for.as_deref() != Some(folder) {
             return None;
         }
-        self.merge
-            .as_ref()
-            .filter(|session| !session.files.is_empty())
+        self.merge.as_ref()
     }
 
     /// The stopped operation's entry for `path`, when the selected repository

@@ -527,3 +527,165 @@ fn code_open_plan_picks_vscode_or_fallback() {
         "a resolvable executable plans the file:line launch with the profile"
     );
 }
+
+/// The popup answers the keyboard: a term's rows are walkable with `↑`/`↓`
+/// (the cursor stops at the ends), `Enter` opens the row under it, and
+/// `Ctrl`+`Enter` opens a repository hit as its own tab instead of a preview.
+/// Before this the only way into a hit was the pointer.
+#[gpui::test]
+fn the_popup_rows_walk_with_the_arrows_and_open_on_enter(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = fake_store(cx);
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(repo_hits(&store, cx), ["alpha", "beta", "gamma"]);
+
+    // the first row is the cursor's start, and it is drawn as the live one
+    assert!(
+        cx.debug_bounds("search-cursor-0").is_some(),
+        "the popup starts with the keyboard cursor on its first row"
+    );
+
+    // ↓ walks the cursor down one row without opening anything: the row that
+    // carries the highlight is the second one now, and the store's selection
+    // has not moved with it
+    let before = cx.read_entity(&store, |s, _| s.selected_repo.clone());
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.selected_repo.clone()),
+        before,
+        "moving the cursor opens nothing"
+    );
+    assert!(
+        cx.debug_bounds("search-cursor-1").is_some(),
+        "↓ steps the cursor to the second row"
+    );
+
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.selected_repo.clone())
+            .as_deref(),
+        Some("/probe/beta"),
+        "Enter opens the row the cursor sits on"
+    );
+    assert!(
+        cx.debug_bounds("search-popup").is_none(),
+        "opening a hit clears the term and takes the popup down"
+    );
+}
+
+/// `↑` at the first row and `↓` at the last one stay put instead of wrapping,
+/// like every other list in the app.
+#[gpui::test]
+fn the_popup_cursor_stops_at_the_ends(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = fake_store(cx);
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    draw(cx);
+
+    // ↑ on the first row is a no-op: Enter still opens alpha
+    cx.simulate_keystrokes("up");
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.selected_repo.clone())
+            .as_deref(),
+        Some("/probe/alpha"),
+        "↑ past the first row keeps the cursor on it"
+    );
+}
+
+/// `Ctrl`+`Enter` on a repository hit gives it a tab of its own — the same
+/// thing a double click on the row does — instead of a preview selection.
+#[gpui::test]
+fn ctrl_enter_opens_a_repository_hit_in_a_tab(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = fake_store(cx);
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_input("gam");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(repo_hits(&store, cx), ["gamma"]);
+
+    cx.simulate_keystrokes("ctrl-enter");
+    draw(cx);
+    let tabs = cx.read_entity(&store, |s, _| {
+        s.repo_tabs
+            .iter()
+            .map(|tab| tab.folder.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        tabs.iter().any(|folder| folder == "/probe/gamma"),
+        "Ctrl+Enter gives the hit its own tab: {tabs:?}"
+    );
+}
+
+/// A focused field with no popup keeps every key: the capture listeners only
+/// take the arrows while the results carry rows.
+#[gpui::test]
+fn a_quiet_search_field_keeps_its_arrows(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let store = fake_store(cx);
+    let store_handle = store.clone();
+    let (_window_handle, cx) =
+        cx.add_window_view(|window, cx| MainWindow::new(store_handle.clone(), window, cx));
+    cx.run_until_parked();
+    draw(cx);
+
+    // Ctrl+K with no term: the field owns the keys and nothing else does
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("search-popup").is_none(),
+        "an empty term draws no popup, so the arrows stay with the field"
+    );
+    let before = cx.read_entity(&store, |s, _| s.selected_repo.clone());
+    cx.simulate_keystrokes("up");
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.selected_repo.clone()),
+        before,
+        "a quiet field moves no list"
+    );
+}

@@ -265,8 +265,11 @@ fn a_binary_conflict_is_whole_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_resolved_merge_leaves_the_rail() {
+/// Staging the last path does not end the merge: git is still stopped and
+/// only `merge --continue` or `--abort` ends it, so the rail has to stay so
+/// the page that offers those two verbs stays reachable.
+#[tokio::test]
+async fn a_staged_merge_stays_stopped_until_it_is_finished() {
     if !git_available() {
         return;
     }
@@ -278,8 +281,22 @@ fn a_resolved_merge_leaves_the_rail() {
     git_ok(&dir, &["add", "a.txt"]);
     let probe = warp_station_core::git::read::probe(&dir).expect("a probe");
     assert_eq!(
+        probe.merge,
+        Some(MergeOperation::Merge),
+        "a staged merge is still a stopped operation"
+    );
+    let session = merge::session(&dir).expect("the operation is still open");
+    assert!(
+        session.files.is_empty(),
+        "nothing is left unmerged, so the page draws no rows"
+    );
+
+    let outcome = cli::continue_operation(&dir, MergeOperation::Merge).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let probe = warp_station_core::git::read::probe(&dir).expect("a probe");
+    assert_eq!(
         probe.merge, None,
-        "no unmerged paths remain, so the rail leaves"
+        "a finished merge leaves the rail for good"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -294,7 +311,11 @@ async fn taking_a_side_resolves_a_binary_conflict() {
     assert!(outcome.ok, "take theirs failed: {:?}", outcome.error);
     let bytes = std::fs::read(dir.join("b.bin")).expect("the taken file reads");
     assert_eq!(bytes, vec![0, 9, 2, 3], "theirs is [0, 9, 2, 3]");
-    assert!(merge::session(&dir).is_none());
+    let session = merge::session(&dir).expect("the merge is still open");
+    assert!(
+        session.files.is_empty(),
+        "the path is staged, not the merge"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -310,21 +331,26 @@ async fn taking_the_deleted_side_removes_the_path() {
         !dir.join("a.txt").exists(),
         "theirs deleted the file, so the path is gone"
     );
-    assert!(merge::session(&dir).is_none());
+    let session = merge::session(&dir).expect("the merge is still open");
+    assert!(
+        session.files.is_empty(),
+        "the path is staged, not the merge"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_resolved_file_leaves_the_session() {
+fn a_resolved_path_leaves_the_session_rows() {
     if !git_available() {
         return;
     }
     let dir = merge_conflict("resolved", None, None);
     write(&dir, "a.txt", "resolved\n");
     git_ok(&dir, &["add", "a.txt"]);
+    let session = merge::session(&dir).expect("the operation is still stopped");
     assert!(
-        merge::session(&dir).is_none(),
-        "no unmerged entries remain, so the page has nothing to show"
+        session.files.is_empty(),
+        "no unmerged entries remain, so the page draws no rows"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

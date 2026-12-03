@@ -7,7 +7,7 @@
 
 use crate::store::{Pane, Store};
 use crate::theme;
-use crate::ui::{icon, neutral_button, primary_button, resize};
+use crate::ui::{icon, neutral_button, primary_button, resize, tooltip_text};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Render, ScrollHandle,
@@ -146,6 +146,9 @@ pub struct MergePage {
     seed_reading: Option<String>,
     /// A stamp check is out; a second one does not start until it answers.
     checking_external: bool,
+    /// Abort took its first click; the second one throws the operation away.
+    /// Every other destructive verb in the app arms the same way.
+    abort_armed: bool,
 }
 
 struct ShownFile {
@@ -203,6 +206,7 @@ impl MergePage {
             show_base: false,
             seed_reading: None,
             checking_external: false,
+            abort_armed: false,
         }
     }
 
@@ -778,6 +782,23 @@ impl Render for MergePage {
             return loading(&target).into_any_element();
         };
 
+        // every path is staged: the operation is still stopped and only
+        // Complete or Abort ends it, so the page keeps its head and swaps the
+        // panes for the sentence that says what is left
+        if session.files.is_empty() {
+            let unresolved = 0;
+            let header = self.header(&target, &repos, session, unresolved, cx);
+            return div()
+                .id("merge-page")
+                .debug_selector(|| "merge-page".into())
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(header)
+                .child(resolved_body(session))
+                .into_any_element();
+        }
         let labels = session.operation.side_labels();
         let text_file = match session.files.get(self.selected) {
             Some(MergeFile::Text(text)) => {
@@ -914,19 +935,108 @@ impl MergePage {
                 );
             }
         }
-        let close_entity = cx.entity();
-        row = row.child(neutral_button(
-            "merge-close",
-            "Close",
-            true,
+        row = row
+            .child(Self::close_button(cx))
+            .child(self.abort_button(target, session, cx))
+            .child(self.complete_button(target, session, cx));
+        row.into_any_element()
+    }
+
+    /// The one verb that ends the operation successfully. Its gate is the
+    /// index, not the picks: a conflict whose lines are all taken in the editor
+    /// is still unmerged until its file is staged, and git refuses to commit
+    /// over an unmerged path. The session lists an unmerged path until that
+    /// stage lands, so "no rows left" is exactly git's own condition.
+    fn complete_button(
+        &self,
+        target: &str,
+        session: &MergeSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let enabled = session.files.is_empty();
+        let folder = target.to_string();
+        let entity = cx.entity();
+        primary_button(
+            "merge-complete",
+            session.operation.complete_label(),
+            enabled,
             move |_, _, cx| {
-                close_entity.update(cx, |this, cx| {
+                let folder = folder.clone();
+                entity.update(cx, |this, cx| {
+                    this.abort_armed = false;
                     this.store
-                        .update(cx, |store, cx| store.close_merge_editor(cx));
+                        .update(cx, |store, cx| store.continue_merge(folder, cx));
                 });
             },
-        ));
-        row.into_any_element()
+        )
+    }
+
+    /// The destructive one: two clicks, like every other discard in the app,
+    /// and the tooltip says what comes back.
+    fn abort_button(
+        &self,
+        target: &str,
+        session: &MergeSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let armed = self.abort_armed;
+        let label = if armed {
+            "Confirm abort"
+        } else {
+            session.operation.abort_label()
+        };
+        let folder = target.to_string();
+        let mut button = div()
+            .id("merge-abort")
+            .debug_selector(|| "merge-abort".into())
+            .a11y_button(label)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .h(shell::control_height())
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if armed {
+                theme::DANGER
+            } else {
+                theme::line_strong()
+            })
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if armed { theme::DANGER } else { theme::text() })
+            .hover(|s| s.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.abort_armed {
+                    this.abort_armed = false;
+                    let folder = folder.clone();
+                    this.store
+                        .update(cx, |store, cx| store.abort_merge(folder, cx));
+                } else {
+                    this.abort_armed = true;
+                    cx.notify();
+                }
+            }))
+            .child(label);
+        if !armed {
+            button = button.tooltip(tooltip_text(
+                session.operation.abort_gives_back().to_string(),
+            ));
+        }
+        button.into_any_element()
+    }
+
+    /// Leaves the editor without touching the operation: a view change, so it
+    /// stays plain. The rail and the Changes banner bring the page back.
+    fn close_button(cx: &mut Context<Self>) -> AnyElement {
+        let close_entity = cx.entity();
+        neutral_button("merge-close", "Close", true, move |_, _, cx| {
+            close_entity.update(cx, |this, cx| {
+                this.store
+                    .update(cx, |store, cx| store.close_merge_editor(cx));
+            });
+        })
     }
 
     fn file_list(&self, session: &MergeSession, cx: &mut Context<Self>) -> AnyElement {
@@ -1690,8 +1800,41 @@ fn loading(target: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The stop between the last staged file and the editor leaving: the index is
-/// clean, the probe has not answered yet.
+/// The body of a stopped operation with nothing left to resolve: the head
+/// above it carries the two verbs that end it, so this only has to say why the
+/// panes are gone and what pressing Complete would make.
+fn resolved_body(session: &MergeSession) -> AnyElement {
+    div()
+        .debug_selector(|| "merge-resolved".into())
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(theme::font_heading()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child("Every path is staged"),
+        )
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(format!(
+                    "{} ends the operation; the result is already in the index.",
+                    session.operation.complete_label()
+                )),
+        )
+        .into_any_element()
+}
+
+/// The stop between a finished operation and the editor leaving. A session
+/// that answers with nothing means git reports no stopped operation any more —
+/// Complete landed, or another process ended it — and the probe that closes
+/// the page is still on its way, so this only bridges the frame.
 fn resolved(target: &str) -> AnyElement {
     div()
         .id("merge-page")
@@ -1724,7 +1867,7 @@ fn resolved(target: &str) -> AnyElement {
         )
         .child(
             div()
-                .debug_selector(|| "merge-resolved".into())
+                .debug_selector(|| "merge-ended".into())
                 .flex_1()
                 .flex()
                 .items_center()
@@ -1733,7 +1876,7 @@ fn resolved(target: &str) -> AnyElement {
                     div()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_muted())
-                        .child("Every conflict is resolved."),
+                        .child("This operation has ended."),
                 ),
         )
         .into_any_element()

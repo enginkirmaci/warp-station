@@ -1788,3 +1788,224 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The page's filter. A term keeps the matching rows from every section and
+/// drops the rest, starts ignoring case, clearing restores the page, and a term
+/// that matches nothing draws the one quiet line instead of an empty page.
+#[gpui_kit::gpui::test]
+fn the_settings_filter_narrows_and_clears(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-settings-filter-probe-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).unwrap();
+    // SAFETY: process-global env; serialized against the sibling HOME probes
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, "{}").expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2400.)),
+        |window, cx| SettingsPage::new(store, window, cx),
+    );
+    let wcx = gpui::VisualTestContext::from_window(handle.into(), cx).into_mut();
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    // whatever the page's construction wrote, it is the baseline: no keystroke
+    // below may touch it
+    let opened = std::fs::read_to_string(&scratch).expect("saved settings");
+
+    // General holds one row the term matches and two it does not
+    assert!(wcx.debug_bounds("settings-row-Show tooltips").is_some());
+    assert!(wcx.debug_bounds("settings-row-Start minimized").is_some());
+    type_into(wcx, "settings-filter", "tooltips");
+    assert!(
+        wcx.debug_bounds("settings-row-Show tooltips").is_some(),
+        "the filter keeps the matching row"
+    );
+    assert!(
+        wcx.debug_bounds("settings-row-Start minimized").is_none(),
+        "the filter drops the row its label does not contain the term in"
+    );
+    assert!(
+        wcx.debug_bounds("settings-filter-clear").is_some(),
+        "a non-empty filter carries its clear affordance"
+    );
+
+    // the term searches the whole page: the open section is General, and the
+    // Azure row lives in Platforms, yet it must be findable from here
+    type_into(wcx, "settings-filter", "azure");
+    assert!(
+        wcx.debug_bounds("settings-row-Enable Azure DevOps")
+            .is_some(),
+        "a term finds a row in a section the rail is not showing"
+    );
+    assert!(
+        wcx.debug_bounds("settings-head-platforms").is_some(),
+        "each surviving block names the section it came from"
+    );
+
+    // a child field is inert without the switch that masters it, so a term that
+    // matches only the field keeps its switch above it
+    type_into(wcx, "settings-filter", "profile");
+    assert!(
+        wcx.debug_bounds("settings-field-VS Code profile").is_some(),
+        "the matching child field renders"
+    );
+    assert!(
+        wcx.debug_bounds("settings-row-Enable VS Code").is_some(),
+        "the switch that masters a surviving field comes with it"
+    );
+    assert!(
+        wcx.debug_bounds("settings-field-VS Code executable")
+            .is_none(),
+        "the sibling field the term does not match stays out"
+    );
+
+    // a case-folded substring, not a prefix: the comparison ignores case
+    type_into(wcx, "settings-filter", "TOOLTIPS");
+    assert!(
+        wcx.debug_bounds("settings-row-Show tooltips").is_some(),
+        "the match ignores case"
+    );
+
+    // clearing restores the edition exactly as it was
+    click(wcx, "settings-filter-clear");
+    assert!(
+        wcx.debug_bounds("settings-row-Start minimized").is_some()
+            && wcx.debug_bounds("settings-row-Start at boot").is_some(),
+        "clearing the filter restores the full section"
+    );
+    assert!(
+        wcx.debug_bounds("settings-filter-clear").is_none(),
+        "an empty filter has no clear affordance"
+    );
+
+    // a term no row contains draws the one quiet line, with no rows at all
+    type_into(wcx, "settings-filter", "no such setting");
+    assert!(
+        wcx.debug_bounds("settings-empty").is_some(),
+        "a term that matches nothing draws the empty line"
+    );
+    assert!(
+        wcx.debug_bounds("settings-row-Start at boot").is_none()
+            && wcx.debug_bounds("settings-row-Show tooltips").is_none(),
+        "the empty line replaces the rows"
+    );
+
+    // Escape clears the term whose field has the keys, never the section
+    click(wcx, "settings-filter");
+    wcx.simulate_keystrokes("escape");
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.debug_bounds("settings-row-Start at boot").is_some(),
+        "Escape clears a non-empty filter instead of leaving the page"
+    );
+    assert!(
+        wcx.debug_bounds("settings-filter").is_some(),
+        "the page is still up after Escape"
+    );
+
+    // the term is a view and nothing more: a whole session of filtering leaves
+    // the settings file exactly as the page opened it
+    assert_eq!(
+        std::fs::read_to_string(&scratch).expect("saved settings"),
+        opened,
+        "typing in the filter never writes a setting"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A control in a surviving row still autosaves while the filter is live: the
+/// filter is a view, so the switch it kept must be the page's real listener and
+/// write-through, not a copy.
+#[gpui_kit::gpui::test]
+fn a_filtered_row_still_autosaves(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-settings-filter-save-probe-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).unwrap();
+    // SAFETY: process-global env; serialized against the sibling HOME probes
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, "{}").expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2400.)),
+        |window, cx| SettingsPage::new(store, window, cx),
+    );
+    let wcx = gpui::VisualTestContext::from_window(handle.into(), cx).into_mut();
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    type_into(wcx, "settings-filter", "tooltips");
+    let row = wcx
+        .debug_bounds("settings-row-Show tooltips")
+        .expect("the surviving switch row is on screen");
+    wcx.simulate_click(
+        gpui::point(row.right() - gpui::px(20.), row.center().y),
+        gpui::Modifiers::default(),
+    );
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    let json = std::fs::read_to_string(&scratch).expect("saved settings");
+    assert!(
+        json.contains("\"show_tooltips\": false"),
+        "a surviving row's switch still autosaves while the filter is on (got {json})"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Replace the filter's text: focus the field, select what it holds, and type.
+/// A fresh term must never read as an edit of the previous one.
+fn type_into(cx: &mut gpui::VisualTestContext, selector: &'static str, text: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(text);
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}

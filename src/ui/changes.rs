@@ -14,14 +14,16 @@ use crate::ui::file_tree;
 use crate::ui::{A11y, icon, resize};
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, ListAlignment, ListState, MouseButton, ScrollHandle,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, list, px, uniform_list,
+    Context, Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment, ListState,
+    MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div,
+    list, px, uniform_list,
 };
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use std::cell::RefCell;
 use std::rc::Rc;
 use warp_station_core::model::GitChangedFile;
 use warp_station_core::settings::DiffViewMode;
+use warpui_kit_core::controls::icon_button;
 use warpui_kit_core::{list_nav, motion, pane_nav};
 use warpui_kit_diff::{DiffScrollHandles, render_diff_with_scroll};
 use warpui_kit_picker::{
@@ -182,8 +184,10 @@ const BRANCH_W: f32 = 260.;
 /// host mounts it in; the Changes toolbar pays those pixels back so the panel
 /// spans the branch selector exactly.
 const PICKER_PANEL_INSET: f32 = 8.;
-/// The commit box's height: the message over its button.
-const COMMIT_BOX_H: f32 = 190.;
+/// The commit box's height: the message over its row of verbs. It carries the
+/// commit button, the Amend arm and (with ahead commits) Commit & Push, so the
+/// row is wider than it used to be and the well above it keeps its room.
+const COMMIT_BOX_H: f32 = 210.;
 /// The Merge Changes rail's cap: five rows plus its head, so a long conflict
 /// list scrolls instead of eating the Files list.
 const MERGE_RAIL_MAX_H: f32 = 214.;
@@ -211,12 +215,41 @@ pub struct ChangesView {
     tree_view: bool,
     /// The diff's horizontal scroll handles, kept so the pinned bars work.
     diff_scroll: DiffScrollHandles,
+    /// The diff head's find field: a view over the body's rows, never a
+    /// filter, so the patch keeps every row it drew.
+    diff_find: Entity<InputState>,
+    /// Whether the find field is up. Closed, it is not drawn at all, so it
+    /// can never take a key from the file list.
+    diff_find_open: bool,
+    /// The term the field holds. Lowercased at the comparison, not here, so
+    /// the box keeps the text the person typed.
+    diff_find_query: String,
+    /// The row indices the term matched in the pane's last draw. The counter
+    /// and the two step buttons read this one answer, so they can never name
+    /// a row the body did not paint.
+    diff_find_matches: RefCell<Vec<usize>>,
+    /// Which match is current, zero-based. It is interior-mutable because the
+    /// counter and the step are both read from `render_diff_pane`, which sees
+    /// the view by shared reference. Clamped against the match count wherever
+    /// it is read, so a shorter patch never strands it.
+    diff_find_cursor: std::cell::Cell<usize>,
+    /// A typing or a step asks for the current match to be brought into
+    /// view; the body's offset is only ever moved here, so a wheel that the
+    /// person turned is never undone on the next draw.
+    diff_find_reveal: std::cell::Cell<bool>,
     file_by_repo: std::collections::HashMap<String, (String, bool)>,
+    /// The commit box's text per repository, so looking at another repo does
+    /// not throw the message away. Filled when the selection leaves a repo
+    /// and drained back when it returns; a settled commit removes the entry,
+    /// because that message is now in git.
+    commit_drafts: std::collections::HashMap<String, String>,
     /// The row whose discard took its first click; the second one discards.
     discard_armed: Option<(String, bool)>,
     /// The unstaged header's discard-all has been clicked once: the second
     /// click throws the whole working tree away.
     discard_all_armed: bool,
+    /// The Amend arm has been pressed once: the next press rewrites the tip.
+    amend_armed: bool,
     /// The file list's two sections fold independently; their headers and
     /// whole-tree verbs stay visible while the rows hide.
     staged_collapsed: bool,
@@ -271,6 +304,21 @@ pub struct ChangesView {
     /// Precomputed history row labels, keyed by history generation + today.
     history_rows: Vec<HistoryRow>,
     history_cache_key: (u64, chrono::NaiveDate),
+    /// The term `history_rows` was built for: the day headers follow the
+    /// surviving set, so a new term rebuilds even on the same generation.
+    history_query_key: String,
+    /// The History list's Filter commits box: the one field the drills read
+    /// from, so a term never has to be extracted from the render.
+    history_filter: Entity<InputState>,
+    /// The filter's lowercased term, kept beside the field so a render filters
+    /// without reading the input's text.
+    history_query: String,
+    /// Enter in the filter asks for the list back, and the field needs the
+    /// window to be left, so the ask waits for the next draw.
+    history_return_focus: bool,
+    /// The filter needs the window to be cleared, so a clear that happens
+    /// outside a render (a reset, the box's x) waits for the next draw.
+    history_filter_clear: bool,
     /// The Merge Changes rail's keyboard focus and offset, above the Files
     /// list. The selection stays `selected_file`.
     merge_focus: FocusHandle,
@@ -336,6 +384,52 @@ impl ChangesView {
         cx.observe(&branch_picker, |_, _, cx| cx.notify()).detach();
         let commit_message =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Describe your changes…"));
+        // the term narrows the loaded list on the same draw it is typed, so the
+        // subscriber only has to keep the query and repaint
+        let history_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits"));
+        // the diff's find field: opened from the head's magnifier, it takes the
+        // keys while it holds them and counts rows without hiding any
+        let diff_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff"));
+        // only a term change matters here; Enter and Escape are taken on the
+        // wrappers above the field, so this subscription has one event to read
+        cx.subscribe(&diff_find, |this, field, event: &InputEvent, cx| {
+            let InputEvent::Change = event else {
+                return;
+            };
+            let next = field.read(cx).value().to_string();
+            // a caret move reports a change too, so only a different term
+            // restarts the search: a step must not undo itself by looking like
+            // a new term
+            if next == this.diff_find_query {
+                return;
+            }
+            this.diff_find_query = next;
+            // a new term starts at its first match, the way a find that has not
+            // stepped anywhere yet reads
+            this.diff_find_cursor.set(0);
+            this.diff_find_reveal.set(true);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&history_filter, |this, field, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => {
+                    this.history_query = field.read(cx).value().trim().to_lowercase();
+                    // the day grouping depends on the surviving set, not only
+                    // on the generation, so the cache key has to move with it
+                    this.history_cache_key = (0, chrono::NaiveDate::MIN);
+                    cx.notify();
+                }
+                // Enter puts the keys back on the list without clearing the
+                // term: a person picks the row they just narrowed down to
+                InputEvent::PressEnter { .. } => {
+                    this.history_return_focus = true;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        })
+        .detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let diff_view = store.read(cx).diff_view();
         let diff_wrap = store.read(cx).diff_wrap();
@@ -347,9 +441,17 @@ impl ChangesView {
             diff_wrap,
             tree_view,
             diff_scroll: DiffScrollHandles::default(),
+            diff_find,
+            diff_find_open: false,
+            diff_find_query: String::new(),
+            diff_find_matches: RefCell::new(Vec::new()),
+            diff_find_cursor: std::cell::Cell::new(0),
+            diff_find_reveal: std::cell::Cell::new(false),
             file_by_repo: std::collections::HashMap::new(),
+            commit_drafts: std::collections::HashMap::new(),
             discard_armed: None,
             discard_all_armed: false,
+            amend_armed: false,
             staged_collapsed: false,
             unstaged_collapsed: false,
             patches: std::collections::HashMap::new(),
@@ -377,6 +479,11 @@ impl ChangesView {
             items_cache: None,
             history_rows: Vec::new(),
             history_cache_key: (0, chrono::NaiveDate::MIN),
+            history_query_key: String::new(),
+            history_filter,
+            history_query: String::new(),
+            history_return_focus: false,
+            history_filter_clear: false,
             merge_focus: cx.focus_handle(),
             merge_scroll: ScrollHandle::default(),
             merge_cursor: 0,
@@ -399,10 +506,23 @@ impl ChangesView {
         if self.loaded_for == repo {
             return;
         }
+        // Park the message the box is holding under the repo it was written
+        // for, then hand the new repo its own draft back. Moving between
+        // repositories is a look, not a decision to discard work.
+        let previous = self.loaded_for.take();
+        let draft = self.commit_message.read(cx).value().to_string();
+        if let Some(folder) = previous {
+            if draft.trim().is_empty() {
+                self.commit_drafts.remove(&folder);
+            } else {
+                self.commit_drafts.insert(folder, draft);
+            }
+        }
         self.loaded_for = repo;
         self.selected_file = None;
         self.discard_armed = None;
         self.discard_all_armed = false;
+        self.amend_armed = false;
         self.staged_collapsed = false;
         self.unstaged_collapsed = false;
         self.patches.clear();
@@ -417,8 +537,25 @@ impl ChangesView {
         }
         self.branch_picker
             .update(cx, |picker, cx| picker.clear_filter(window, cx));
+        let restored = self
+            .loaded_for
+            .as_ref()
+            .and_then(|folder| self.commit_drafts.get(folder))
+            .cloned()
+            .unwrap_or_default();
         self.commit_message
-            .update(cx, |f, cx| f.set_value("", window, cx));
+            .update(cx, |f, cx| f.set_value(restored.as_str(), window, cx));
+        // the term belongs to the repository it was typed in: another repo's
+        // commits must not open behind it, and the empty text has to drop the
+        // rows the old term left built (the box itself clears next draw)
+        self.history_filter_clear = true;
+        self.history_query.clear();
+        self.history_query_key.clear();
+        self.history_cache_key = (0, chrono::NaiveDate::MIN);
+        self.history_rows.clear();
+        self.history_items.clear();
+        self.history_list_key = (0, 0);
+        self.history_return_focus = false;
         self.history_open = false;
         self.drilled_commit = None;
         self.commit_menu = None;
@@ -431,6 +568,15 @@ impl ChangesView {
         self.file_cursor = None;
         self.list_revision = self.list_revision.wrapping_add(1);
         self.items_cache = None;
+        // the find term described the previous repository's diff: the new one
+        // must not open with a counter over rows nobody has searched
+        self.diff_find_open = false;
+        self.diff_find_query.clear();
+        self.diff_find_matches.borrow_mut().clear();
+        self.diff_find_cursor.set(0);
+        self.diff_find_reveal.set(false);
+        self.diff_find
+            .update(cx, |field, cx| field.set_value("", window, cx));
     }
 
     /// Closes the branch picker from an outside click or Escape. Returns
@@ -1149,6 +1295,21 @@ impl Render for ChangesView {
                 self.commit_menu = None;
             }
         }
+        // the filter's own window operations are drained here, where the
+        // window is: a reset or a clear only asks, the draw runs it
+        if std::mem::take(&mut self.history_filter_clear) {
+            self.history_filter
+                .update(cx, |field, cx| field.set_value("", window, cx));
+            self.history_query.clear();
+            self.history_query_key.clear();
+            self.history_cache_key = (0, chrono::NaiveDate::MIN);
+            self.history_rows.clear();
+            self.history_items.clear();
+            self.history_list_key = (0, 0);
+        }
+        if std::mem::take(&mut self.history_return_focus) {
+            window.focus(&self.history_focus, cx);
+        }
         // drain freshly loaded patches + the commit wand's draft; patches are
         // \r-stripped once here so the diff renderer never rewrites the text
         // per render
@@ -1163,6 +1324,10 @@ impl Render for ChangesView {
         if self.store.update(cx, |store, _| {
             std::mem::take(&mut store.commit_message_clear)
         }) {
+            // the message is in git now: the repo's parked draft goes with it
+            if let Some(folder) = self.loaded_for.clone() {
+                self.commit_drafts.remove(&folder);
+            }
             self.commit_message
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
@@ -1229,6 +1394,7 @@ impl Render for ChangesView {
             // so the arming never outlives the tree it was given for
             self.discard_all_armed = false;
             self.discard_armed = None;
+            self.amend_armed = false;
             // a new snapshot means the fetched patches may be stale
             self.patches.clear();
             if let Some((path, staged)) = self.selected_file.clone() {
@@ -1272,10 +1438,14 @@ impl Render for ChangesView {
             .update(cx, |picker, cx| picker.overlay_popup(window, cx));
         // A clean tree is not a file table with nothing in it: it is one
         // statement, so it takes the body and the commit box steps aside
-        // until there is something to commit (the design's empty state).
+        // until there is something to commit (the design's empty state). A
+        // stopped operation is the exception: a merge resolved to "ours"
+        // stages nothing at all, and the rail is the only way back to the
+        // editor that finishes it.
         let clean = groups.0.is_empty()
             && groups.1.is_empty()
-            && self.store.read(cx).changes_loaded_for.is_some();
+            && self.store.read(cx).changes_loaded_for.is_some()
+            && !self.merge_stopped(cx);
         // only a staged file can be committed: an unstaged-only tree keeps the
         // file list but grows no commit box (a commit here could only fail)
         let committing = self.store.read(cx).running_job() == Some("commit");
@@ -1285,7 +1455,8 @@ impl Render for ChangesView {
             // the stopped operation's rail draws above the Files list; both
             // are `←`/`→` stops, top to bottom
             let merge_rows = self.merge_rows(cx);
-            if !merge_rows.is_empty() {
+            let merge_stopped = self.merge_stopped(cx);
+            if merge_stopped {
                 self.pane_nav.register(&self.merge_focus);
             }
             self.pane_nav.register(&self.file_focus);
@@ -1296,8 +1467,8 @@ impl Render for ChangesView {
             let file_count = groups.0.len() + groups.1.len();
             let show_tooltips = self.store.read(cx).settings().general.show_tooltips;
             let file_column = self.store.read(cx).pane_width(Pane::ChangesFiles);
-            let merge_section = (!merge_rows.is_empty())
-                .then(|| self.render_merge_changes(&merge_rows, window, cx));
+            let merge_section =
+                merge_stopped.then(|| self.render_merge_changes(&merge_rows, window, cx));
             let mut files = div()
                 .relative()
                 .w(px(file_column))
@@ -1387,6 +1558,7 @@ impl Render for ChangesView {
             .flex_col()
             .min_h_0()
             .child(toolbar_and_popup)
+            .children(self.render_stash_band(cx))
             .child(body)
             // the row menus paint last: they are the tab's topmost layer
             // while they are up
@@ -1441,6 +1613,42 @@ impl ChangesView {
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
         let has_patch = merge_file.is_none() && matches!(patch, Some(patch) if !patch.is_empty());
+        // the find's rows are the body's rows, parsed through the kit's own
+        // document: a counter over the raw patch would name hunk headers the
+        // body never draws and would read a split pair as two rows. An empty
+        // term walks nothing, so a closed or unused find costs no parse.
+        let find_matches = if self.diff_find_query.is_empty() {
+            Vec::new()
+        } else {
+            let rows = patch
+                .filter(|patch| !patch.is_empty() && merge_file.is_none())
+                .map(|patch| {
+                    diff_controls::find_rows(&warpui_kit_diff::DiffDocument::parse(patch), split)
+                })
+                .unwrap_or_default();
+            diff_controls::find_matches(&rows, &self.diff_find_query)
+        };
+        *self.diff_find_matches.borrow_mut() = find_matches.clone();
+        let find_count = find_matches.len();
+        let find_cursor = if find_count == 0 {
+            0
+        } else {
+            self.diff_find_cursor.get().min(find_count - 1)
+        };
+        self.diff_find_cursor.set(find_cursor);
+        // both bodies scroll, through two different handles: the unwrapped one
+        // is the kit's vertical `ScrollHandle`, the wrapped one is the list the
+        // kit keeps behind `scroll_wrapped_to`
+        if self.diff_find_reveal.replace(false)
+            && let Some(row) = find_matches.get(find_cursor)
+        {
+            diff_controls::reveal_row(
+                &self.diff_scroll,
+                self.diff_wrap,
+                *row,
+                px(theme::font_mono_meta() * diff_controls::ROW_SCALE),
+            );
+        }
         // The head's numbers come from the kit's own parse, and the body's
         // renderer parses through the same cache, so they can never describe a
         // different patch than the rows below them.
@@ -1483,6 +1691,11 @@ impl ChangesView {
                             warpui_kit_diff::DiffOptions {
                                 mode: diff_controls::kit_mode(self.diff_view),
                                 wrap: self.diff_wrap,
+                                // every hit is marked, not only the current
+                                // one: the counter names where the keyboard
+                                // is, and the wash lets the eye scan the rest
+                                search: (!self.diff_find_query.is_empty())
+                                    .then(|| self.diff_find_query.clone().into()),
                             },
                             &self.diff_scroll,
                             theme::font_mono_meta(),
@@ -1498,6 +1711,10 @@ impl ChangesView {
         };
         let wrap_view = cx.entity();
         let layout_view = wrap_view.clone();
+        let find_view = wrap_view.clone();
+        let find_clear_view = wrap_view.clone();
+        let find_step_view = wrap_view.clone();
+        let find_enter_view = wrap_view.clone();
         div()
             .id(pane_selector)
             .debug_selector(move || pane_selector.to_string())
@@ -1507,6 +1724,20 @@ impl ChangesView {
             .flex()
             .flex_col()
             .bg(theme::well())
+            // the field holds the keys while it is focused, so Escape has to
+            // be taken on the way past: the pane clears the term and hands
+            // them back to the list rather than leaving the tab
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" || !this.diff_find_open {
+                    return;
+                }
+                let focused = this.diff_find.read(cx).focus_handle(cx).is_focused(window);
+                if !focused {
+                    return;
+                }
+                this.close_diff_find(window, cx);
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .flex_shrink_0()
@@ -1596,11 +1827,69 @@ impl ChangesView {
                                 theme::text_muted(),
                             )),
                     )
+                    // The diff head's way into the editor: a person reading a
+                    // patch is one press from fixing it, and the code-search
+                    // hit already opens files by the same rule (the configured
+                    // VS Code profile, else the system default).
+                    .child({
+                        let path = path.to_string();
+                        let store = self.store.clone();
+                        let button = div()
+                            .id("diff-open-editor")
+                            .debug_selector(|| "diff-open-editor".into())
+                            .a11y_button("Open in editor")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p_1()
+                            .flex()
+                            .items_center()
+                            .hover(|d| d.bg(theme::raised()))
+                            .on_click(move |_, _, cx: &mut gpui::App| {
+                                let settings = store.read(cx).settings();
+                                let plan = warp_station_core::terminal::plan_code_open(
+                                    &path,
+                                    1,
+                                    &settings.repos.vscode_executable,
+                                    &settings.repos.vscode_profile,
+                                );
+                                if let Err(err) = warp_station_core::terminal::open_code_plan(&plan)
+                                {
+                                    store.update(cx, |store, cx| {
+                                        store.notify_error(format!("open failed: {err}"));
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(icon(
+                                "icons/icon-code.svg",
+                                px(theme::icon_small()),
+                                theme::text_muted(),
+                            ));
+                        crate::ui::with_tooltip(button, show_tooltips, "Open in editor")
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
+                            // the way into the find field: pointer-only, so no
+                            // list key is taken by a control the person has
+                            // not asked for
+                            .child({
+                                let button = icon_button("diff-find", "Find in diff")
+                                    .debug_selector(|| "diff-find".into())
+                                    .on_click(move |_, window, cx| {
+                                        find_view.update(cx, |this, cx| {
+                                            this.open_diff_find(window, cx);
+                                        });
+                                    })
+                                    .child(icon(
+                                        "icons/icon-search.svg",
+                                        px(theme::icon_small()),
+                                        theme::text_muted(),
+                                    ));
+                                crate::ui::with_tooltip(button, show_tooltips, "Find in diff")
+                            })
                             .child(diff_controls::wrap_toggle(
                                 "diff",
                                 self.diff_wrap,
@@ -1627,6 +1916,49 @@ impl ChangesView {
                             )),
                     ),
             )
+            // the find band is its own row under the head: the path and the
+            // counts stay up while the pane is searched, so the reader never
+            // loses which file the counter describes
+            .children(self.diff_find_open.then(|| {
+                div()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .bg(theme::panel())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text())
+                    .child(diff_controls::find_bar(
+                        &self.diff_find,
+                        diff_controls::FindState {
+                            query: &self.diff_find_query,
+                            count: find_count,
+                            cursor: find_cursor,
+                        },
+                        window,
+                        cx,
+                        show_tooltips,
+                        move |_, window, cx| {
+                            find_clear_view.update(cx, |this, cx| {
+                                this.close_diff_find(window, cx);
+                            });
+                        },
+                        move |delta, _, _, cx| {
+                            find_step_view.update(cx, |this, cx| {
+                                this.step_diff_find(delta);
+                                cx.notify();
+                            });
+                        },
+                        move |back, _, cx| {
+                            find_enter_view.update(cx, |this, cx| {
+                                this.step_diff_find(if back { -1 } else { 1 });
+                                cx.notify();
+                            });
+                        },
+                    ))
+            }))
             .child(body)
             .children((has_patch && !self.diff_wrap).then(|| {
                 diff_controls::scrollbars(
@@ -1680,6 +2012,50 @@ impl ChangesView {
         self.tree_view = next;
         self.list_revision = self.list_revision.wrapping_add(1);
         self.store.update(cx, |store, _| store.set_tree_view(next));
+        cx.notify();
+    }
+
+    /// Moves the current match by `delta`, wrapping at either end. Wrapping is
+    /// what a find field does everywhere else: a person stepping past the last
+    /// match means the first one, not a dead button.
+    fn step_diff_find(&self, delta: i32) {
+        let count = self.diff_find_matches.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let current = self.diff_find_cursor.get().min(count - 1) as i32;
+        let next = (current + delta).rem_euclid(count as i32) as usize;
+        self.diff_find_cursor.set(next);
+        self.diff_find_reveal.set(true);
+    }
+
+    /// Opens the find bar and puts the caret in it. The button is the only
+    /// way in, so no list key is taken until the person asks for the field.
+    fn open_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find_open = true;
+        self.diff_find
+            .update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Takes the find bar and its term away and hands the keys back to the
+    /// list. Escape and the field's own x share this one path, so the counter
+    /// and the field can never disagree about whether a term is live.
+    fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find_open = false;
+        self.diff_find_query.clear();
+        self.diff_find_matches.borrow_mut().clear();
+        self.diff_find_cursor.set(0);
+        self.diff_find_reveal.set(false);
+        self.diff_find
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        // the keys go back to the list the pane belongs to, which is where
+        // they were before the magnifier took them
+        if self.history_open {
+            window.focus(&self.commit_rail_focus, cx);
+        } else {
+            window.focus(&self.file_focus, cx);
+        }
         cx.notify();
     }
 
@@ -2034,7 +2410,82 @@ impl ChangesView {
         if let Some(dir) = pane_nav::direction(event) {
             return self.pane_nav.move_from(&self.file_focus, dir, window, cx);
         }
-        false
+        // The row verbs, reachable without hunting for the hover gutter: a
+        // list whose staging and discarding live only in a 24 px icon that
+        // appears under the pointer is a pointer-only list.
+        match event.keystroke.key.as_str() {
+            "space" => self.toggle_cursor_file_staging(cx),
+            "o" => self.open_cursor_file_in_editor(cx),
+            _ => false,
+        }
+    }
+
+    /// `Space` on a file row stages or unstages it; on a folder row it does
+    /// the whole subtree, which is what the folder's own button does. The
+    /// cursor stays put: the snapshot moves the row to the other section and
+    /// [`Self::reconcile_cursor`] follows it there.
+    fn toggle_cursor_file_staging(&mut self, cx: &mut Context<Self>) -> bool {
+        let rows = self.cursor_rows(cx);
+        let Some(ix) = self.cursor_row_index(&rows) else {
+            return false;
+        };
+        let row = rows[ix].key.clone();
+        if row.folder {
+            let paths = self.folder_paths(&row.path, row.staged);
+            if paths.is_empty() {
+                return true;
+            }
+            let action = if row.staged {
+                GitAction::UnstagePaths(paths)
+            } else {
+                GitAction::StagePaths(paths)
+            };
+            self.store.update(cx, |s, cx| s.run_git(action, cx));
+            return true;
+        }
+        let action = if row.staged {
+            GitAction::Unstage(row.path.clone())
+        } else {
+            GitAction::Stage(row.path.clone())
+        };
+        self.store.update(cx, |s, cx| s.run_git(action, cx));
+        true
+    }
+
+    /// `o` on the selected file opens it in the configured editor, at the
+    /// file's path — the same plan a code-search hit uses, so the profile and
+    /// the `code`/system-default fallback are one rule. The commit rail and
+    /// the History list are read-only views of another commit, so only the
+    /// Changes list answers it.
+    fn open_cursor_file_in_editor(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history_open {
+            return false;
+        }
+        let Some(key) = self.selected_file.clone() else {
+            return false;
+        };
+        let Some(folder) = self.store.read(cx).selected_repo.clone() else {
+            return false;
+        };
+        let settings = self.store.read(cx).settings();
+        let file = std::path::Path::new(&folder)
+            .join(&key.0)
+            .to_string_lossy()
+            .to_string();
+        let plan = warp_station_core::terminal::plan_code_open(
+            &file,
+            1,
+            &settings.repos.vscode_executable,
+            &settings.repos.vscode_profile,
+        );
+        match warp_station_core::terminal::open_code_plan(&plan) {
+            Ok(()) => true,
+            Err(err) => {
+                self.store
+                    .update(cx, |s, _| s.notify_error(format!("open failed: {err}")));
+                true
+            }
+        }
     }
 
     /// The history list's keys, dispatched by the focused list only.
@@ -2044,6 +2495,31 @@ impl ChangesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // the filter owns the keys while it holds them: Escape takes the term
+        // away and hands them back, Enter only hands them back (the term is
+        // the one the person just narrowed the list with)
+        let filter_focused = self
+            .history_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if filter_focused {
+            if event.keystroke.modifiers.modified() {
+                return false;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.clear_history_filter(cx);
+                    window.focus(&self.history_focus, cx);
+                    return true;
+                }
+                "enter" => {
+                    window.focus(&self.history_focus, cx);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
         if let Some(dir) = pane_nav::direction(event) {
             return self
                 .pane_nav
@@ -2051,6 +2527,13 @@ impl ChangesView {
         }
         if event.keystroke.modifiers.modified() || !self.history_open {
             return false;
+        }
+        // `/` is the way into the filter: it is not a titlebar chord (that is
+        // Ctrl+K / Ctrl+F), and no list key here claims it
+        if event.keystroke.key == "/" {
+            self.history_filter
+                .update(cx, |field, cx| field.focus(window, cx));
+            return true;
         }
         let Some(key) = list_nav::list_key(event) else {
             return false;
@@ -2146,9 +2629,18 @@ impl ChangesView {
 
     // ---- Merge Changes ---------------------------------------------------
 
+    /// Whether the selected repository is stopped in an operation, staged or
+    /// not: the rail draws for a stopped operation even when every path is
+    /// already staged, because Complete and Abort live behind it.
+    fn merge_stopped(&self, cx: &gpui::App) -> bool {
+        self.store.read(cx).merge_session().is_some()
+    }
+
     /// The Merge Changes rail's rows: the selected repository's stopped
     /// operation, in the session's path order. The conflict text stays on the
-    /// store; the rail only needs what each row says.
+    /// store; the rail only needs what each row says. An operation with
+    /// nothing left to resolve returns no rows — the rail draws its
+    /// "everything is staged" line instead.
     fn merge_rows(&self, cx: &gpui::App) -> Vec<MergeRow> {
         use warp_station_core::git::merge::MergeFile;
 
@@ -2307,6 +2799,21 @@ impl ChangesView {
                     ),
             );
         }
+        // every path is staged: the rows are gone but the operation is not,
+        // so the rail keeps its head and swaps the list for the one line that
+        // says why the merge editor still matters
+        let list = if rows.is_empty() {
+            div()
+                .debug_selector(|| "changes-merge-staged".into())
+                .px(px(13.))
+                .py_2()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::SUCCESS_BRIGHT)
+                .child("Every path is staged — finish it in the merge editor")
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
         div()
             .debug_selector(|| "changes-merge".into())
             .flex_shrink_0()
@@ -2817,6 +3324,11 @@ impl ChangesView {
             None => div().into_any_element(),
         };
         let history_column = self.store.read(cx).pane_width(Pane::HistoryList);
+        // built before the row borrows the view: an empty history has nothing
+        // to filter, so the box appears with the first loaded commit or the
+        // first term
+        let filter_band = (!self.history_rows.is_empty() || !self.history_query.is_empty())
+            .then(|| self.render_history_filter(window, cx));
         resize::row(
             &self.store,
             Pane::HistoryList,
@@ -2846,6 +3358,13 @@ impl ChangesView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                // the filter is its own field: a press in it
+                                // must keep the keys with the box, not hand
+                                // them back to the list under it
+                                let field = this.history_filter.read(cx).focus_handle(cx);
+                                if field.is_focused(window) {
+                                    return;
+                                }
                                 if !this.history_focus.is_focused(window) {
                                     window.focus(&this.history_focus, cx);
                                 }
@@ -2859,6 +3378,9 @@ impl ChangesView {
                             "history-head-idle",
                             None,
                         ))
+                        // the field sits under the head, over the rows it
+                        // narrows
+                        .children(filter_band)
                         .child(list)
                         .child(resize::handle(Pane::HistoryList)),
                 )
@@ -2875,6 +3397,70 @@ impl ChangesView {
         .into_any_element()
     }
 
+    /// The History list's Filter commits box, over the rows it narrows. It is
+    /// a field, so it keeps the keys while it holds the focus and the list's
+    /// own keys stay out of the way; a term is cleared from its own x.
+    fn render_history_filter(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let typed = !self.history_query.is_empty();
+        let this = cx.entity();
+        // the box is narrow, so the clear sits inside it rather than beside
+        let clear = typed.then(|| {
+            div()
+                .id("history-filter-clear")
+                .debug_selector(|| "history-filter-clear".into())
+                .a11y_button("Clear filter")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .rounded_md()
+                .p_0p5()
+                .hover(|s| s.bg(theme::raised()))
+                .on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.clear_history_filter(cx));
+                })
+                .child(icon(
+                    "icons/icon-close.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+        });
+        div()
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .w_full()
+                    .debug_selector(|| "history-filter".into())
+                    // the family's one box, with the clear as its trailing
+                    // slot the way the search field seats its kbd chip
+                    .child(
+                        warpui_kit_core::field::custom(
+                            "history-filter-field",
+                            &self.history_filter,
+                            window,
+                            cx,
+                            |input| input,
+                        )
+                        .children(clear),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Empties the filter box and the list it built. The field's text is a
+    /// window operation, so this waits for the next draw to rewrite the rows;
+    /// Escape and the box's own x share this one path.
+    fn clear_history_filter(&mut self, cx: &mut Context<Self>) {
+        self.history_filter_clear = true;
+        cx.notify();
+    }
+
     /// Day-grouped commits with unpushed markers. Row labels are precomputed
     /// (see [`HistoryRow`]); only the element tree is rebuilt per render.
     fn render_history_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2883,14 +3469,30 @@ impl ChangesView {
             (store.unpushed.clone(), store.history_generation())
         };
         let today = chrono::Local::now().date_naive();
-        if self.history_cache_key != (generation, today) {
+        // the term is part of the key: the same commits under a new term are a
+        // different list, with different day headers
+        if self.history_cache_key != (generation, today)
+            || self.history_query_key != self.history_query
+        {
             let yesterday = today - chrono::Duration::days(1);
             let mut current_day: Option<chrono::NaiveDate> = None;
+            let query = self.history_query.as_str();
             self.history_rows = self
                 .store
                 .read(cx)
                 .history()
                 .iter()
+                // the filter narrows what is loaded, subject, author and short
+                // hash, all lowercase: the store's 200-commit cap stands
+                .filter(|commit| {
+                    query.is_empty()
+                        || commit.subject.to_lowercase().contains(query)
+                        || commit
+                            .author
+                            .as_deref()
+                            .is_some_and(|author| author.to_lowercase().contains(query))
+                        || commit.short_hash().to_lowercase().contains(query)
+                })
                 .map(|commit| {
                     let day = commit.date.date_naive();
                     let day_label = if current_day != Some(day) {
@@ -2924,38 +3526,21 @@ impl ChangesView {
                 self.history_items.push(HistoryItem::Commit(index));
             }
             self.history_cache_key = (generation, today);
+            self.history_query_key = self.history_query.clone();
         }
         if self.history_rows.is_empty() {
+            // A term that matched nothing is not an empty repository: the
+            // commits are loaded, the filter just excluded them all.
+            if !self.history_query.is_empty() {
+                if !self.store.read(cx).history_loaded() {
+                    return history_loading_state();
+                }
+                return history_no_match_state(&self.history_query, cx);
+            }
             // An empty answer and a pending pass are different states: the
             // store settles the pass, so only a live one says "Loading".
             if !self.store.read(cx).history_loaded() {
-                return div()
-                    .id("history-list")
-                    .debug_selector(|| "history-loading".into())
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::text_dim())
-                    .child(
-                        div()
-                            .id("history-loading-status")
-                            .role(gpui::Role::Status)
-                            .aria_label("Loading history")
-                            .tooltip(crate::ui::tooltip_text("Loading history"))
-                            .flex()
-                            .items_center()
-                            .child(motion::spinner(
-                                "history-loading",
-                                "icons/icon-spinner.svg",
-                                px(theme::icon_tiny()),
-                                theme::text_dim(),
-                            )),
-                    )
-                    .child("Loading history…")
-                    .into_any_element();
+                return history_loading_state();
             }
             return div()
                 .id("history-list")
@@ -3187,6 +3772,33 @@ impl ChangesView {
                 },
             )
         });
+        // Undo lives on the tip commit only: `reset --soft HEAD~1` rewrites
+        // the branch, and offering it on an older commit would do something
+        // other than what the row says. It is armed like the verbs beside it,
+        // and the tooltip names what comes back (the changes, staged).
+        if self
+            .store
+            .read(cx)
+            .head_commit_message()
+            .is_some_and(|_| self.store.read(cx).is_head_commit(&details.hash))
+        {
+            let store = self.store.clone();
+            let this = cx.entity();
+            let armed_now = armed == Some("undo");
+            actions_row = actions_row.child(
+                action_button("detail-undo", "Undo commit", armed_now).on_click(move |_, _, cx| {
+                    if armed_now {
+                        this.update(cx, |this, _| this.detail_armed = None);
+                        store.update(cx, |s, cx| s.run_git(GitAction::UndoCommit, cx));
+                    } else {
+                        this.update(cx, |this, cx| {
+                            this.detail_armed = Some("undo");
+                            cx.notify();
+                        });
+                    }
+                }),
+            );
+        }
 
         // the head band: subject, then author · age · SHA · N files · +a −d,
         // then the verbs, on the panel surface
@@ -3689,6 +4301,92 @@ impl ChangesView {
             );
 
         let mut button_row = div().flex().flex_row().items_center().gap_2();
+        // Amend is an arm, not a click: taking the tip back is a rewrite, so
+        // the first press only arms it and says what it will rewrite. A
+        // repository with no commits has nothing to amend, and the arm is
+        // hidden then rather than failing on the press.
+        let head = self.store.read(cx).head_commit_message();
+        let amend_armed = self.amend_armed;
+        if let Some(head) = head {
+            let arm_subject = head.lines().next().unwrap_or("").to_string();
+            let store = self.store.clone();
+            let message = self.commit_message.clone();
+            let view = cx.entity();
+            button_row = button_row.child(
+                div()
+                    .id("commit-amend")
+                    .debug_selector(|| "commit-amend".into())
+                    .a11y_toggle(
+                        if amend_armed {
+                            "Amend the last commit (armed)"
+                        } else {
+                            "Amend the last commit"
+                        },
+                        amend_armed,
+                    )
+                    .tooltip(crate::ui::tooltip_text(if amend_armed {
+                        format!("Rewrites: {arm_subject}")
+                    } else {
+                        "Amend the last commit".to_string()
+                    }))
+                    .flex_shrink_0()
+                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .px_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if amend_armed {
+                        theme::accent()
+                    } else {
+                        theme::line_strong()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if amend_armed {
+                        theme::accent_ink()
+                    } else {
+                        theme::text()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .on_click(move |_, _, cx| {
+                        if amend_armed {
+                            let text = message.read(cx).value().to_string();
+                            // an empty box hands the amend back to git's
+                            // own message rule (`--amend` keeps the subject),
+                            // so the button never rewrites a blank body over
+                            // a real one
+                            if !text.trim().is_empty() {
+                                store.update(cx, |s, cx| {
+                                    s.run_git(GitAction::Amend(text.clone()), cx)
+                                });
+                            }
+                            view.update(cx, |this, cx| {
+                                this.amend_armed = false;
+                                cx.notify();
+                            });
+                        } else {
+                            view.update(cx, |this, cx| {
+                                this.amend_armed = true;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(icon(
+                        "icons/icon-undo.svg",
+                        px(theme::icon_small()),
+                        if amend_armed {
+                            theme::accent_ink()
+                        } else {
+                            theme::text_dim()
+                        },
+                    ))
+                    .child(if amend_armed { "Confirm" } else { "Amend" }),
+            );
+        }
+
         button_row = button_row.child({
             let store = self.store.clone();
             let message = self.commit_message.clone();
@@ -3794,6 +4492,66 @@ impl ChangesView {
                         .child(label),
                 )
         });
+        // Commit & Push: the two steps a person takes after every real change,
+        // behind one press. It only draws while the branch is ahead, so the
+        // button never invites a push that would move nothing, and it shares
+        // the commit button's gate — no message, no commit, no push.
+        let ahead = self
+            .store
+            .read(cx)
+            .selected_entry()
+            .map_or(0, |entry| entry.git_to_push_count);
+        if ahead > 0 && !wand_active && !wand_queued_here {
+            let store = self.store.clone();
+            let message = self.commit_message.clone();
+            let can_send = !busy && !message_empty;
+            button_row = button_row.child(
+                div()
+                    .id("commit-and-push")
+                    .debug_selector(|| "commit-and-push".into())
+                    .a11y_button("Commit and push")
+                    .tooltip(crate::ui::tooltip_text(format!(
+                        "Commit, then push {ahead} commit(s)"
+                    )))
+                    .flex_shrink_0()
+                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .px_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::line_strong())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(theme::panel())
+                    .text_color(if can_send {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .when(can_send, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()))
+                            .on_click(move |_, _, cx| {
+                                let text = message.read(cx).value().to_string();
+                                if text.trim().is_empty() {
+                                    return;
+                                }
+                                store.update(cx, |s, cx| {
+                                    s.run_git(GitAction::CommitAndPush(text.clone()), cx)
+                                });
+                            })
+                    })
+                    .when(!can_send, |d| d.opacity(0.45))
+                    .child(icon(
+                        "icons/icon-arrow-up.svg",
+                        px(theme::icon_small()),
+                        theme::text_dim(),
+                    ))
+                    .child("Commit & Push"),
+            );
+        }
         if wand_active {
             let store = self.store.clone();
             button_row = button_row.child(
@@ -4043,6 +4801,22 @@ impl ChangesView {
                 GitAction::Sync,
             ));
         }
+        // Stash: the one verb the merge-conflict toast already points a person
+        // at, so it belongs beside Fetch/Pull/Push instead of only in a
+        // terminal. Parked entries live in their own band under the toolbar,
+        // which is why this button only has to park.
+        let dirty = store.changes().is_some_and(|snapshot| {
+            !snapshot.staged_files.is_empty() || !snapshot.unstaged_files.is_empty()
+        });
+        if visible("stash", dirty) {
+            bar = bar.child(action(
+                "icons/icon-archive.svg",
+                "Stash",
+                !busy,
+                None,
+                GitAction::StashPush(String::new()),
+            ));
+        }
         // the pushed branch's next step: the form, or the pull request that
         // already has this head. It is state, so it survives a restart and a
         // repo switch; the Workflow setting only decides whether it also opens
@@ -4060,6 +4834,118 @@ impl ChangesView {
             ));
         }
         bar.into_any_element()
+    }
+
+    /// The parked changes under the toolbar: one row per stash entry, newest
+    /// first, each with Restore (pop) and Drop. The band owns no scrolling
+    /// machinery of its own — a repository rarely holds more than a handful —
+    /// and it disappears entirely when nothing is parked, so the tab pays no
+    /// height for a feature nobody is using.
+    fn render_stash_band(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let stashes = self.store.read(cx).stashes.clone();
+        if stashes.is_empty() {
+            return None;
+        }
+        let busy = self.store.read(cx).git_busy();
+        let mut band = div()
+            .id("stash-band")
+            .debug_selector(|| "stash-band".into())
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .bg(theme::surface());
+        band = band.child(
+            div()
+                .px_3()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(if stashes.len() == 1 {
+                    "1 parked change".to_string()
+                } else {
+                    format!("{} parked changes", stashes.len())
+                }),
+        );
+        for entry in &stashes {
+            let reference = entry.reference.clone();
+            let message = entry.message.clone();
+            let pop_store = self.store.clone();
+            let drop_store = self.store.clone();
+            let pop_ref = reference.clone();
+            let drop_ref = reference.clone();
+            band = band.child(
+                div()
+                    .id(SharedString::from(format!("stash-row-{}", entry.index)))
+                    .debug_selector({
+                        let index = entry.index;
+                        move || format!("stash-row-{index}")
+                    })
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .child(icon(
+                        "icons/icon-archive.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_faint(),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text())
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .ml_auto()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_faint())
+                            .child(reference.clone()),
+                    )
+                    .child(
+                        crate::ui::neutral_button(
+                            SharedString::from(format!("stash-pop-{}", entry.index)),
+                            "Restore",
+                            !busy,
+                            move |_, _, cx| {
+                                pop_store.update(cx, |s, cx| {
+                                    s.run_git(GitAction::StashPop(pop_ref.clone()), cx)
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    )
+                    .child(
+                        crate::ui::neutral_button(
+                            SharedString::from(format!("stash-drop-{}", entry.index)),
+                            "Drop",
+                            !busy,
+                            move |_, _, cx| {
+                                drop_store.update(cx, |s, cx| {
+                                    s.run_git(GitAction::StashDrop(drop_ref.clone()), cx)
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    ),
+            );
+        }
+        Some(band.into_any_element())
     }
 
     /// The branch row's context menu: check the row out, copy its name, delete
@@ -4222,6 +5108,83 @@ impl ChangesView {
             cx.notify();
         }
     }
+}
+
+/// The History list while the store's pass is still out: an empty list and a
+/// pending answer are different states, and only a live pass says Loading.
+fn history_loading_state() -> gpui::AnyElement {
+    div()
+        .id("history-list")
+        .debug_selector(|| "history-loading".into())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .text_size(px(theme::font_body()))
+        .text_color(theme::text_dim())
+        .child(
+            div()
+                .id("history-loading-status")
+                .role(gpui::Role::Status)
+                .aria_label("Loading history")
+                .tooltip(crate::ui::tooltip_text("Loading history"))
+                .flex()
+                .items_center()
+                .child(motion::spinner(
+                    "history-loading",
+                    "icons/icon-spinner.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_dim(),
+                )),
+        )
+        .child("Loading history…")
+        .into_any_element()
+}
+
+/// A filter that matched nothing says so, and its own x takes the term back.
+/// The commits are loaded: only the term excluded them all.
+fn history_no_match_state(query: &str, cx: &mut Context<ChangesView>) -> gpui::AnyElement {
+    div()
+        .id("history-list")
+        .debug_selector(|| "history-no-match".into())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_4()
+        .text_size(px(theme::font_body()))
+        .text_color(theme::text_dim())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child("No commits match"),
+        )
+        .child(
+            div()
+                .id("history-no-match-query")
+                .flex_shrink_0()
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(query.to_string()),
+        )
+        .child(
+            div()
+                .id("history-clear-filter")
+                .debug_selector(|| "history-clear-filter".into())
+                .a11y_button("Clear filter")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::accent_ink())
+                .on_click(cx.listener(|this, _, _, cx| this.clear_history_filter(cx)))
+                .child("Clear filter"),
+        )
+        .into_any_element()
 }
 
 /// A day header's own measured row: its own 26 px, so the commit below keeps

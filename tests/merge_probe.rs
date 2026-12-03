@@ -5,7 +5,7 @@
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-use warp_station::net::UiEvent;
+use warp_station::net::{MergeActionKind, UiEvent};
 use warp_station::store::Store;
 use warp_station::ui::merge::MergePage;
 use warp_station_core::git::merge::{
@@ -317,6 +317,137 @@ fn the_result_seeds_and_reloads_off_the_render_thread(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// The two verbs that end the operation: Complete is the dirty-gated primary,
+/// Abort is armed. A session with no files is a stopped merge whose paths are
+/// all staged, so the page must still draw with both verbs reachable.
+#[gpui_kit::gpui::test]
+fn a_staged_operation_keeps_its_complete_and_abort_verbs(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service("staged")));
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        let folder = "/tmp/merge-probe-staged".to_string();
+        store
+            .merge_ops
+            .insert(folder.clone(), MergeOperation::Merge);
+        store.selected_repo = Some(folder.clone());
+        store.merge = Some(MergeSession {
+            operation: MergeOperation::Merge,
+            files: Vec::new(),
+        });
+        store.merge_loaded_for = Some(folder);
+        store.merge_generation = 1;
+        cx.notify();
+    });
+
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("merge-resolved").is_some(),
+        "the body says every path is staged"
+    );
+    assert!(
+        cx.debug_bounds("merge-complete").is_some(),
+        "Complete stays reachable after the last path is staged"
+    );
+    assert!(
+        cx.debug_bounds("merge-abort").is_some(),
+        "Abort stays reachable after the last path is staged"
+    );
+
+    // Complete sends the whole-operation verb with no path: there is none
+    click(cx, "merge-complete");
+    let sent: Vec<MergeActionKind> = std::iter::from_fn(|| net_rx.try_recv().ok())
+        .filter_map(|command| match command {
+            warp_station::net::NetCommand::MergeAction { action, path, .. } => {
+                assert!(path.is_empty(), "a whole-operation verb names no path");
+                Some(action)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![MergeActionKind::Continue]);
+
+    // Abort takes two clicks: the first only arms, and the second is the one
+    // that sends the verb
+    click(cx, "merge-abort");
+    assert!(
+        cx.debug_bounds("merge-abort").is_some(),
+        "the first press arms instead of acting"
+    );
+    click(cx, "merge-abort");
+    let sent: Vec<MergeActionKind> = std::iter::from_fn(|| net_rx.try_recv().ok())
+        .filter_map(|command| match command {
+            warp_station::net::NetCommand::MergeAction { action, .. } => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![MergeActionKind::Abort]);
+}
+
+/// Complete is gated by the index, not by the picks: taking every line of a
+/// conflict leaves git still stopped, and only Staging the file empties the
+/// page's session. The probe proves the gate follows the session, so a page
+/// that drew before a stage landed cannot offer the verb git would refuse.
+#[gpui_kit::gpui::test]
+fn complete_waits_for_every_path_to_be_staged(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service("complete-gate")));
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        let folder = "/tmp/merge-probe-complete-gate".to_string();
+        store
+            .merge_ops
+            .insert(folder.clone(), MergeOperation::Merge);
+        store.selected_repo = Some(folder.clone());
+        store.merge = Some(session());
+        store.merge_loaded_for = Some(folder);
+        store.merge_generation = 1;
+        cx.notify();
+    });
+
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    click(cx, "merge-complete");
+    assert!(
+        !std::iter::from_fn(|| net_rx.try_recv().ok())
+            .any(|command| matches!(command, warp_station::net::NetCommand::MergeAction { .. })),
+        "a conflict still in the index does not complete the merge"
+    );
+
+    // the net thread's own answer carries the staged session: no rows left
+    store.update(cx, |store, cx| {
+        store.on_net_event(
+            UiEvent::MergeLoaded {
+                folder: "/tmp/merge-probe-complete-gate".into(),
+                session: Some(MergeSession {
+                    operation: MergeOperation::Merge,
+                    files: Vec::new(),
+                }),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    click(cx, "merge-complete");
+    assert!(
+        std::iter::from_fn(|| net_rx.try_recv().ok()).any(|command| matches!(
+            command,
+            warp_station::net::NetCommand::MergeAction {
+                action: MergeActionKind::Continue,
+                ..
+            }
+        )),
+        "an emptied session completes it"
+    );
+}
+
 fn draw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
@@ -461,7 +592,7 @@ fn a_whole_file_conflict_offers_both_sides(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn a_clean_index_shows_the_resolved_state(cx: &mut TestAppContext) {
+fn a_finished_operation_says_it_ended(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     scratch_home();
     cx.update(warp_station::theme::apply_kit_theme);
@@ -484,8 +615,8 @@ fn a_clean_index_shows_the_resolved_state(cx: &mut TestAppContext) {
     let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
     draw(cx);
     assert!(
-        cx.debug_bounds("merge-resolved").is_some(),
-        "a clean index says so"
+        cx.debug_bounds("merge-ended").is_some(),
+        "a sessionless answer means the operation ended"
     );
 }
 
