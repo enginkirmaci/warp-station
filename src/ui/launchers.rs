@@ -138,7 +138,7 @@ fn launcher_iter<'a>(
                 2 => settings.warp_agent.enable_warp_agent.then_some(Launcher {
                     label: "Open in warp-agent",
                     short: "Warp Agent",
-                    icon: "icons/icon-app-window.svg",
+                    icon: "icons/icon-agent-sparkle.svg",
                     key: "A",
                     launch: Launch::WarpAgent,
                 }),

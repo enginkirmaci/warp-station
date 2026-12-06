@@ -806,7 +806,7 @@ impl NewPullView {
             ))
             .child(crate::ui::pull_request::menu_item(
                 "new-pull-menu-draft",
-                "icons/icon-text.svg",
+                "icons/file-text.svg",
                 "Create as draft",
                 !creating && !over_limits,
                 draft,

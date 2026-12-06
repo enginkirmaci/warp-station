@@ -96,4 +96,88 @@ mod tests {
             assert!(data.starts_with(b"<svg"), "{name} is not an svg");
         }
     }
+
+    /// Every asset path in the source must resolve through the registered
+    /// source. Four paths had drifted by the time this was written — a deleted
+    /// `icon-app-window.svg` nothing re-checked, and three names
+    /// (`icon-archive`, `icon-text`, `spinner`) that no layer had ever
+    /// carried. Each drew a blank box at the reserved size and logged
+    /// `could not find asset at path …` on every repaint, so the control lost
+    /// its glyph while the probe suite stayed green: no test asked the
+    /// question a caller asks. This asks it for the whole tree at once, so a
+    /// literal added tomorrow cannot silently miss every layer.
+    #[test]
+    fn every_referenced_icon_resolves() {
+        let source = super::EmbedAssets::new();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0usize;
+        let mut missing = Vec::new();
+        for dir in ["src", "crates/warp-station-core/src"] {
+            for (file, line, path) in asset_paths_in(&root.join(dir)) {
+                checked += 1;
+                let resolved = gpui::AssetSource::load(&source, &path);
+                if !matches!(resolved, Ok(Some(_))) {
+                    missing.push(format!("{file}:{line} -> {path}"));
+                }
+            }
+        }
+        assert!(
+            checked > 40,
+            "only {checked} asset paths found; the scan broke"
+        );
+        assert!(
+            missing.is_empty(),
+            "asset paths that resolve from no layer (they draw nothing):\n  {}",
+            missing.join("\n  ")
+        );
+    }
+
+    /// The `icons/*.svg` literals under `dir`. Deliberately narrow: an `icons/`
+    /// prefix and an `.svg` suffix between two double quotes.
+    fn icon_literals(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = line;
+        while let Some(start) = rest.find("\"icons/") {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('"') else { break };
+            let candidate = &after[..end];
+            if candidate.ends_with(".svg") {
+                out.push(candidate.to_string());
+            }
+            rest = &rest[start + 1 + end..];
+        }
+        out
+    }
+
+    /// `(file, line, path)` for every `"icons/….svg"` literal under `dir`.
+    fn asset_paths_in(dir: &std::path::Path) -> Vec<(String, usize, String)> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(next) = todo.pop() {
+            let entries = std::fs::read_dir(&next)
+                .unwrap_or_else(|err| panic!("read {}: {err}", next.display()));
+            for entry in entries {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    todo.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+                for (index, line) in text.lines().enumerate() {
+                    // a doc comment's example is prose, not a call site
+                    if line.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    for name in icon_literals(line) {
+                        found.push((path.display().to_string(), index + 1, name));
+                    }
+                }
+            }
+        }
+        found
+    }
 }

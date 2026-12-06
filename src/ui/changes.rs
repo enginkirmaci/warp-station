@@ -4810,7 +4810,7 @@ impl ChangesView {
         });
         if visible("stash", dirty) {
             bar = bar.child(action(
-                "icons/icon-archive.svg",
+                "icons/icon-package.svg",
                 "Stash",
                 !busy,
                 None,
@@ -4895,7 +4895,7 @@ impl ChangesView {
                     .border_t_1()
                     .border_color(theme::hairline())
                     .child(icon(
-                        "icons/icon-archive.svg",
+                        "icons/icon-package.svg",
                         px(theme::icon_tiny()),
                         theme::text_faint(),
                     ))
