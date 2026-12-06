@@ -500,6 +500,12 @@ pub struct Store {
     code_search_generation: u64,
     /// True while a ripgrep sweep is in flight (the popup's searching hint).
     pub code_searching: bool,
+    /// Net commands that never reached the worker because its channel closed:
+    /// the first one is a `tracing::warn!` (see [`Store::send_net`]), and the
+    /// count keeps the rest from flooding the log one line per keystroke.
+    /// Atomic so `send_net` stays a `&self` call: call sites hold borrows of
+    /// the store's own state across the send (an open pull, a running job).
+    dropped_net_commands: std::sync::atomic::AtomicU64,
 }
 
 /// One live job in the title bar's running panel, worded for display. The
@@ -685,6 +691,7 @@ impl Store {
             code_search_hits: Vec::new(),
             code_search_generation: 0,
             code_searching: false,
+            dropped_net_commands: std::sync::atomic::AtomicU64::new(0),
         };
 
         // User tags moved from the repo cache into settings. Lift the old
@@ -799,6 +806,28 @@ impl Store {
 
     pub fn settings(&self) -> AppSettings {
         self.settings.get()
+    }
+
+    /// Hands one command to the net worker. A closed channel means the worker
+    /// thread is gone (a panic or a shutdown), and every feature behind it —
+    /// git verbs, the platform passes, the pipelines follow — would otherwise
+    /// sit still with no trace of why. Log the first drop at `warn!` and count
+    /// the rest, so the log names the cause once instead of once per click.
+    ///
+    /// On success this is byte-for-byte the old bare `send_blocking` call: the
+    /// command is queued and the call returns, with no read of its result.
+    fn send_net(&self, command: NetCommand) {
+        if let Err(err) = self.net.send_blocking(command) {
+            let dropped = self
+                .dropped_net_commands
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if dropped == 1 {
+                tracing::warn!("net worker is gone; command dropped: {err}");
+            } else {
+                tracing::debug!("net worker still gone; {dropped} commands dropped so far");
+            }
+        }
     }
 
     /// The Changes pane's persisted diff layout.
@@ -922,7 +951,7 @@ impl Store {
 
     pub fn start_nuget(&mut self) {
         let section = self.settings().nuget_local;
-        let _ = self.net.send_blocking(NetCommand::NugetStart {
+        self.send_net(NetCommand::NugetStart {
             config: warp_station_core::nuget::NugetConfig {
                 enable: section.enable_nuget,
                 watch_folder: section.watch_folder,
@@ -936,11 +965,11 @@ impl Store {
     }
 
     pub fn stop_nuget(&mut self) {
-        let _ = self.net.send_blocking(NetCommand::NugetStop);
+        self.send_net(NetCommand::NugetStop);
     }
 
     pub fn register_nuget_source(&mut self) {
-        let _ = self.net.send_blocking(NetCommand::NugetRegister);
+        self.send_net(NetCommand::NugetRegister);
     }
 
     /// Persists the watch folder and applies it to a running watch.
@@ -949,15 +978,13 @@ impl Store {
         self.update_settings(|s| {
             s.nuget_local.watch_folder = (!trimmed.is_empty()).then(|| trimmed.clone());
         });
-        let _ = self
-            .net
-            .send_blocking(NetCommand::NugetSetFolder { folder: trimmed });
+        self.send_net(NetCommand::NugetSetFolder { folder: trimmed });
     }
 
     pub fn kick_scan(&mut self, settings: &AppSettings) {
         self.scanning = true;
         self.begin_activity("refresh");
-        let _ = self.net.send_blocking(NetCommand::Scan {
+        self.send_net(NetCommand::Scan {
             settings: settings.repos.clone(),
         });
     }
@@ -1044,7 +1071,7 @@ impl Store {
                     .map(|r| r.folder_path.clone())
                     .collect();
                 if !folders.is_empty() {
-                    let _ = self.net.send_blocking(NetCommand::ProbeAll { folders });
+                    self.send_net(NetCommand::ProbeAll { folders });
                 }
                 if std::mem::take(&mut self.refresh_pending) {
                     // a Refresh press arrived while this scan ran: run it now
@@ -2473,7 +2500,7 @@ impl Store {
             );
             return false;
         };
-        let _ = self.net.send_blocking(NetCommand::GitHubPass {
+        self.send_net(NetCommand::GitHubPass {
             folders: folders.to_vec(),
             gh_exe: gh_path.to_string_lossy().to_string(),
         });
@@ -2494,7 +2521,7 @@ impl Store {
             );
             return false;
         };
-        let _ = self.net.send_blocking(NetCommand::AzurePass {
+        self.send_net(NetCommand::AzurePass {
             folders: folders.to_vec(),
             pat,
             custom_base: settings.repos.azure_devops_url.clone(),
@@ -2649,7 +2676,7 @@ impl Store {
         self.begin_activity("summary");
         self.summary_busy = true;
         let id = self.next_run_id("summary");
-        let _ = self.net.send_blocking(NetCommand::WandSummary {
+        self.send_net(NetCommand::WandSummary {
             id,
             folders,
             day,
@@ -2676,7 +2703,7 @@ impl Store {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_string();
-        let _ = self.net.send_blocking(NetCommand::ReplyWandPermission {
+        self.send_net(NetCommand::ReplyWandPermission {
             harness: card.harness,
             session: card.session,
             request,
@@ -2706,7 +2733,7 @@ impl Store {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_string();
-        let _ = self.net.send_blocking(NetCommand::ReplyWandForm {
+        self.send_net(NetCommand::ReplyWandForm {
             harness: card.harness,
             session: card.session,
             form,
@@ -2719,7 +2746,7 @@ impl Store {
     /// the door; the settings AI card explains a disabled/unavailable pick.
     pub fn load_harnesses(&mut self, cx: &mut Context<Self>) {
         if self.warp_ready().is_some() {
-            let _ = self.net.send_blocking(NetCommand::LoadHarnesses);
+            self.send_net(NetCommand::LoadHarnesses);
         } else {
             self.harness_states.clear();
         }
@@ -2740,9 +2767,7 @@ impl Store {
             self.models_refresh_requested = Some(harness.clone());
         }
         if self.warp_ready().is_some() {
-            let _ = self
-                .net
-                .send_blocking(NetCommand::LoadModels { harness, refresh });
+            self.send_net(NetCommand::LoadModels { harness, refresh });
         } else {
             if refresh {
                 self.models_refresh_requested = None;
@@ -2795,7 +2820,7 @@ impl Store {
     /// One prompt-template op from the Settings card; the settled state
     /// returns as [UiEvent::TemplateLoaded].
     pub fn template_io(&mut self, id: &str, op: TemplateOp) {
-        let _ = self.net.send_blocking(NetCommand::TemplateIo {
+        self.send_net(NetCommand::TemplateIo {
             id: id.to_string(),
             op,
         });
@@ -2897,7 +2922,7 @@ impl Store {
         let Some(id) = self.wand_id.clone() else {
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::CancelWand { id });
+        self.send_net(NetCommand::CancelWand { id });
         cx.notify();
     }
 
@@ -2967,7 +2992,7 @@ impl Store {
         self.wand_error = None;
         let id = self.next_run_id("wand");
         self.wand_id = Some(id.clone());
-        let _ = self.net.send_blocking(NetCommand::Wand {
+        self.send_net(NetCommand::Wand {
             id,
             kind,
             folder: std::path::PathBuf::from(folder),
@@ -2982,7 +3007,7 @@ impl Store {
     fn commit_wand_message(&mut self, folder: String, message: String) {
         self.wand_commits.insert(folder.clone(), message.clone());
         self.begin_git_job(folder.clone(), "commit");
-        let _ = self.net.send_blocking(NetCommand::Git {
+        self.send_net(NetCommand::Git {
             folder: std::path::PathBuf::from(folder),
             action: GitAction::Commit(message),
         });
@@ -3051,7 +3076,7 @@ impl Store {
             return;
         }
         load.loading = true;
-        let _ = self.net.send_blocking(NetCommand::Worktrees {
+        self.send_net(NetCommand::Worktrees {
             folder: std::path::PathBuf::from(folder),
         });
     }
@@ -3064,7 +3089,7 @@ impl Store {
             cx.notify();
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::WorktreeNewChat {
+        self.send_net(NetCommand::WorktreeNewChat {
             folder: path,
             warp_exe: exe.to_string_lossy().to_string(),
         });
@@ -3073,7 +3098,7 @@ impl Store {
 
     /// Hands a worktree's folder to the desktop file manager.
     pub fn worktree_open_folder(&mut self, path: String, cx: &mut Context<Self>) {
-        let _ = self.net.send_blocking(NetCommand::OpenFolder { path });
+        self.send_net(NetCommand::OpenFolder { path });
         cx.notify();
     }
 
@@ -3084,7 +3109,7 @@ impl Store {
         let Some(folder) = self.selected_repo.clone() else {
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::WorktreeRemove {
+        self.send_net(NetCommand::WorktreeRemove {
             folder: std::path::PathBuf::from(folder),
             path,
             force,
@@ -3111,7 +3136,7 @@ impl Store {
         let Some(folder) = self.selected_repo.clone() else {
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::WorktreePrune {
+        self.send_net(NetCommand::WorktreePrune {
             folder: std::path::PathBuf::from(folder),
         });
         cx.notify();
@@ -3123,7 +3148,7 @@ impl Store {
             cx.notify();
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::WarpOpen {
+        self.send_net(NetCommand::WarpOpen {
             folder: std::path::PathBuf::from(folder),
             warp_exe: exe.to_string_lossy().to_string(),
         });
@@ -3141,7 +3166,7 @@ impl Store {
             self.merge_after = Some(folder.clone());
         }
         self.begin_git_job(folder.clone(), action.label());
-        let _ = self.net.send_blocking(NetCommand::Git {
+        self.send_net(NetCommand::Git {
             folder: std::path::PathBuf::from(folder),
             action,
         });
@@ -3232,7 +3257,7 @@ impl Store {
         }
         self.save_cache_now();
         if !new_folders.is_empty() {
-            let _ = self.net.send_blocking(NetCommand::ProbeAll {
+            self.send_net(NetCommand::ProbeAll {
                 folders: new_folders,
             });
         }
@@ -3491,7 +3516,7 @@ impl Store {
             return;
         };
         let path = std::path::PathBuf::from(&folder);
-        let _ = self.net.send_blocking(NetCommand::LoadChanges {
+        self.send_net(NetCommand::LoadChanges {
             folder: path.clone(),
         });
         // the listing follows the repository, not the tab on screen: a
@@ -3501,9 +3526,7 @@ impl Store {
             WorkspaceTab::History => {
                 if !self.history.is_empty() {
                     self.start_history_pass();
-                    let _ = self
-                        .net
-                        .send_blocking(NetCommand::LoadHistory { folder: path });
+                    self.send_net(NetCommand::LoadHistory { folder: path });
                 }
             }
             WorkspaceTab::PullRequests | WorkspaceTab::Issues => {
@@ -3673,7 +3696,7 @@ impl Store {
     /// the newly selected repo: its changes, and what GitHub says about it.
     fn load_repo_workspace(&mut self, folder: &str) {
         let path = std::path::PathBuf::from(folder);
-        let _ = self.net.send_blocking(NetCommand::LoadChanges {
+        self.send_net(NetCommand::LoadChanges {
             folder: path.clone(),
         });
         // the startup hook loads the workspace before the selection is set, so
@@ -3683,7 +3706,7 @@ impl Store {
         if settings.repos.enable_github
             && let Some(gh) = warp_station_core::exe::locate(&settings.repos.github_executable)
         {
-            let _ = self.net.send_blocking(NetCommand::GitHubDetails {
+            self.send_net(NetCommand::GitHubDetails {
                 folder: path,
                 gh_exe: gh.to_string_lossy().to_string(),
             });
@@ -3807,7 +3830,7 @@ impl Store {
                     Some(gh_exe) => {
                         self.closed_failed.remove(&key);
                         self.closed_requested.insert(key);
-                        let _ = self.net.send_blocking(NetCommand::GitHubClosed {
+                        self.send_net(NetCommand::GitHubClosed {
                             folder: std::path::PathBuf::from(&folder),
                             gh_exe,
                             pull_requests,
@@ -3829,7 +3852,7 @@ impl Store {
                     Some(pat) => {
                         self.closed_failed.remove(&key);
                         self.closed_requested.insert(key);
-                        let _ = self.net.send_blocking(NetCommand::AzureClosed {
+                        self.send_net(NetCommand::AzureClosed {
                             folder: std::path::PathBuf::from(&folder),
                             pat,
                             custom_base: azure.repos.azure_devops_url.clone(),
@@ -4023,7 +4046,7 @@ impl Store {
         let Some(open) = &self.open_issue else { return };
         let number = open.item.number;
         if let Some(gh_exe) = self.gh_exe() {
-            let _ = self.net.send_blocking(NetCommand::GitHubIssue {
+            self.send_net(NetCommand::GitHubIssue {
                 folder: std::path::PathBuf::from(&open.folder),
                 gh_exe,
                 number,
@@ -4048,7 +4071,7 @@ impl Store {
         self.pull_diff.remove(&key);
         self.pull_diff_requested.remove(&key);
         if let Some(gh_exe) = self.gh_exe() {
-            let _ = self.net.send_blocking(NetCommand::GitHubPull {
+            self.send_net(NetCommand::GitHubPull {
                 folder: std::path::PathBuf::from(&open.folder),
                 gh_exe,
                 number,
@@ -4072,7 +4095,7 @@ impl Store {
             self.pull_diff.insert(key, None);
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::GitHubPullDiff {
+        self.send_net(NetCommand::GitHubPullDiff {
             folder: std::path::PathBuf::from(&open.folder),
             gh_exe,
             number: open.item.number,
@@ -4094,7 +4117,7 @@ impl Store {
             self.pull_commit_files.insert(key, None);
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::GitHubPullCommitFiles {
+        self.send_net(NetCommand::GitHubPullCommitFiles {
             folder: std::path::PathBuf::from(&open.folder),
             gh_exe,
             sha: sha.to_string(),
@@ -4118,7 +4141,7 @@ impl Store {
             return;
         };
         self.pull_acting = true;
-        let _ = self.net.send_blocking(NetCommand::GitHubPullAction {
+        self.send_net(NetCommand::GitHubPullAction {
             folder: std::path::PathBuf::from(&open.folder),
             gh_exe,
             number: open.item.number,
@@ -5158,7 +5181,7 @@ impl Store {
         };
         match command {
             Some(command) => {
-                let _ = self.net.send_blocking(command);
+                self.send_net(command);
                 true
             }
             None => {
@@ -5338,7 +5361,7 @@ impl Store {
         if self.source_shown(folder, ActivitySource::GitHub)
             && let Some(gh_exe) = self.gh_exe()
         {
-            let _ = self.net.send_blocking(NetCommand::GitHubRuns {
+            self.send_net(NetCommand::GitHubRuns {
                 folder: path.clone(),
                 gh_exe,
             });
@@ -5346,7 +5369,7 @@ impl Store {
         if self.source_shown(folder, ActivitySource::Azure)
             && let Some((pat, custom_base)) = self.azure_auth()
         {
-            let _ = self.net.send_blocking(NetCommand::AzureRuns {
+            self.send_net(NetCommand::AzureRuns {
                 folder: path,
                 pat,
                 custom_base,
@@ -5573,7 +5596,7 @@ impl Store {
             return;
         };
         self.azure_pull_requested.insert(key);
-        let _ = self.net.send_blocking(NetCommand::AzurePullDetail {
+        self.send_net(NetCommand::AzurePullDetail {
             folder: std::path::PathBuf::from(&open.folder),
             pat,
             custom_base,
@@ -5594,7 +5617,7 @@ impl Store {
             return;
         };
         self.azure_pull_requested.insert(key);
-        let _ = self.net.send_blocking(NetCommand::AzurePullFiles {
+        self.send_net(NetCommand::AzurePullFiles {
             folder,
             pat,
             custom_base,
@@ -5625,7 +5648,7 @@ impl Store {
                     return;
                 };
                 self.github_assignees_loading.insert(folder.clone());
-                let _ = self.net.send_blocking(NetCommand::GithubAssignees {
+                self.send_net(NetCommand::GithubAssignees {
                     folder: std::path::PathBuf::from(&folder),
                     gh_exe,
                 });
@@ -5692,7 +5715,7 @@ impl Store {
             return;
         };
         self.azure_users_loading.insert(folder.clone());
-        let _ = self.net.send_blocking(NetCommand::AzureUsers {
+        self.send_net(NetCommand::AzureUsers {
             folder: std::path::PathBuf::from(&folder),
             pat,
             custom_base,
@@ -5724,7 +5747,7 @@ impl Store {
             return;
         };
         self.azure_pull_requested.insert(key);
-        let _ = self.net.send_blocking(NetCommand::AzurePullCommits {
+        self.send_net(NetCommand::AzurePullCommits {
             folder,
             pat,
             custom_base,
@@ -5752,7 +5775,7 @@ impl Store {
             return;
         };
         self.azure_pull_requested.insert(key);
-        let _ = self.net.send_blocking(NetCommand::AzurePullFileDiff {
+        self.send_net(NetCommand::AzurePullFileDiff {
             folder,
             pat,
             custom_base,
@@ -5810,7 +5833,7 @@ impl Store {
             open.acting = true;
             open.armed_complete = false;
         }
-        let _ = self.net.send_blocking(NetCommand::AzurePullAction {
+        self.send_net(NetCommand::AzurePullAction {
             folder,
             pat,
             custom_base,
@@ -6102,7 +6125,7 @@ impl Store {
                 .as_ref()
                 .map(|form| (form.base.clone(), form.head.clone()))
                 .unwrap_or_default();
-            let _ = self.net.send_blocking(NetCommand::TipMessage {
+            self.send_net(NetCommand::TipMessage {
                 folder: std::path::PathBuf::from(folder),
                 base,
                 head,
@@ -6182,7 +6205,7 @@ impl Store {
         let Some(folder) = self.selected_repo.clone() else {
             return;
         };
-        let _ = self.net.send_blocking(NetCommand::CompareBranches {
+        self.send_net(NetCommand::CompareBranches {
             folder: std::path::PathBuf::from(folder),
             base: key.0,
             head: key.1,
@@ -6272,7 +6295,7 @@ impl Store {
                     cx.notify();
                     return;
                 };
-                let _ = self.net.send_blocking(NetCommand::GitHubPullCreate {
+                self.send_net(NetCommand::GitHubPullCreate {
                     folder: std::path::PathBuf::from(folder),
                     gh_exe,
                     request,
@@ -6287,7 +6310,7 @@ impl Store {
                     cx.notify();
                     return;
                 };
-                let _ = self.net.send_blocking(NetCommand::AzurePullCreate {
+                self.send_net(NetCommand::AzurePullCreate {
                     folder: std::path::PathBuf::from(folder),
                     pat,
                     custom_base,
@@ -6353,11 +6376,14 @@ impl Store {
         }
         open.merge_armed = false;
         open.merging = true;
-        let _ = self.net.send_blocking(NetCommand::GitHubMerge {
+        // build the command before the send: `open` still borrows `self`
+        // mutably, and `send_net` takes the store again
+        let command = NetCommand::GitHubMerge {
             folder: std::path::PathBuf::from(&open.folder),
             gh_exe,
             number: open.item.number,
-        });
+        };
+        self.send_net(command);
         cx.notify();
     }
 
@@ -6873,7 +6899,7 @@ impl Store {
         self.merge = None;
         self.merge_loading = true;
         let cap = (self.settings().repos.merge_max_kb as usize).max(64) * 1024;
-        let _ = self.net.send_blocking(NetCommand::LoadMerge {
+        self.send_net(NetCommand::LoadMerge {
             folder: folder.into(),
             max_bytes: cap,
         });
@@ -6892,7 +6918,7 @@ impl Store {
     /// index sees the text on screen; the reload that follows drops the file
     /// from the session and, when it was the last one, the rail item.
     pub fn stage_merge_file(&mut self, folder: String, path: String, cx: &mut Context<Self>) {
-        let _ = self.net.send_blocking(NetCommand::MergeAction {
+        self.send_net(NetCommand::MergeAction {
             folder: folder.into(),
             path,
             action: MergeActionKind::Stage,
@@ -6912,7 +6938,7 @@ impl Store {
             MergeSide::Ours => MergeActionKind::TakeOurs,
             MergeSide::Theirs => MergeActionKind::TakeTheirs,
         };
-        let _ = self.net.send_blocking(NetCommand::MergeAction {
+        self.send_net(NetCommand::MergeAction {
             folder: folder.into(),
             path,
             action,
@@ -6925,7 +6951,7 @@ impl Store {
     /// nothing left, so this is the one place the count is not re-checked —
     /// git's own refusal covers a stale draw.
     pub fn continue_merge(&mut self, folder: String, cx: &mut Context<Self>) {
-        let _ = self.net.send_blocking(NetCommand::MergeAction {
+        self.send_net(NetCommand::MergeAction {
             folder: folder.into(),
             path: String::new(),
             action: MergeActionKind::Continue,
@@ -6936,7 +6962,7 @@ impl Store {
     /// Throws the stopped operation away and puts the repository back where it
     /// stood before it started. Destructive, so the page arms it first.
     pub fn abort_merge(&mut self, folder: String, cx: &mut Context<Self>) {
-        let _ = self.net.send_blocking(NetCommand::MergeAction {
+        self.send_net(NetCommand::MergeAction {
             folder: folder.into(),
             path: String::new(),
             action: MergeActionKind::Abort,
@@ -6980,11 +7006,11 @@ impl Store {
                 self.merge_loading = true;
                 self.merge_generation = self.merge_generation.wrapping_add(1);
                 let cap = (self.settings().repos.merge_max_kb as usize).max(64) * 1024;
-                let _ = self.net.send_blocking(NetCommand::LoadMerge {
+                self.send_net(NetCommand::LoadMerge {
                     folder: folder.clone().into(),
                     max_bytes: cap,
                 });
-                let _ = self.net.send_blocking(NetCommand::ProbeAll {
+                self.send_net(NetCommand::ProbeAll {
                     folders: vec![folder.into()],
                 });
             }
@@ -7244,10 +7270,10 @@ impl Store {
         // actually kicked answers too, and the buttons spin until all do
         let mut pending = 1u8;
         let path = std::path::PathBuf::from(&folder);
-        let _ = self.net.send_blocking(NetCommand::ProbeAll {
+        self.send_net(NetCommand::ProbeAll {
             folders: vec![path.clone()],
         });
-        let _ = self.net.send_blocking(NetCommand::LoadChanges {
+        self.send_net(NetCommand::LoadChanges {
             folder: path.clone(),
         });
         // the listing is deliberately not in `pending`: `WorktreesLoaded` has
@@ -7271,9 +7297,7 @@ impl Store {
         }
         if !self.history.is_empty() {
             self.start_history_pass();
-            let _ = self
-                .net
-                .send_blocking(NetCommand::LoadHistory { folder: path });
+            self.send_net(NetCommand::LoadHistory { folder: path });
         }
         self.panel_refresh = Some((folder, pending));
         cx.notify();
@@ -7467,7 +7491,7 @@ impl Store {
                 self.clear_selection(cx);
             }
         } else {
-            let _ = self.net.send_blocking(NetCommand::ProbeAll {
+            self.send_net(NetCommand::ProbeAll {
                 folders: vec![std::path::PathBuf::from(folder)],
             });
         }
@@ -7609,7 +7633,7 @@ impl Store {
         self.code_search_generation += 1;
         let generation = self.code_search_generation;
         self.code_searching = true;
-        let _ = self.net.send_blocking(NetCommand::CodeSearch {
+        self.send_net(NetCommand::CodeSearch {
             generation,
             term: term.to_string(),
             folders,
@@ -8255,6 +8279,40 @@ mod tests {
         assert!(
             !store.worktrees_tab_shown(),
             "with no repository selected there is nothing to list"
+        );
+
+        let _ = std::fs::remove_file(&scratch);
+    }
+
+    /// A live net worker receives the command and no drop is recorded; a dead
+    /// one (its receiver gone) records the drop instead of discarding it. The
+    /// old bare `let _ = send_blocking(..)` did neither on the failure path,
+    /// which is how a frozen feature left no trace in the log.
+    #[test]
+    fn send_net_counts_a_dropped_command_and_counts_nothing_on_success() {
+        use std::sync::atomic::Ordering;
+        let scratch =
+            std::env::temp_dir().join(format!("warp-station-send-net-{}.json", std::process::id()));
+        std::fs::write(&scratch, "{}").expect("scratch settings");
+
+        let (tx, rx) = async_channel::unbounded();
+        let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
+        store.send_net(NetCommand::NugetStop);
+        assert_eq!(
+            store.dropped_net_commands.load(Ordering::Relaxed),
+            0,
+            "a delivered command is not a drop"
+        );
+        assert!(rx.try_recv().is_ok(), "the worker really got the command");
+
+        // the worker thread is gone: the send fails and the drop is counted
+        drop(rx);
+        store.send_net(NetCommand::NugetStop);
+        store.send_net(NetCommand::NugetStop);
+        assert_eq!(
+            store.dropped_net_commands.load(Ordering::Relaxed),
+            2,
+            "a closed channel is a drop, counted once per failed command"
         );
 
         let _ = std::fs::remove_file(&scratch);

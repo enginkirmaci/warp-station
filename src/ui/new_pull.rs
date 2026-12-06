@@ -1184,6 +1184,9 @@ fn build_branch_picker(
     };
     let pick_store = store.clone();
     let picker = cx.new(|cx| {
+        // the real source goes in at construction; nothing can ask the picker
+        // for rows before this builder returns, so no placeholder exists
+        let data_store = store.clone();
         FilteredPicker::new(
             spec,
             PickerTarget::Callback(Box::new(move |value, _window, cx| {
@@ -1196,18 +1199,14 @@ fn build_branch_picker(
                 };
                 pick_store.update(cx, |store, cx| store.set_new_pull_branches(head, base, cx));
             })),
-            Box::new(|_, _, _| unreachable!("the real source lands right after construction")),
+            Box::new(move |filter: &str, window: &Window, cx: &gpui::App| {
+                branch_picker_data(&data_store, side, filter, window, cx)
+            }),
             window,
             cx,
         )
     });
-    let data_store = store.clone();
     picker.update(cx, |picker, cx| {
-        picker.set_data_source(Box::new(
-            move |filter: &str, window: &Window, cx: &gpui::App| {
-                branch_picker_data(&data_store, side, filter, window, cx)
-            },
-        ));
         picker.observe_entity(store, cx);
     });
     picker

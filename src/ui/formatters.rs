@@ -31,10 +31,14 @@ impl FormatterMode {
     /// Base64 names the line).
     fn run_line(&self, input: &str) -> Result<String, String> {
         match self {
-            FormatterMode::Base64Encode => Ok(b64_encode(input.as_bytes())),
-            FormatterMode::Base64Decode => b64_decode(input.trim())
-                .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-                .map_err(|_| format!("[Invalid Base64: {input}]")),
+            FormatterMode::Base64Encode => Ok(warp_station_core::clipboard_password::encode_bytes(
+                input.as_bytes(),
+            )),
+            FormatterMode::Base64Decode => {
+                warp_station_core::clipboard_password::decode_bytes(input.trim())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                    .map_err(|_| format!("[Invalid Base64: {input}]"))
+            }
             FormatterMode::SnakeCase => Ok(to_snake_case(input)),
             FormatterMode::PascalCase => Ok(to_pascal_case(input)),
         }
@@ -385,56 +389,6 @@ fn to_pascal_case(input: &str) -> String {
     out
 }
 
-fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let value_of =
-        |c: u8| -> Option<u32> { TABLE.iter().position(|&t| t == c).map(|ix| ix as u32) };
-    let mut out = Vec::new();
-    let mut buffer: u32 = 0;
-    let mut bits = 0u32;
-    for &c in input.as_bytes() {
-        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
-            continue;
-        }
-        let Some(value) = value_of(c) else {
-            return Err(format!("'{}' is not a base64 character", c as char));
-        };
-        buffer = (buffer << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,12 +401,24 @@ mod tests {
         assert_eq!(to_pascal_case("hello world"), "HelloWorld");
     }
 
+    /// The page reads the crate's one codec; the known vectors and the
+    /// round trip live on it (`warp_station_core::clipboard_password`), so
+    /// this test only pins that the page is wired to that codec.
     #[test]
-    fn base64_round_trip() {
-        let encoded = b64_encode(b"hello warp-station");
-        assert_eq!(encoded, "aGVsbG8gd2FycC1zdGF0aW9u");
-        assert_eq!(b64_decode(&encoded).unwrap(), b"hello warp-station");
-        assert!(b64_decode("not@base64!").is_err());
+    fn base64_runs_through_the_core_codec() {
+        assert_eq!(
+            FormatterMode::Base64Encode
+                .run("hello warp-station")
+                .unwrap(),
+            "aGVsbG8gd2FycC1zdGF0aW9u"
+        );
+        assert_eq!(
+            FormatterMode::Base64Decode
+                .run("aGVsbG8gd2FycC1zdGF0aW9u")
+                .unwrap(),
+            "hello warp-station"
+        );
+        assert!(FormatterMode::Base64Decode.run("not@base64!").is_err());
     }
 
     #[test]

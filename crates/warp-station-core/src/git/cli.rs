@@ -797,11 +797,24 @@ mod tests {
 
     /// A throwaway repository with one committed file, so the commit-shaped
     /// verbs have a tip to rewrite and a tree to park.
+    ///
+    /// The identity is written into the repository, not inherited: a plain
+    /// `git commit` reads `user.name`/`user.email` from the *global* config,
+    /// which lives under `$HOME`, and the suite runs in parallel with tests
+    /// that park a scratch `HOME` (`crate::test_support::HOME_LOCK`). While
+    /// that `HOME` is set, git finds no identity and every commit here fails
+    /// — the flake this fixture closes. A repo-local config makes the child
+    /// independent of the ambient environment.
     fn repo(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ws-cli-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let repo = git2::Repository::init(&dir).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "t").unwrap();
+            config.set_str("user.email", "t@example.com").unwrap();
+        }
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("a.txt")).unwrap();

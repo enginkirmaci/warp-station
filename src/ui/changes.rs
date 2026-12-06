@@ -3024,7 +3024,7 @@ impl ChangesView {
                         )
                         .into_any_element(),
                         ChangeListItem::StagedFolder(folder) => {
-                            this.render_folder_row(&folder, true, cx)
+                            this.render_folder_row(&folder, true, show_tooltips, cx)
                         }
                         ChangeListItem::StagedFile { index, depth } => {
                             this.render_row(&staged[index], true, depth, cx)
@@ -3054,7 +3054,7 @@ impl ChangesView {
                         )
                         .into_any_element(),
                         ChangeListItem::UnstagedFolder(folder) => {
-                            this.render_folder_row(&folder, false, cx)
+                            this.render_folder_row(&folder, false, show_tooltips, cx)
                         }
                         ChangeListItem::UnstagedFile { index, depth } => {
                             this.render_row(&unstaged[index], false, depth, cx)
@@ -3077,6 +3077,7 @@ impl ChangesView {
         &mut self,
         folder: &FolderItem,
         staged: bool,
+        show_tooltips: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let folded = self.folded.contains(folder.path.as_ref());
@@ -3096,7 +3097,6 @@ impl ChangesView {
             if folder.count == 1 { "file" } else { "files" }
         )
         .into();
-        let show_tooltips = self.store.read(cx).settings().general.show_tooltips;
         let armed =
             !staged && self.discard_armed.as_ref() == Some(&(folder.path.to_string(), false));
         let entity = cx.entity();
@@ -6048,6 +6048,15 @@ fn build_branch_picker(
     };
     let pick_store = store.clone();
     let branch_picker = cx.new(|cx| {
+        let data_store = store.clone();
+        let data_ui = branch_ui.clone();
+        let data_name = new_branch_name.clone();
+        // The real source is built here, against this picker's own reserved
+        // handle, so there is no window between construction and wiring in
+        // which a placeholder could be asked for rows. `weak_entity` is a
+        // clone of the reserved slot: it upgrades once `cx.new` has inserted
+        // the entity, which every render pass is after.
+        let data_picker = cx.weak_entity();
         FilteredPicker::new(
             spec,
             PickerTarget::Callback(Box::new(move |value, _window, cx| {
@@ -6055,45 +6064,34 @@ fn build_branch_picker(
                     s.run_git(GitAction::Checkout(value.to_string()), cx)
                 });
             })),
-            Box::new(|_, _, _| unreachable!("the real source lands right after construction")),
+            Box::new(move |filter: &str, window: &Window, cx: &gpui::App| {
+                // the picker hands itself in for the form's repaints;
+                // a dying entity renders an empty list
+                match data_picker.upgrade() {
+                    Some(picker) => branch_data(
+                        &data_store,
+                        &data_ui,
+                        &data_name,
+                        &picker,
+                        filter,
+                        window,
+                        cx,
+                    ),
+                    None => PickerData {
+                        body: PickerBody::Rows(Vec::new()),
+                        selected: Selection::default(),
+                        footer: None,
+                        fonts: theme::active_tokens(),
+                        accent: theme::accent_ink(),
+                        show_tooltips: false,
+                        refreshing: false,
+                    },
+                }
+            }),
             window,
             cx,
         )
     });
-    {
-        let data_store = store.clone();
-        let data_ui = branch_ui.clone();
-        let data_name = new_branch_name.clone();
-        let data_picker = branch_picker.downgrade();
-        branch_picker.update(cx, |picker, _cx| {
-            picker.set_data_source(Box::new(
-                move |filter: &str, window: &Window, cx: &gpui::App| {
-                    // the picker hands itself in for the form's repaints;
-                    // a dying entity renders an empty list
-                    match data_picker.upgrade() {
-                        Some(picker) => branch_data(
-                            &data_store,
-                            &data_ui,
-                            &data_name,
-                            &picker,
-                            filter,
-                            window,
-                            cx,
-                        ),
-                        None => PickerData {
-                            body: PickerBody::Rows(Vec::new()),
-                            selected: Selection::default(),
-                            footer: None,
-                            fonts: theme::active_tokens(),
-                            accent: theme::accent_ink(),
-                            show_tooltips: false,
-                            refreshing: false,
-                        },
-                    }
-                },
-            ));
-        });
-    }
     // dismissal (outside click, Escape, a pick) clears the ephemeral state;
     // the row menu is not part of it — it opens over the still-open picker,
     // and closing the menu dismisses the picker
