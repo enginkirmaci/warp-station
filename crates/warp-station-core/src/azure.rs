@@ -6,6 +6,22 @@
 
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
+
+/// Upper bound for one Azure request, connect and body together.
+///
+/// `reqwest`'s default has no total timeout, only whatever the transport
+/// decides, so a half-open TLS connection parked a net worker for as long as
+/// the OS took to give up — minutes, with every other verb behind it. This
+/// matches the budget `github.rs` gives a `gh` invocation. A read that
+/// genuinely needs longer (a large patch) is bounded by the caller's own
+/// fetch cap, not by relaxing this.
+const AZURE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a connect may take before the attempt is abandoned. Kept well
+/// under [`AZURE_TIMEOUT`] so a dead host fails fast instead of consuming the
+/// whole request budget in the handshake.
+const AZURE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ITEM_LIMIT: usize = 50;
 const BUILD_FETCH_LIMIT: usize = 30;
@@ -88,9 +104,31 @@ fn custom_host(custom_base: Option<&str>) -> Option<String> {
     Some(host.to_string())
 }
 
+/// Percent-encode one URL path segment.
+///
+/// The old form replaced spaces and nothing else, so a project or repository
+/// called `a+b` — or one carrying `%`, `&`, `=`, `#`, `?` or any non-ASCII
+/// byte — was pasted into the URL raw. Azure then read the punctuation as URL
+/// syntax: `a+b` was requested as `a b`, and a `#` truncated the path into a
+/// fragment. Everything outside RFC 3986's unreserved set is escaped here,
+/// because a repository name is not allowed to contribute syntax to a request.
+///
+/// The bytes are encoded, not the characters, so a multi-byte character
+/// becomes one escape per UTF-8 byte the way URL encoding expects.
 fn escape(segment: &str) -> String {
-    // per-segment escaping for URL path safety
-    segment.replace(' ', "%20")
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
 }
 
 fn strip_dot_git(segment: &str) -> String {
@@ -1758,9 +1796,15 @@ pub fn parse_files(payload: &serde_json::Value) -> Vec<AzureFile> {
         .unwrap_or_default()
 }
 
-/// A path or a query value, encoded for a URL's path segment.
+/// A query parameter's value.
+///
+/// [`escape`] already escapes everything that carries meaning in a query —
+/// `&`, `=`, `+`, `#` and `?` all leave through the percent encoder — so this
+/// is the same encoding under the name its callers think in. Kept as a
+/// function rather than an alias so the two call sites in the code read as
+/// what they are.
 fn escape_query(value: &str) -> String {
-    escape(value).replace('#', "%23").replace('?', "%3F")
+    escape(value)
 }
 
 /// A whole-file unified diff of two texts, for the files Azure does not hand
@@ -2217,7 +2261,14 @@ struct Client {
 impl Client {
     fn new(pat: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // An unbounded client let a half-open connection hold the net
+            // worker for as long as the OS waited, with every Azure verb
+            // queued behind it.
+            http: reqwest::Client::builder()
+                .timeout(AZURE_TIMEOUT)
+                .connect_timeout(AZURE_CONNECT_TIMEOUT)
+                .build()
+                .unwrap_or_default(),
             // Basic base64(":" + PAT) — the empty-user form
             auth_header: format!("Basic {}", base64(format!(":{pat}").as_bytes())),
             budget: std::sync::Mutex::new(crate::rate::RateBudget::default()),
@@ -2434,6 +2485,39 @@ mod tests {
         assert_eq!(percent_decode("plain"), "plain");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%ZZ"), "%ZZ");
+    }
+
+    /// A segment may contribute no URL syntax: everything outside the
+    /// unreserved set is escaped, so a repository called `a+b` is requested as
+    /// `a%2Bb` rather than as `a b`, and a `#` cannot turn the rest of the
+    /// path into a fragment.
+    #[test]
+    fn a_path_segment_carries_no_url_syntax() {
+        assert_eq!(escape("repo"), "repo");
+        assert_eq!(escape("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(escape("a b"), "a%20b");
+        assert_eq!(escape("a+b"), "a%2Bb");
+        assert_eq!(escape("a&b=c"), "a%26b%3Dc");
+        assert_eq!(escape("a#b"), "a%23b");
+        assert_eq!(escape("a?b"), "a%3Fb");
+        assert_eq!(escape("a/b"), "a%2Fb");
+        assert_eq!(escape("a%b"), "a%25b");
+        // a multi-byte character is escaped per UTF-8 byte
+        assert_eq!(escape("café"), "caf%C3%A9");
+        assert_eq!(escape("日本語"), "%E6%97%A5%E6%9C%AC%E8%AA%9E");
+    }
+
+    /// The escape is a round trip with the decoder the same module uses on a
+    /// remote URL, so a parsed name is reproduced exactly.
+    #[test]
+    fn escaping_round_trips_through_percent_decode() {
+        for name in ["repo", "a b", "a+b", "café", "日本語", "a&b=c"] {
+            assert_eq!(
+                percent_decode(&escape(name)),
+                name,
+                "round trip for {name:?}"
+            );
+        }
     }
 
     #[test]
