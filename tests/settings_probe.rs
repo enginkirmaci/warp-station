@@ -2009,3 +2009,83 @@ fn type_into(cx: &mut gpui::VisualTestContext, selector: &'static str, text: &st
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
 }
+
+/// The Azure PAT is a credential, so its field draws dots: select-all and
+/// copy must not put the token on the clipboard, and the row must still save
+/// what was typed. Before this the field was a plain `InputState` — the
+/// Clipboard password field next door was already masked, but the PAT was
+/// shoulder-surfable on the settings page.
+#[gpui_kit::gpui::test]
+fn the_azure_pat_field_is_masked(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-settings-pat-mask-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).unwrap();
+    // SAFETY: process-global env; serialized against the sibling HOME probes
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, "{}").expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(3000.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-platforms");
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    let pat = wcx
+        .debug_bounds("settings-field-Azure DevOps PAT")
+        .expect("the PAT field is in Platforms");
+    wcx.simulate_click(pat.center(), gpui::Modifiers::default());
+    wcx.run_until_parked();
+    wcx.simulate_input("secret-pat-value");
+    wcx.executor()
+        .advance_clock(std::time::Duration::from_millis(700));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    // the value still saves: masking is a draw rule, not a data rule
+    let saved = std::fs::read_to_string(&scratch).unwrap_or_default();
+    assert!(
+        saved.contains("secret-pat-value"),
+        "the masked field still persists its value (got {saved})"
+    );
+
+    // select-all + copy must not hand the token to the clipboard
+    wcx.simulate_keystrokes("ctrl-a ctrl-c");
+    wcx.run_until_parked();
+    let copied = wcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        !copied.contains("secret-pat-value"),
+        "a masked PAT field never puts its token on the clipboard (got {copied:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

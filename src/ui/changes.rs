@@ -341,6 +341,66 @@ pub struct ChangesView {
     /// The panes on screen this frame, shared with the page and the list
     /// views; this view registers whichever of its two lists it draws.
     pane_nav: Rc<pane_nav::PaneNav>,
+    /// The parsed document of the patch the diff pane is drawing, keyed by the
+    /// row it was parsed for and the layout the parse was made at. The pane
+    /// needs three answers off one patch (the find's rows, the head's counts,
+    /// the body's rows); parsing per answer cost two `DiffDocument::parse`s and
+    /// a third inside the kit's `cached_document` on every repaint of an idle
+    /// pane. One `Rc` shared by all three is the whole fix. Interior-mutable
+    /// because the pane reads it from `render`, which sees the view by shared
+    /// reference.
+    diff_document: RefCell<Option<DiffDocumentCache>>,
+}
+
+std::thread_local! {
+    /// How many patches this thread's diff pane has parsed. Only the probe
+    /// reads it: it is the observable proof that an idle repaint parses
+    /// nothing (the pane used to parse two documents per frame and let the kit
+    /// parse a third behind them). Thread-local because a probe binary runs
+    /// its tests in parallel threads and a global counter would be noisy.
+    static DIFF_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The parse count on this thread, for the diff-pane probe.
+pub fn diff_parses() -> usize {
+    DIFF_PARSES.with(std::cell::Cell::get)
+}
+
+/// The diff pane's parse, held across frames so an unchanged patch is never
+/// parsed twice: `ChangesView::diff_document` hands the same `Rc` to the find
+/// counter, the head's counts and the body.
+/// A patch's identity for the diff pane's cache: its length plus a 64-bit hash
+/// of its bytes. The same fingerprint the kit's own `cached_document` uses, so
+/// the two agree on when a patch is the same patch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatchFingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl PatchFingerprint {
+    fn of(patch: &str) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        patch.hash(&mut hasher);
+        Self {
+            len: patch.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
+struct DiffDocumentCache {
+    /// The row the document describes: (path, staged). A different selection
+    /// parses again.
+    key: (String, bool),
+    /// A fingerprint of the patch the document was parsed from, so a
+    /// re-fetched patch at the same row is still parsed (a snapshot reload can
+    /// change the text under an unchanged selection). Hashed rather than held:
+    /// the pane must not keep a second copy of a 64 KiB patch alive.
+    patch: PatchFingerprint,
+    split: bool,
+    document: Rc<warpui_kit_diff::DiffDocument>,
 }
 
 /// What the diff head states about the patch beside its path: the hunk count
@@ -496,6 +556,7 @@ impl ChangesView {
             history_list: ListState::new(0, ListAlignment::Top, px(400.)),
             history_list_key: (0, 0),
             pane_nav,
+            diff_document: RefCell::new(None),
         }
     }
 
@@ -1582,14 +1643,41 @@ impl ChangesView {
                 .into_any_element();
         };
         let patch = self.patches.get(&key).map(String::as_str);
-        self.render_diff_pane(
-            "changes-diff",
-            "changes-diff-menu",
-            &key.0,
-            patch,
-            window,
-            cx,
-        )
+        self.render_diff_pane("changes-diff", &key.0, patch, Some(&key), window, cx)
+    }
+
+    /// The parse of the patch the pane is drawing, shared across the find's
+    /// rows, the head's counts and the body's render.
+    ///
+    /// A patch is parsed at most once per (row, layout, text-length): the same
+    /// `Rc` answers all three questions this frame and every frame until the
+    /// selection or the patch moves. `DiffDocument::parse` is the expensive
+    /// half of a diff repaint (it includes the intra-line word diff), so an
+    /// idle 64 KiB pane used to spend tens of milliseconds parsing the same
+    /// bytes three times.
+    fn diff_document(
+        &self,
+        key: Option<&(String, bool)>,
+        patch: Option<&str>,
+        split: bool,
+    ) -> Option<Rc<warpui_kit_diff::DiffDocument>> {
+        let patch = patch.filter(|patch| !patch.is_empty())?;
+        let key = key?;
+        let fingerprint = PatchFingerprint::of(patch);
+        let mut cache = self.diff_document.borrow_mut();
+        let reusable = cache.as_ref().is_some_and(|cache| {
+            cache.key == *key && cache.patch == fingerprint && cache.split == split
+        });
+        if !reusable {
+            DIFF_PARSES.with(|parses| parses.set(parses.get() + 1));
+            *cache = Some(DiffDocumentCache {
+                key: key.clone(),
+                patch: fingerprint,
+                split,
+                document: Rc::new(warpui_kit_diff::DiffDocument::parse(patch)),
+            });
+        }
+        cache.as_ref().map(|cache| cache.document.clone())
     }
 
     /// The Changes and History tabs' shared diff pane: the 44-high path bar
@@ -1599,9 +1687,9 @@ impl ChangesView {
     fn render_diff_pane(
         &self,
         pane_selector: &'static str,
-        menu_name: &'static str,
         path: &str,
         patch: Option<&str>,
+        row: Option<&(String, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1613,18 +1701,23 @@ impl ChangesView {
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
         let has_patch = merge_file.is_none() && matches!(patch, Some(patch) if !patch.is_empty());
+        // One parse for the whole frame: the find's rows, the head's counts and
+        // the body all read this document, and none of them re-parses.
+        let document = if merge_file.is_none() {
+            self.diff_document(row, patch, split)
+        } else {
+            None
+        };
         // the find's rows are the body's rows, parsed through the kit's own
         // document: a counter over the raw patch would name hunk headers the
         // body never draws and would read a split pair as two rows. An empty
-        // term walks nothing, so a closed or unused find costs no parse.
+        // term walks nothing, so a closed or unused find costs no walk.
         let find_matches = if self.diff_find_query.is_empty() {
             Vec::new()
         } else {
-            let rows = patch
-                .filter(|patch| !patch.is_empty() && merge_file.is_none())
-                .map(|patch| {
-                    diff_controls::find_rows(&warpui_kit_diff::DiffDocument::parse(patch), split)
-                })
+            let rows = document
+                .as_deref()
+                .map(|document| diff_controls::find_rows(document, split))
                 .unwrap_or_default();
             diff_controls::find_matches(&rows, &self.diff_find_query)
         };
@@ -1649,12 +1742,10 @@ impl ChangesView {
                 px(theme::font_mono_meta() * diff_controls::ROW_SCALE),
             );
         }
-        // The head's numbers come from the kit's own parse, and the body's
-        // renderer parses through the same cache, so they can never describe a
-        // different patch than the rows below them.
-        let counts = patch
-            .filter(|patch| !patch.is_empty())
-            .map(warpui_kit_diff::DiffDocument::parse)
+        // The head's numbers come from the same document the body draws, so
+        // they can never describe a different patch than the rows below them.
+        let counts = document
+            .as_deref()
             .filter(|document| !document.truncated)
             .map(|document| {
                 let hunks = document
@@ -1684,7 +1775,12 @@ impl ChangesView {
                     .flex()
                     .flex_col()
                     .child(diff_controls::attach_filling(
-                        gpui::ElementId::Name(menu_name.into()),
+                        gpui::ElementId::Name(format!("{pane_selector}-menu").into()),
+                        // the kit's own entry: its 8-entry cache is keyed by
+                        // (text hash, length), so this repaint hashes the patch
+                        // and finds the document the pane just parsed — it does
+                        // not parse again. Handing it the `Rc` directly needs a
+                        // kit API (see the note on `diff_document`).
                         render_diff_with_scroll(
                             patch,
                             None,
@@ -3955,14 +4051,7 @@ impl ChangesView {
             Some(file) => {
                 let key = format!("{}|{}", details.hash, file.path);
                 let patch = self.detail_patches.get(&key).map(String::as_str);
-                self.render_diff_pane(
-                    "commit-diff",
-                    "commit-diff-menu",
-                    &file.path,
-                    patch,
-                    window,
-                    cx,
-                )
+                self.render_diff_pane("commit-diff", &file.path, patch, None, window, cx)
             }
             None => div()
                 .id("commit-diff")

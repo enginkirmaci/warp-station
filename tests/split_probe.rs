@@ -2734,7 +2734,7 @@ fn the_files_rail_stacks_under_900(cx: &mut TestAppContext) {
     // the commit's inner rail follows the same rule
     cx.update_entity(&store, |s: &mut Store, cx| {
         s.pull_commit_files.insert(
-            "abc1234def".into(),
+            ("/probe/alpha".into(), "abc1234def".into()),
             Some(vec![warp_station_core::github::GitHubFilePatch {
                 path: "src/main.rs".into(),
                 status: "M".into(),

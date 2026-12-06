@@ -672,28 +672,60 @@ impl MergePage {
         cx.notify();
     }
 
+    /// Writes the composed Result to the worktree through an atomic replace.
+    ///
+    /// The stamp is re-read immediately before the write: [check_external]
+    /// only runs once a second and a dirty buffer is merely flagged, so a
+    /// `git checkout`/rebase/editor save landing in that window used to be
+    /// overwritten without a word. A moved stamp refuses the write instead:
+    /// the buffer and its unsaved edits are kept, `error` says why, and the
+    /// bar's Reload is the way to take the file the worktree now has.
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(pane) = self.result.as_mut() else {
-            return false;
+        let saved = {
+            let Some(pane) = self.result.as_mut() else {
+                return false;
+            };
+            let path = Path::new(&pane.folder).join(&pane.path);
+            match file_stamp(&path) {
+                // the stamp only has to match the one the buffer was read at;
+                // a file that never existed (`None` both times) is a save
+                stamp if stamp == pane.stamp => {
+                    match warpui_kit_platform::io::write_atomically(&path, &pane.text) {
+                        Ok(()) => {
+                            pane.saved = pane.text.clone();
+                            pane.dirty = false;
+                            pane.error = None;
+                            // the stamp of what was just published, so the
+                            // next check compares against this write rather
+                            // than the pre-save one
+                            pane.stamp = file_stamp(&path);
+                            pane.checked_at = std::time::Instant::now();
+                            pane.external = false;
+                            self.switch_blocked = false;
+                            true
+                        }
+                        Err(error) => {
+                            pane.error = Some(format!("Could not save: {error:#}"));
+                            false
+                        }
+                    }
+                }
+                // the outside edit wins over the buffer: never write over it,
+                // and say so instead of failing silently
+                _ => {
+                    pane.external = true;
+                    pane.error = Some(if path.exists() {
+                        "Not saved: the file changed on disk since it was read — Reload to take it"
+                            .into()
+                    } else {
+                        "Not saved: the file is gone from disk — Reload to take the change".into()
+                    });
+                    false
+                }
+            }
         };
-        let path = Path::new(&pane.folder).join(&pane.path);
-        match std::fs::write(&path, pane.text.as_bytes()) {
-            Ok(()) => {
-                pane.saved = pane.text.clone();
-                pane.dirty = false;
-                pane.error = None;
-                pane.stamp = file_stamp(&path);
-                pane.external = false;
-                self.switch_blocked = false;
-                cx.notify();
-                true
-            }
-            Err(error) => {
-                pane.error = Some(format!("Could not save: {error}"));
-                cx.notify();
-                false
-            }
-        }
+        cx.notify();
+        saved
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1431,9 +1463,21 @@ impl MergePage {
         if let Some(error) = pane.error.as_ref() {
             bar = bar.child(
                 div()
+                    // the refusal names itself: a probe (and a person) can
+                    // tell "not saved" from the file's own write error
+                    .debug_selector(|| "merge-save-error".into())
                     .text_size(px(theme::font_micro()))
                     .text_color(theme::DANGER)
                     .child(error.clone()),
+            );
+        }
+        if pane.dirty {
+            bar = bar.child(
+                div()
+                    .debug_selector(|| "merge-dirty".into())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::WARN)
+                    .child("Unsaved"),
             );
         }
         if pane.external {
@@ -1544,6 +1588,7 @@ impl MergePage {
         let stage_entity = entity.clone();
         let stage_folder = pane.folder.clone();
         let stage_path = pane.path.clone();
+        let stage_name = repo_name(&pane.folder);
         let can_stage = unresolved == 0 && pane.error.is_none();
         bar = bar.child(primary_button(
             "merge-stage",
@@ -1552,10 +1597,23 @@ impl MergePage {
             move |_, _, cx| {
                 let folder = stage_folder.clone();
                 let path = stage_path.clone();
+                let name = stage_name.clone();
                 stage_entity.update(cx, |this, cx| {
+                    // a refused save still staged the *index*: the worktree
+                    // text on screen never reached disk, so the stage would
+                    // have committed whatever the outside change left there.
+                    // The refusal keeps its own error on the bar; this only
+                    // names the verb that did not run.
                     if this.save(cx) {
                         this.store
                             .update(cx, |store, cx| store.stage_merge_file(folder, path, cx));
+                    } else {
+                        this.store.update(cx, |store, cx| {
+                            store.notify_error(format!(
+                                "Not staged: saving {path} in {name} was refused — Reload, then stage"
+                            ));
+                            cx.notify();
+                        });
                     }
                 });
             },

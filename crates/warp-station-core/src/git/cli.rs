@@ -638,6 +638,18 @@ async fn commit_with_args(folder: &Path, message: &str, extra: &[&str]) -> Optio
     let outcome = run_git(folder, &args, PROCESS_TIMEOUT, None).await;
     let _ = std::fs::remove_file(&message_file);
     let result = outcome.ok()?;
+    // A grandchild holding the pipes (a hook daemon, a credential helper) can
+    // cut stdout short after the commit really landed. The short answer is
+    // still the child's first line when it arrived; when it did not, say so
+    // instead of returning an empty hash as if git had printed nothing.
+    if result.incomplete && result.stdout.trim().is_empty() {
+        tracing::warn!(
+            "git commit in {} exited {:?} but its output was still held open; the hash is unknown",
+            folder.display(),
+            result.exit_code
+        );
+        return None;
+    }
     let first_line = result.stdout.lines().next().unwrap_or("");
     // "[branch abc1234] subject" — pick the hash
     let hash = first_line

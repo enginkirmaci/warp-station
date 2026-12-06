@@ -305,13 +305,23 @@ fn the_result_seeds_and_reloads_off_the_render_thread(cx: &mut TestAppContext) {
         cx.debug_bounds("merge-external").is_some(),
         "a dirty buffer says the file changed instead of reloading it"
     );
-    // saving writes the buffer the user still has, not the file it was going
-    // to be replaced with
+    // the save re-stats and refuses: the outside edit is what stays on disk,
+    // the buffer the user still has is kept, and the bar says why. Until the
+    // re-stat guard, this write silently replaced the change that landed in
+    // the check's one-second window — the bug this probe now pins.
     click(cx, "merge-save");
-    let saved = std::fs::read_to_string(&worktree).expect("the result writes");
+    let saved = std::fs::read_to_string(&worktree).expect("the refused save wrote nothing");
     assert!(
-        !saved.contains("theirs-again"),
-        "the unsaved buffer was not replaced by the changed file: {saved:?}"
+        saved.contains("theirs-again"),
+        "the outside change survives a refused save: {saved:?}"
+    );
+    assert!(
+        cx.debug_bounds("merge-save-error").is_some(),
+        "the refusal says why the buffer was not written"
+    );
+    assert!(
+        cx.debug_bounds("merge-dirty").is_some(),
+        "a refused save keeps the buffer dirty instead of claiming it landed"
     );
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -730,6 +740,150 @@ fn the_panes_own_the_conflict_keys(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("merge-page").is_some(),
         "the page survives the conflict keys"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A save re-stats the file immediately before publishing. An outside write
+/// that lands between the seed read and the save (a `git checkout`, a rebase,
+/// another editor) makes the stamp move, and the save must refuse rather than
+/// overwrite it. Before this guard the only check was the once-a-second
+/// `check_external`, which flagged a dirty buffer but never blocked the write.
+#[gpui_kit::gpui::test]
+fn an_external_change_refuses_the_save_and_keeps_the_buffer(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let folder = std::env::temp_dir().join(format!(
+        "warp-station-merge-probe-refuse-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("the fixture directory creates");
+    let worktree = folder.join("a.txt");
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\nfeature\n>>>>>>> feature\n",
+    )
+    .expect("the fixture file writes");
+    let folder_text = folder.to_string_lossy().to_string();
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service("refuse")));
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        store
+            .merge_ops
+            .insert(folder_text.clone(), MergeOperation::Merge);
+        store.selected_repo = Some(folder_text.clone());
+        store.merge = Some(session());
+        store.merge_loaded_for = Some(folder_text.clone());
+        store.merge_generation = 1;
+        cx.notify();
+    });
+
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    // the buffer is composed and dirty, and the worktree moved under it —
+    // with no second of wall time for the page's own check to catch it, so
+    // only the save's own re-stat can see the change
+    click(cx, "merge-pick-0-theirs-0");
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\noutside\n>>>>>>> feature\n",
+    )
+    .expect("the outside edit lands");
+    click(cx, "merge-save");
+
+    let on_disk = std::fs::read_to_string(&worktree).expect("the file survives");
+    assert!(
+        on_disk.contains("outside"),
+        "the refused save wrote nothing: {on_disk:?}"
+    );
+    assert!(
+        cx.debug_bounds("merge-save-error").is_some(),
+        "the refusal is surfaced on the Result bar"
+    );
+    assert!(
+        cx.debug_bounds("merge-dirty").is_some(),
+        "the buffer the person typed is kept and stays dirty"
+    );
+
+    // Reload takes the outside change, and only then does a save land
+    click(cx, "merge-reload");
+    let reloaded = cx.debug_bounds("merge-dirty");
+    assert!(
+        reloaded.is_none(),
+        "the reload dropped the unsaved buffer for the file on disk"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The stage verb runs the save first and used to stage regardless of its
+/// answer, so a refused write still staged the *index*: whatever the outside
+/// change left in the worktree is what got staged, under a bar saying the save
+/// failed. A refused save must not fire the command at all.
+#[gpui_kit::gpui::test]
+fn a_refused_save_does_not_stage(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let folder = std::env::temp_dir().join(format!(
+        "warp-station-merge-probe-stage-refused-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("the fixture directory creates");
+    let worktree = folder.join("a.txt");
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\nfeature\n>>>>>>> feature\n",
+    )
+    .expect("the fixture file writes");
+    let folder_text = folder.to_string_lossy().to_string();
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service("stage-refused")));
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        store
+            .merge_ops
+            .insert(folder_text.clone(), MergeOperation::Merge);
+        store.selected_repo = Some(folder_text.clone());
+        store.merge = Some(session());
+        store.merge_loaded_for = Some(folder_text.clone());
+        store.merge_generation = 1;
+        cx.notify();
+    });
+
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    // every block is resolved (the Current side starts picked), so Stage is
+    // live; the worktree then moves under the buffer
+    std::fs::write(
+        &worktree,
+        "<<<<<<< HEAD\nmain\n=======\noutside\n>>>>>>> feature\n",
+    )
+    .expect("the outside edit lands");
+    click(cx, "merge-pick-0-theirs-0");
+    draw(cx);
+    // drop everything the setup queued so the assertion sees only the stage
+    while net_rx.try_recv().is_ok() {}
+    click(cx, "merge-stage");
+
+    assert!(
+        !std::iter::from_fn(|| net_rx.try_recv().ok()).any(|command| matches!(
+            command,
+            warp_station::net::NetCommand::MergeAction {
+                action: MergeActionKind::Stage,
+                ..
+            }
+        )),
+        "a refused save must not stage the index"
+    );
+    assert!(
+        cx.debug_bounds("merge-save-error").is_some(),
+        "the refusal is still what the bar says"
     );
     let _ = std::fs::remove_dir_all(&folder);
 }

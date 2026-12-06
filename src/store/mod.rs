@@ -8,7 +8,8 @@ pub mod projection;
 pub use panes::Pane;
 
 use crate::net::{
-    GitAction, MergeActionKind, NetCommand, TemplateOp, UiEvent, WandKind, WarpWorkspaceStatus,
+    GitAction, MergeActionKind, NetCommand, TemplateOp, UiEvent, UiEventGroup, WandKind,
+    WarpWorkspaceStatus,
 };
 use crate::notices::{self, NoticeAction, Notices};
 use gpui::{App, Context};
@@ -111,6 +112,18 @@ pub struct WandApproval {
     pub session: String,
     pub request: serde_json::Value,
 }
+
+/// One file of a patch: what the Files and Commits tabs draw per row.
+pub type PullPatchFiles = Option<Vec<warp_station_core::github::GitHubFilePatch>>;
+
+/// A pull request's patch cache key. The number alone is not a key: PR #7 in
+/// repo A and PR #7 in repo B are different patches, and keying by number let
+/// one repository's rows render under the other's header.
+pub type PullDiffKey = (String, u64);
+
+/// A commit's file-list cache key. A SHA collides the same way a number does
+/// when two repositories share a branch's history.
+pub type PullCommitKey = (String, String);
 
 pub struct Store {
     pub net: async_channel::Sender<NetCommand>,
@@ -240,16 +253,15 @@ pub struct Store {
     pub open_pull: Option<OpenPull>,
     /// The issue selected in the Issues tab's workbench.
     pub open_issue: Option<OpenIssue>,
-    /// The selected pull request's patch, cut per file, by number. `Some(None)`
-    /// is a call that failed — the Files tab offers Retry instead of spinning.
-    pub pull_diff:
-        std::collections::HashMap<u64, Option<Vec<warp_station_core::github::GitHubFilePatch>>>,
-    /// Numbers whose patch was already asked for (in flight or answered).
-    pull_diff_requested: std::collections::HashSet<u64>,
-    /// One commit's files by SHA, as the Commits tab asks for them.
-    pub pull_commit_files:
-        std::collections::HashMap<String, Option<Vec<warp_station_core::github::GitHubFilePatch>>>,
-    pull_commits_requested: std::collections::HashSet<String>,
+    /// The selected pull request's patch, cut per file, by (folder, number).
+    /// `Some(None)` is a call that failed — the Files tab offers Retry instead
+    /// of spinning.
+    pub pull_diff: std::collections::HashMap<PullDiffKey, PullPatchFiles>,
+    /// Requests whose patch was already asked for (in flight or answered).
+    pull_diff_requested: std::collections::HashSet<PullDiffKey>,
+    /// One commit's files by (folder, SHA), as the Commits tab asks for them.
+    pub pull_commit_files: std::collections::HashMap<PullCommitKey, PullPatchFiles>,
+    pull_commits_requested: std::collections::HashSet<PullCommitKey>,
     /// A verb is running: the head's buttons stay dead until it answers.
     pub pull_acting: bool,
     /// A comment just landed: the view drains this to empty its composer.
@@ -985,6 +997,31 @@ impl Store {
     }
 
     pub fn on_net_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // One typed forwarder per feature: every state transition lives in its
+        // domain's own `on_*_event`, so a change to the pull-request cache
+        // touches that handler instead of a 1,300-line match. The dispatch is
+        // exhaustive with no catch-all, so a new `UiEvent` fails to compile
+        // until it is given a home.
+        match event.group() {
+            UiEventGroup::Scan => self.on_scan_event(event, cx),
+            UiEventGroup::Changes => self.on_changes_event(event, cx),
+            UiEventGroup::Merge => self.on_merge_event(event, cx),
+            UiEventGroup::Activity => self.on_activity_event(event, cx),
+            UiEventGroup::Pulls => self.on_pulls_event(event, cx),
+            UiEventGroup::Pipeline => self.on_pipeline_event(event, cx),
+            UiEventGroup::AzurePull => self.on_azure_pull_event(event, cx),
+            UiEventGroup::Wand => self.on_wand_event(event, cx),
+            UiEventGroup::Misc => self.on_misc_event(event, cx),
+            UiEventGroup::Warp => self.on_warp_event(event, cx),
+        }
+    }
+
+    /// The listing scan, the status pass, the dialogs' scans and the folder picker.
+    fn on_scan_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Scan);
         match event {
             UiEvent::ScanSettled { scanned } => {
                 // Merge into the live list, not into the snapshot the scan
@@ -1103,6 +1140,20 @@ impl Store {
                 self.folder_pick_result = Some(path);
                 cx.notify();
             }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The Changes and History tabs: the shared load, the patch reads and the git verbs' settle.
+    fn on_changes_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Changes);
+        match event {
             UiEvent::ChangesLoaded {
                 folder,
                 snapshot,
@@ -1123,23 +1174,6 @@ impl Store {
                     self.stashes = stashes;
                 }
                 cx.notify();
-            }
-            UiEvent::MergeLoaded { folder, session } => {
-                if self.merge_loaded_for.as_deref() == Some(folder.as_str()) {
-                    self.merge = session;
-                    self.merge_loading = false;
-                    self.merge_generation = self.merge_generation.wrapping_add(1);
-                }
-                cx.notify();
-            }
-            UiEvent::MergeActionDone {
-                folder,
-                error,
-                action,
-                operation,
-                ..
-            } => {
-                self.merge_action_done(folder, error, action, operation, cx);
             }
             UiEvent::ChangePatchLoaded {
                 folder,
@@ -1164,6 +1198,195 @@ impl Store {
                 }
                 cx.notify();
             }
+            UiEvent::CommitDetailsLoaded { folder, details } => {
+                if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                    self.commit_details = details.map(std::sync::Arc::new);
+                }
+                cx.notify();
+            }
+            UiEvent::CommitFilePatchLoaded {
+                folder,
+                hash,
+                path,
+                patch,
+            } => {
+                if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                    self.commit_file_patches
+                        .push((format!("{hash}|{path}"), patch));
+                }
+                cx.notify();
+            }
+            UiEvent::GitDone {
+                folder,
+                label,
+                error,
+                commit_hash,
+                detail,
+            } => {
+                self.end_activity(&format!("git:{folder}"));
+                self.git_jobs.remove(&folder);
+                // the commit a Generate & Commit run fired, if this is its
+                // answer: its message must not be counted as a typed one
+                let wand_message = if label == "commit" {
+                    self.wand_commits.remove(&folder)
+                } else {
+                    None
+                };
+                if error.is_none() {
+                    self.show_finished(folder.clone(), label, cx);
+                }
+                let name = self
+                    .repos
+                    .iter()
+                    .find(|r| r.folder_path.to_string_lossy() == folder)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| folder.clone());
+                if let Some(err) = error {
+                    tracing::warn!("git {label} failed in {folder}: {err}");
+                    match blocked_by_local_changes(&capitalized_label(label), &name, &err) {
+                        Some(message) => self.notify_error(message),
+                        None => self.notify_error(format!(
+                            "{} failed for {}: {err}",
+                            capitalized_label(label),
+                            name
+                        )),
+                    }
+                    // nothing was committed: keep the generated message for
+                    // its repo instead of losing it
+                    if let Some(message) = wand_message {
+                        if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                            // the box is on screen: hand it straight back
+                            self.commit_message_draft = Some(message);
+                        } else {
+                            self.wand_drafts.insert(
+                                folder.clone(),
+                                WandDraft {
+                                    kind: WandKind::Commit,
+                                    text: message,
+                                },
+                            );
+                        }
+                        self.notify_info(format!("Commit message ready for {name}"));
+                    }
+                } else {
+                    // commit-and-push moves the branch too, so the flow's
+                    // push steps follow it exactly as they follow a push
+                    if matches!(label, "push" | "publish" | "commit and push") {
+                        self.arm_pull_advance(&folder);
+                        self.note_flow_push(&folder);
+                    }
+                    self.notify_success(match (label, commit_hash.as_deref()) {
+                        ("commit", Some(hash)) => format!("Committed {hash} to {name}"),
+                        ("amend", Some(hash)) => format!("Amended {hash} in {name}"),
+                        ("commit and push", Some(hash)) => {
+                            format!("Committed {hash} and pushed {name}")
+                        }
+                        ("undo commit", _) => {
+                            format!("Took the last commit back in {name} — its changes are staged")
+                        }
+                        ("stash", _) => format!("Stashed the changes in {name}"),
+                        ("stash pop", _) => format!(
+                            "Restored {} in {name}",
+                            detail.as_deref().unwrap_or("the stash")
+                        ),
+                        ("stash drop", _) => format!(
+                            "Dropped {} in {name}",
+                            detail.as_deref().unwrap_or("the stash")
+                        ),
+                        ("fetch", _) => format!("Fetched {name}"),
+                        ("pull", _) => format!("Pulled {name}"),
+                        ("push", _) => format!("Pushed {name}"),
+                        ("sync", _) => format!("Synced {name}"),
+                        ("publish", _) => format!(
+                            "Published {} — it tracks the remote",
+                            detail.as_deref().unwrap_or(&name)
+                        ),
+                        ("checkout", _) => format!(
+                            "Checked out {} in {name}",
+                            detail.as_deref().unwrap_or(&name)
+                        ),
+                        ("create branch", _) => {
+                            format!("Created {} in {name}", detail.as_deref().unwrap_or(&name))
+                        }
+                        ("delete branch", _) => {
+                            format!("Deleted {} in {name}", detail.as_deref().unwrap_or(&name))
+                        }
+                        ("revert", _) => format!("Reverted in {name}"),
+                        _ => format!("{label} ok"),
+                    });
+                    if let Some(hash) = commit_hash {
+                        tracing::info!("committed {hash} in {folder}");
+                    }
+                    // an amend and a commit-and-push both consumed the box's
+                    // message, so they clear it by the same rule a plain
+                    // commit does
+                    if matches!(label, "commit" | "amend" | "commit and push") {
+                        // a store-fired commit never filled the box, so it
+                        // must not empty a draft the user typed meanwhile
+                        if wand_message.is_none()
+                            && self.selected_repo.as_deref() == Some(folder.as_str())
+                        {
+                            self.commit_message_clear = true;
+                        }
+                        // the commit used the message: an older kept draft
+                        // for the same repo is stale
+                        if wand_message.is_some()
+                            && self
+                                .wand_drafts
+                                .get(&folder)
+                                .is_some_and(|draft| draft.kind == WandKind::Commit)
+                        {
+                            self.wand_drafts.remove(&folder);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The Merge page's session load and its verbs.
+    fn on_merge_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Merge);
+        match event {
+            UiEvent::MergeLoaded { folder, session } => {
+                if self.merge_loaded_for.as_deref() == Some(folder.as_str()) {
+                    self.merge = session;
+                    self.merge_loading = false;
+                    self.merge_generation = self.merge_generation.wrapping_add(1);
+                }
+                cx.notify();
+            }
+            UiEvent::MergeActionDone {
+                folder,
+                error,
+                action,
+                operation,
+                ..
+            } => {
+                self.merge_action_done(folder, error, action, operation, cx);
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The GitHub/Azure activity passes and the NuGet snapshot.
+    fn on_activity_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Activity);
+        match event {
             UiEvent::AzureSettled { items } => {
                 self.settle_panel_refresh_for(&items);
                 let by_folder = self.repo_index_by_folder();
@@ -1229,6 +1452,24 @@ impl Store {
                 self.reproject();
                 cx.notify();
             }
+            UiEvent::Nuget(snapshot) => {
+                self.nuget = Arc::new(snapshot);
+                cx.notify();
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The Pull requests and Issues workbench: the open detail, its patch caches and the create form.
+    fn on_pulls_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Pulls);
+        match event {
             UiEvent::GitHubDetailsLoaded { folder, details } => {
                 if self.selected_repo.as_deref() == Some(folder.as_str()) {
                     self.github_details = details;
@@ -1404,17 +1645,27 @@ impl Store {
                 number,
                 files,
             } => {
+                // the answer belongs to the (folder, number) pair that asked:
+                // a reopened PR of the same number in another repository must
+                // not take this patch, and a same-repo reopen must not read a
+                // previous view's rows
                 if self
                     .open_pull
                     .as_ref()
                     .is_some_and(|open| open.folder == folder && open.item.number == number)
                 {
-                    self.pull_diff.insert(number, files);
+                    self.pull_diff.insert((folder, number), files);
                 }
                 cx.notify();
             }
-            UiEvent::GitHubPullCommitFilesLoaded { sha, files, .. } => {
-                self.pull_commit_files.insert(sha, files);
+            UiEvent::GitHubPullCommitFilesLoaded { folder, sha, files } => {
+                if self
+                    .open_pull
+                    .as_ref()
+                    .is_some_and(|open| open.folder == folder)
+                {
+                    self.pull_commit_files.insert((folder, sha), files);
+                }
                 cx.notify();
             }
             UiEvent::GitHubPullActed {
@@ -1444,242 +1695,6 @@ impl Store {
                     }
                     Err(err) if err.is_empty() => {
                         self.notify_error("GitHub did not answer the pull request".to_string());
-                    }
-                    Err(err) => self.notify_error(err),
-                }
-                cx.notify();
-            }
-            UiEvent::GitHubRunDetailLoaded {
-                folder,
-                run_id,
-                detail,
-                budget,
-            } => {
-                self.apply_run_detail(
-                    folder,
-                    run_id,
-                    warp_station_core::activity::ActivitySource::GitHub,
-                    detail.map(|detail| *detail),
-                    budget,
-                    cx,
-                );
-            }
-            UiEvent::AzureRunDetailLoaded {
-                folder,
-                build_id,
-                detail,
-                budget,
-            } => {
-                self.apply_run_detail(
-                    folder,
-                    build_id,
-                    warp_station_core::activity::ActivitySource::Azure,
-                    detail,
-                    budget,
-                    cx,
-                );
-            }
-            UiEvent::GitHubRunsLoaded {
-                folder,
-                runs,
-                budget,
-            } => {
-                // a failed call leaves the snapshot's list alone rather than
-                // blanking rows the pass already filled
-                if let Some(runs) = runs
-                    && let Some(snapshot) = self.github_by_folder.get_mut(&folder)
-                {
-                    Arc::make_mut(snapshot).runs = runs;
-                }
-                self.resolve_pipeline_watch(cx);
-                self.update_pipeline_gate(&folder, cx);
-                self.park_list_follow(&folder, budget);
-                cx.notify();
-            }
-            UiEvent::AzureRunsLoaded {
-                folder,
-                runs,
-                budget,
-            } => {
-                if let Some(runs) = runs
-                    && let Some(snapshot) = self.azure_by_folder.get_mut(&folder)
-                {
-                    Arc::make_mut(snapshot).pipelines = runs;
-                }
-                self.resolve_pipeline_watch(cx);
-                self.update_pipeline_gate(&folder, cx);
-                self.park_list_follow(&folder, budget);
-                cx.notify();
-            }
-            UiEvent::AzurePullLoaded {
-                folder,
-                number,
-                detail,
-            } => {
-                if let Some(open) = self
-                    .open_azure_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
-                {
-                    open.failed = detail.is_none();
-                    if let Some(detail) = detail {
-                        // the row's title and state ride the record once it is in
-                        open.item.title = detail.pull.title.clone();
-                        open.item.is_draft = detail.pull.is_draft;
-                        open.detail = Some(*detail);
-                    }
-                }
-                let flow_pull = self
-                    .open_azure_pull
-                    .as_ref()
-                    .filter(|open| open.folder == folder && open.item.number == number)
-                    .and_then(|open| open.detail.as_ref())
-                    .map(|detail| {
-                        let pull = &detail.pull;
-                        FlowPull {
-                            source: warp_station_core::activity::ActivitySource::Azure,
-                            number: pull.number,
-                            title: pull.title.clone(),
-                            state: match pull.status.as_str() {
-                                "completed" => FlowPullState::Merged,
-                                "abandoned" => FlowPullState::Closed,
-                                _ => FlowPullState::Open,
-                            },
-                            head: pull.source_branch(),
-                            target: pull.target_branch(),
-                            url: pull.url.clone(),
-                            merged_at: pull.closed.clone(),
-                        }
-                    });
-                if let Some(pull) = flow_pull {
-                    self.note_flow_pull(&folder, pull);
-                }
-                cx.notify();
-            }
-            UiEvent::AzurePullFilesLoaded {
-                folder,
-                number,
-                files,
-            } => {
-                if let Some(open) = self
-                    .open_azure_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
-                {
-                    open.files = Some(files.unwrap_or_default());
-                }
-                cx.notify();
-            }
-            UiEvent::AzurePullCommitsLoaded {
-                folder,
-                number,
-                commits,
-            } => {
-                if let Some(open) = self
-                    .open_azure_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
-                {
-                    open.commits = Some(commits.unwrap_or_default());
-                }
-                cx.notify();
-            }
-            UiEvent::AzurePullFileDiffLoaded {
-                folder,
-                number,
-                path,
-                patch,
-            } => {
-                if let Some(open) = self
-                    .open_azure_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
-                {
-                    open.diff = Some((path, patch));
-                }
-                cx.notify();
-            }
-            UiEvent::AzurePullActed {
-                folder,
-                number,
-                action,
-                result,
-            } => {
-                if let Some(open) = self.open_azure_pull.as_mut() {
-                    open.acting = false;
-                }
-                match result {
-                    Ok(()) => {
-                        // a comment's composer empties only once its POST landed
-                        if matches!(
-                            action,
-                            warp_station_core::azure::AzurePullAction::Comment { .. }
-                        ) {
-                            self.azure_comment_sent = true;
-                        }
-                        let done_word = action.done_word(number);
-                        let completing =
-                            matches!(action, warp_station_core::azure::AzurePullAction::Complete);
-                        // the completion's run lands on the target branch; keep
-                        // the pair before the record reload replaces the detail
-                        let merge = completing
-                            .then(|| {
-                                self.open_azure_pull.as_ref().map(|open| {
-                                    let detail = open.detail.as_ref().map(|detail| &detail.pull);
-                                    let head = detail
-                                        .map(|pull| pull.source_branch())
-                                        .or_else(|| {
-                                            open.item.source_ref_name.as_deref().map(|source| {
-                                                source.trim_start_matches("refs/heads/").to_string()
-                                            })
-                                        })
-                                        .unwrap_or_default();
-                                    let target = detail
-                                        .map(|pull| pull.target_branch())
-                                        .or_else(|| {
-                                            open.item.target_ref_name.as_deref().map(|target| {
-                                                target.trim_start_matches("refs/heads/").to_string()
-                                            })
-                                        })
-                                        .unwrap_or_default();
-                                    let at = detail.and_then(|pull| pull.closed.clone());
-                                    (head, target, at)
-                                })
-                            })
-                            .flatten();
-                        if let Some((head, target, at)) = merge.as_ref() {
-                            self.note_flow_merge(
-                                &folder,
-                                head,
-                                target,
-                                warp_station_core::activity::ActivitySource::Azure,
-                                number,
-                                at.clone(),
-                            );
-                        }
-                        self.notify_success(done_word);
-                        // the record changed: read it again rather than guess
-                        let key = (folder.clone(), number, "detail".to_string());
-                        self.azure_pull_requested.remove(&key);
-                        if let Some(open) = self.open_azure_pull.as_mut() {
-                            open.detail = None;
-                            open.failed = false;
-                        }
-                        self.load_azure_pull(cx);
-                        // the project's cards and the rail read the pass
-                        self.kick_azure_pass(&[std::path::PathBuf::from(&folder)]);
-                        if let Some((_, target, _)) = merge
-                            && self.selected_repo.as_deref() == Some(folder.as_str())
-                        {
-                            self.maybe_watch_pipelines_after_merge(
-                                Some(target),
-                                Some(chrono::Local::now() - chrono::Duration::minutes(2)),
-                                cx,
-                            );
-                        }
-                    }
-                    Err(err) if err.trim().is_empty() => {
-                        self.notify_error("Azure DevOps did not answer".to_string());
                     }
                     Err(err) => self.notify_error(err),
                 }
@@ -1863,6 +1878,284 @@ impl Store {
                 }
                 cx.notify();
             }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The Pipelines tab: one run's detail and the recent-run lists.
+    fn on_pipeline_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Pipeline);
+        match event {
+            UiEvent::GitHubRunDetailLoaded {
+                folder,
+                run_id,
+                detail,
+                budget,
+            } => {
+                self.apply_run_detail(
+                    folder,
+                    run_id,
+                    warp_station_core::activity::ActivitySource::GitHub,
+                    detail.map(|detail| *detail),
+                    budget,
+                    cx,
+                );
+            }
+            UiEvent::AzureRunDetailLoaded {
+                folder,
+                build_id,
+                detail,
+                budget,
+            } => {
+                self.apply_run_detail(
+                    folder,
+                    build_id,
+                    warp_station_core::activity::ActivitySource::Azure,
+                    detail,
+                    budget,
+                    cx,
+                );
+            }
+            UiEvent::GitHubRunsLoaded {
+                folder,
+                runs,
+                budget,
+            } => {
+                // a failed call leaves the snapshot's list alone rather than
+                // blanking rows the pass already filled
+                if let Some(runs) = runs
+                    && let Some(snapshot) = self.github_by_folder.get_mut(&folder)
+                {
+                    Arc::make_mut(snapshot).runs = runs;
+                }
+                self.resolve_pipeline_watch(cx);
+                self.update_pipeline_gate(&folder, cx);
+                self.park_list_follow(&folder, budget);
+                cx.notify();
+            }
+            UiEvent::AzureRunsLoaded {
+                folder,
+                runs,
+                budget,
+            } => {
+                if let Some(runs) = runs
+                    && let Some(snapshot) = self.azure_by_folder.get_mut(&folder)
+                {
+                    Arc::make_mut(snapshot).pipelines = runs;
+                }
+                self.resolve_pipeline_watch(cx);
+                self.update_pipeline_gate(&folder, cx);
+                self.park_list_follow(&folder, budget);
+                cx.notify();
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The Azure pull request workbench's detail, files, commits and diffs.
+    fn on_azure_pull_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::AzurePull);
+        match event {
+            UiEvent::AzurePullLoaded {
+                folder,
+                number,
+                detail,
+            } => {
+                if let Some(open) = self
+                    .open_azure_pull
+                    .as_mut()
+                    .filter(|open| open.folder == folder && open.item.number == number)
+                {
+                    open.failed = detail.is_none();
+                    if let Some(detail) = detail {
+                        // the row's title and state ride the record once it is in
+                        open.item.title = detail.pull.title.clone();
+                        open.item.is_draft = detail.pull.is_draft;
+                        open.detail = Some(*detail);
+                    }
+                }
+                let flow_pull = self
+                    .open_azure_pull
+                    .as_ref()
+                    .filter(|open| open.folder == folder && open.item.number == number)
+                    .and_then(|open| open.detail.as_ref())
+                    .map(|detail| {
+                        let pull = &detail.pull;
+                        FlowPull {
+                            source: warp_station_core::activity::ActivitySource::Azure,
+                            number: pull.number,
+                            title: pull.title.clone(),
+                            state: match pull.status.as_str() {
+                                "completed" => FlowPullState::Merged,
+                                "abandoned" => FlowPullState::Closed,
+                                _ => FlowPullState::Open,
+                            },
+                            head: pull.source_branch(),
+                            target: pull.target_branch(),
+                            url: pull.url.clone(),
+                            merged_at: pull.closed.clone(),
+                        }
+                    });
+                if let Some(pull) = flow_pull {
+                    self.note_flow_pull(&folder, pull);
+                }
+                cx.notify();
+            }
+            UiEvent::AzurePullFilesLoaded {
+                folder,
+                number,
+                files,
+            } => {
+                if let Some(open) = self
+                    .open_azure_pull
+                    .as_mut()
+                    .filter(|open| open.folder == folder && open.item.number == number)
+                {
+                    open.files = Some(files.unwrap_or_default());
+                }
+                cx.notify();
+            }
+            UiEvent::AzurePullCommitsLoaded {
+                folder,
+                number,
+                commits,
+            } => {
+                if let Some(open) = self
+                    .open_azure_pull
+                    .as_mut()
+                    .filter(|open| open.folder == folder && open.item.number == number)
+                {
+                    open.commits = Some(commits.unwrap_or_default());
+                }
+                cx.notify();
+            }
+            UiEvent::AzurePullFileDiffLoaded {
+                folder,
+                number,
+                path,
+                patch,
+            } => {
+                if let Some(open) = self
+                    .open_azure_pull
+                    .as_mut()
+                    .filter(|open| open.folder == folder && open.item.number == number)
+                {
+                    open.diff = Some((path, patch));
+                }
+                cx.notify();
+            }
+            UiEvent::AzurePullActed {
+                folder,
+                number,
+                action,
+                result,
+            } => {
+                if let Some(open) = self.open_azure_pull.as_mut() {
+                    open.acting = false;
+                }
+                match result {
+                    Ok(()) => {
+                        // a comment's composer empties only once its POST landed
+                        if matches!(
+                            action,
+                            warp_station_core::azure::AzurePullAction::Comment { .. }
+                        ) {
+                            self.azure_comment_sent = true;
+                        }
+                        let done_word = action.done_word(number);
+                        let completing =
+                            matches!(action, warp_station_core::azure::AzurePullAction::Complete);
+                        // the completion's run lands on the target branch; keep
+                        // the pair before the record reload replaces the detail
+                        let merge = completing
+                            .then(|| {
+                                self.open_azure_pull.as_ref().map(|open| {
+                                    let detail = open.detail.as_ref().map(|detail| &detail.pull);
+                                    let head = detail
+                                        .map(|pull| pull.source_branch())
+                                        .or_else(|| {
+                                            open.item.source_ref_name.as_deref().map(|source| {
+                                                source.trim_start_matches("refs/heads/").to_string()
+                                            })
+                                        })
+                                        .unwrap_or_default();
+                                    let target = detail
+                                        .map(|pull| pull.target_branch())
+                                        .or_else(|| {
+                                            open.item.target_ref_name.as_deref().map(|target| {
+                                                target.trim_start_matches("refs/heads/").to_string()
+                                            })
+                                        })
+                                        .unwrap_or_default();
+                                    let at = detail.and_then(|pull| pull.closed.clone());
+                                    (head, target, at)
+                                })
+                            })
+                            .flatten();
+                        if let Some((head, target, at)) = merge.as_ref() {
+                            self.note_flow_merge(
+                                &folder,
+                                head,
+                                target,
+                                warp_station_core::activity::ActivitySource::Azure,
+                                number,
+                                at.clone(),
+                            );
+                        }
+                        self.notify_success(done_word);
+                        // the record changed: read it again rather than guess
+                        let key = (folder.clone(), number, "detail".to_string());
+                        self.azure_pull_requested.remove(&key);
+                        if let Some(open) = self.open_azure_pull.as_mut() {
+                            open.detail = None;
+                            open.failed = false;
+                        }
+                        self.load_azure_pull(cx);
+                        // the project's cards and the rail read the pass
+                        self.kick_azure_pass(&[std::path::PathBuf::from(&folder)]);
+                        if let Some((_, target, _)) = merge
+                            && self.selected_repo.as_deref() == Some(folder.as_str())
+                        {
+                            self.maybe_watch_pipelines_after_merge(
+                                Some(target),
+                                Some(chrono::Local::now() - chrono::Duration::minutes(2)),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) if err.trim().is_empty() => {
+                        self.notify_error("Azure DevOps did not answer".to_string());
+                    }
+                    Err(err) => self.notify_error(err),
+                }
+                cx.notify();
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The AI surface: harnesses and models, the wand run and its approval cards.
+    fn on_wand_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Wand);
+        match event {
             UiEvent::HarnessesLoaded { harnesses } => {
                 self.harness_states = harnesses;
                 if !self.harness_states.is_empty() {
@@ -1913,36 +2206,8 @@ impl Store {
                 }
                 cx.notify();
             }
-            UiEvent::TemplateLoaded {
-                id,
-                content,
-                customized,
-            } => {
-                self.template_loaded = Some((id, content, customized));
-                cx.notify();
-            }
-            UiEvent::CodeSearchSettled { generation, hits } => {
-                // a newer keystroke's sweep wins; stale results drop silently
-                if generation == self.code_search_generation {
-                    self.code_search_hits = hits;
-                    self.code_searching = false;
-                    cx.notify();
-                }
-            }
-            UiEvent::Nuget(snapshot) => {
-                self.nuget = Arc::new(snapshot);
-                cx.notify();
-            }
-            UiEvent::FocusRequested => {
-                self.focus_requested = true;
-                cx.notify();
-            }
-            UiEvent::ClipboardHotkey { message } => {
-                // the copy ran on the trigger thread (gpui's Wayland
-                // clipboard write is focus-gated); here we only toast
-                let kind = NoticeKind::for_copy_message(message);
-                self.notify(kind, message.to_string());
-                cx.notify();
+            UiEvent::WandLog { line, .. } => {
+                tracing::info!("wand: {line}");
             }
             UiEvent::SummaryDone { result, .. } => {
                 self.end_activity("summary");
@@ -1950,118 +2215,6 @@ impl Store {
                 match result {
                     Ok(path) => self.notify_success(format!("summary written: {path}")),
                     Err(err) => self.notify_error(format!("summary failed: {err}")),
-                }
-                cx.notify();
-            }
-            UiEvent::WandLog { line, .. } => {
-                tracing::info!("wand: {line}");
-            }
-            UiEvent::WarpAvailability { connected } => {
-                self.warp_connected = connected;
-                if !connected {
-                    self.warp_running.clear();
-                }
-                cx.notify();
-            }
-            UiEvent::WarpStatus { workspaces } => {
-                self.warp_running = workspaces.into_iter().collect();
-                cx.notify();
-            }
-            UiEvent::WorktreesLoaded { folder, result } => {
-                let load = self.worktrees.entry(folder).or_default();
-                load.loading = false;
-                match result {
-                    Ok(rows) => {
-                        load.rows = rows;
-                        load.error = None;
-                    }
-                    Err(err) => {
-                        load.rows.clear();
-                        load.error = Some(err);
-                    }
-                }
-                cx.notify();
-            }
-            UiEvent::WarpChatStarted { folder, error } => {
-                match error {
-                    Some(err) => {
-                        tracing::warn!("warp-agent chat failed for {folder}: {err}");
-                        self.notify_error(format!("warp-agent: {err}"));
-                    }
-                    None => {
-                        let name = std::path::Path::new(&folder)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| folder.clone());
-                        self.notify_success(format!("Chat started in {name}"));
-                    }
-                }
-                cx.notify();
-            }
-            UiEvent::FolderOpened { path, error } => {
-                if let Some(err) = error {
-                    self.notify_error(format!("Could not open {path}: {err}"));
-                    cx.notify();
-                }
-            }
-            UiEvent::WorktreeRemoved {
-                folder,
-                path,
-                force,
-                result,
-            } => {
-                match result {
-                    Ok(()) => {
-                        self.worktree_removal = None;
-                        let name = path
-                            .rsplit(['/', '\\'])
-                            .next()
-                            .unwrap_or(path.as_str())
-                            .to_string();
-                        self.notify_success(format!("Removed worktree {name}"));
-                        if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                            self.load_worktrees(cx);
-                        }
-                    }
-                    // a refused dirty checkout parks the confirm on its row;
-                    // a forced attempt that still failed only reports
-                    Err(err) if force => {
-                        self.worktree_removal = Some((path, err.clone()));
-                        self.notify_error(format!("Could not remove the worktree: {err}"));
-                    }
-                    Err(err) => self.worktree_removal = Some((path, err)),
-                }
-                cx.notify();
-            }
-            UiEvent::WorktreesPruned { folder, result } => {
-                match result {
-                    Ok(0) => self.notify_success("Nothing to prune".to_string()),
-                    Ok(1) => self.notify_success("Pruned 1 worktree entry".to_string()),
-                    Ok(count) => self.notify_success(format!("Pruned {count} worktree entries")),
-                    Err(err) => self.notify_error(format!("Could not prune: {err}")),
-                }
-                if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                    self.load_worktrees(cx);
-                } else if let Some(load) = self.worktrees.get_mut(&folder) {
-                    load.rows.clear();
-                }
-                cx.notify();
-            }
-            UiEvent::WarpOpened { folder, error } => {
-                match error {
-                    Some(err) => {
-                        tracing::warn!("warp-agent open failed for {folder}: {err}");
-                        self.notify_error(format!("warp-agent: {err}"));
-                    }
-                    None => {
-                        let name = self
-                            .repos
-                            .iter()
-                            .find(|r| r.folder_path.to_string_lossy() == folder)
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| folder.clone());
-                        self.notify_success(format!("opened {name} in warp-agent"));
-                    }
                 }
                 cx.notify();
             }
@@ -2129,150 +2282,177 @@ impl Store {
                 // starts now
                 self.start_next_wand(cx);
             }
-            UiEvent::CommitDetailsLoaded { folder, details } => {
-                if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                    self.commit_details = details.map(std::sync::Arc::new);
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The remaining app-level answers: templates, code search, focus and the clipboard hotkey.
+    fn on_misc_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Misc);
+        match event {
+            UiEvent::TemplateLoaded {
+                id,
+                content,
+                customized,
+            } => {
+                self.template_loaded = Some((id, content, customized));
+                cx.notify();
+            }
+            UiEvent::CodeSearchSettled { generation, hits } => {
+                // a newer keystroke's sweep wins; stale results drop silently
+                if generation == self.code_search_generation {
+                    self.code_search_hits = hits;
+                    self.code_searching = false;
+                    cx.notify();
+                }
+            }
+            UiEvent::FocusRequested => {
+                self.focus_requested = true;
+                cx.notify();
+            }
+            UiEvent::ClipboardHotkey { message } => {
+                // the copy ran on the trigger thread (gpui's Wayland
+                // clipboard write is focus-gated); here we only toast
+                let kind = NoticeKind::for_copy_message(message);
+                self.notify(kind, message.to_string());
+                cx.notify();
+            }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
+        }
+    }
+
+    /// The warp-agent door: availability, workspaces, chats and the worktree commands.
+    fn on_warp_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        // the dispatcher routes only this domain here; a mismatch means
+        // `UiEvent::group` was edited without its arm, and the variant would
+        // otherwise be dropped without a word
+        debug_assert_eq!(event.group(), UiEventGroup::Warp);
+        match event {
+            UiEvent::WarpAvailability { connected } => {
+                self.warp_connected = connected;
+                if !connected {
+                    self.warp_running.clear();
                 }
                 cx.notify();
             }
-            UiEvent::CommitFilePatchLoaded {
-                folder,
-                hash,
+            UiEvent::WarpStatus { workspaces } => {
+                self.warp_running = workspaces.into_iter().collect();
+                cx.notify();
+            }
+            UiEvent::WorktreesLoaded { folder, result } => {
+                let load = self.worktrees.entry(folder).or_default();
+                load.loading = false;
+                match result {
+                    Ok(rows) => {
+                        load.rows = rows;
+                        load.error = None;
+                    }
+                    Err(err) => {
+                        load.rows.clear();
+                        load.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            UiEvent::WarpChatStarted { folder, error } => {
+                match error {
+                    Some(err) => {
+                        tracing::warn!("warp-agent chat failed for {folder}: {err}");
+                        self.notify_error(format!("warp-agent: {err}"));
+                    }
+                    None => {
+                        let name = std::path::Path::new(&folder)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| folder.clone());
+                        self.notify_success(format!("Chat started in {name}"));
+                    }
+                }
+                cx.notify();
+            }
+            UiEvent::FolderOpened {
                 path,
-                patch,
+                error: Some(err),
             } => {
-                if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                    self.commit_file_patches
-                        .push((format!("{hash}|{path}"), patch));
-                }
+                self.notify_error(format!("Could not open {path}: {err}"));
                 cx.notify();
             }
-            UiEvent::GitDone {
+            // a cancelled dialog reports no error: nothing to say
+            UiEvent::FolderOpened { error: None, .. } => {}
+            UiEvent::WorktreeRemoved {
                 folder,
-                label,
-                error,
-                commit_hash,
-                detail,
+                path,
+                force,
+                result,
             } => {
-                self.end_activity(&format!("git:{folder}"));
-                self.git_jobs.remove(&folder);
-                // the commit a Generate & Commit run fired, if this is its
-                // answer: its message must not be counted as a typed one
-                let wand_message = if label == "commit" {
-                    self.wand_commits.remove(&folder)
-                } else {
-                    None
-                };
-                if error.is_none() {
-                    self.show_finished(folder.clone(), label, cx);
-                }
-                let name = self
-                    .repos
-                    .iter()
-                    .find(|r| r.folder_path.to_string_lossy() == folder)
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| folder.clone());
-                if let Some(err) = error {
-                    tracing::warn!("git {label} failed in {folder}: {err}");
-                    match blocked_by_local_changes(&capitalized_label(label), &name, &err) {
-                        Some(message) => self.notify_error(message),
-                        None => self.notify_error(format!(
-                            "{} failed for {}: {err}",
-                            capitalized_label(label),
-                            name
-                        )),
-                    }
-                    // nothing was committed: keep the generated message for
-                    // its repo instead of losing it
-                    if let Some(message) = wand_message {
+                match result {
+                    Ok(()) => {
+                        self.worktree_removal = None;
+                        let name = path
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(path.as_str())
+                            .to_string();
+                        self.notify_success(format!("Removed worktree {name}"));
                         if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                            // the box is on screen: hand it straight back
-                            self.commit_message_draft = Some(message);
-                        } else {
-                            self.wand_drafts.insert(
-                                folder.clone(),
-                                WandDraft {
-                                    kind: WandKind::Commit,
-                                    text: message,
-                                },
-                            );
+                            self.load_worktrees(cx);
                         }
-                        self.notify_info(format!("Commit message ready for {name}"));
                     }
-                } else {
-                    // commit-and-push moves the branch too, so the flow's
-                    // push steps follow it exactly as they follow a push
-                    if matches!(label, "push" | "publish" | "commit and push") {
-                        self.arm_pull_advance(&folder);
-                        self.note_flow_push(&folder);
+                    // a refused dirty checkout parks the confirm on its row;
+                    // a forced attempt that still failed only reports
+                    Err(err) if force => {
+                        self.worktree_removal = Some((path, err.clone()));
+                        self.notify_error(format!("Could not remove the worktree: {err}"));
                     }
-                    self.notify_success(match (label, commit_hash.as_deref()) {
-                        ("commit", Some(hash)) => format!("Committed {hash} to {name}"),
-                        ("amend", Some(hash)) => format!("Amended {hash} in {name}"),
-                        ("commit and push", Some(hash)) => {
-                            format!("Committed {hash} and pushed {name}")
-                        }
-                        ("undo commit", _) => {
-                            format!("Took the last commit back in {name} — its changes are staged")
-                        }
-                        ("stash", _) => format!("Stashed the changes in {name}"),
-                        ("stash pop", _) => format!(
-                            "Restored {} in {name}",
-                            detail.as_deref().unwrap_or("the stash")
-                        ),
-                        ("stash drop", _) => format!(
-                            "Dropped {} in {name}",
-                            detail.as_deref().unwrap_or("the stash")
-                        ),
-                        ("fetch", _) => format!("Fetched {name}"),
-                        ("pull", _) => format!("Pulled {name}"),
-                        ("push", _) => format!("Pushed {name}"),
-                        ("sync", _) => format!("Synced {name}"),
-                        ("publish", _) => format!(
-                            "Published {} — it tracks the remote",
-                            detail.as_deref().unwrap_or(&name)
-                        ),
-                        ("checkout", _) => format!(
-                            "Checked out {} in {name}",
-                            detail.as_deref().unwrap_or(&name)
-                        ),
-                        ("create branch", _) => {
-                            format!("Created {} in {name}", detail.as_deref().unwrap_or(&name))
-                        }
-                        ("delete branch", _) => {
-                            format!("Deleted {} in {name}", detail.as_deref().unwrap_or(&name))
-                        }
-                        ("revert", _) => format!("Reverted in {name}"),
-                        _ => format!("{label} ok"),
-                    });
-                    if let Some(hash) = commit_hash {
-                        tracing::info!("committed {hash} in {folder}");
+                    Err(err) => self.worktree_removal = Some((path, err)),
+                }
+                cx.notify();
+            }
+            UiEvent::WorktreesPruned { folder, result } => {
+                match result {
+                    Ok(0) => self.notify_success("Nothing to prune".to_string()),
+                    Ok(1) => self.notify_success("Pruned 1 worktree entry".to_string()),
+                    Ok(count) => self.notify_success(format!("Pruned {count} worktree entries")),
+                    Err(err) => self.notify_error(format!("Could not prune: {err}")),
+                }
+                if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                    self.load_worktrees(cx);
+                } else if let Some(load) = self.worktrees.get_mut(&folder) {
+                    load.rows.clear();
+                }
+                cx.notify();
+            }
+            UiEvent::WarpOpened { folder, error } => {
+                match error {
+                    Some(err) => {
+                        tracing::warn!("warp-agent open failed for {folder}: {err}");
+                        self.notify_error(format!("warp-agent: {err}"));
                     }
-                    // an amend and a commit-and-push both consumed the box's
-                    // message, so they clear it by the same rule a plain
-                    // commit does
-                    if matches!(label, "commit" | "amend" | "commit and push") {
-                        // a store-fired commit never filled the box, so it
-                        // must not empty a draft the user typed meanwhile
-                        if wand_message.is_none()
-                            && self.selected_repo.as_deref() == Some(folder.as_str())
-                        {
-                            self.commit_message_clear = true;
-                        }
-                        // the commit used the message: an older kept draft
-                        // for the same repo is stale
-                        if wand_message.is_some()
-                            && self
-                                .wand_drafts
-                                .get(&folder)
-                                .is_some_and(|draft| draft.kind == WandKind::Commit)
-                        {
-                            self.wand_drafts.remove(&folder);
-                        }
+                    None => {
+                        let name = self
+                            .repos
+                            .iter()
+                            .find(|r| r.folder_path.to_string_lossy() == folder)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| folder.clone());
+                        self.notify_success(format!("opened {name} in warp-agent"));
                     }
                 }
                 cx.notify();
             }
+            // unreachable through the dispatcher: `group()` and this match
+            // are the two halves of one mapping, and `debug_assert_eq!` above
+            // catches a drift between them in a debug build
+            _ => {}
         }
     }
 
@@ -3863,9 +4043,10 @@ impl Store {
     fn reload_open_pull(&mut self) {
         let Some(open) = &self.open_pull else { return };
         let number = open.item.number;
+        let key = (open.folder.clone(), number);
         // the full view may name different files than the one before it
-        self.pull_diff.remove(&number);
-        self.pull_diff_requested.remove(&number);
+        self.pull_diff.remove(&key);
+        self.pull_diff_requested.remove(&key);
         if let Some(gh_exe) = self.gh_exe() {
             let _ = self.net.send_blocking(NetCommand::GitHubPull {
                 folder: std::path::PathBuf::from(&open.folder),
@@ -3875,41 +4056,42 @@ impl Store {
         }
     }
 
-    /// The selected pull request's patch, asked for once per number. The Files
-    /// tab calls this as it draws, so the call rides the same guard the closed
-    /// lists use and drawing cannot re-request.
+    /// The selected pull request's patch, asked for once per (folder, number).
+    /// The Files tab calls this as it draws, so the call rides the same guard
+    /// the closed lists use and drawing cannot re-request.
     pub fn load_pull_diff(&mut self) {
         let Some(open) = self.open_pull.as_ref() else {
             return;
         };
-        let number = open.item.number;
-        if self.pull_diff.contains_key(&number) || !self.pull_diff_requested.insert(number) {
+        let key = (open.folder.clone(), open.item.number);
+        if self.pull_diff.contains_key(&key) || !self.pull_diff_requested.insert(key.clone()) {
             return;
         }
         let Some(gh_exe) = self.gh_exe() else {
             // no gh means no patch: say so instead of leaving the tab loading
-            self.pull_diff.insert(number, None);
+            self.pull_diff.insert(key, None);
             return;
         };
         let _ = self.net.send_blocking(NetCommand::GitHubPullDiff {
             folder: std::path::PathBuf::from(&open.folder),
             gh_exe,
-            number,
+            number: open.item.number,
         });
     }
 
-    /// One commit's files, asked for once per SHA.
+    /// One commit's files, asked for once per (folder, SHA).
     pub fn load_pull_commit_files(&mut self, sha: &str) {
-        if self.pull_commit_files.contains_key(sha)
-            || !self.pull_commits_requested.insert(sha.to_string())
-        {
-            return;
-        }
         let Some(open) = self.open_pull.as_ref() else {
             return;
         };
+        let key = (open.folder.clone(), sha.to_string());
+        if self.pull_commit_files.contains_key(&key)
+            || !self.pull_commits_requested.insert(key.clone())
+        {
+            return;
+        }
         let Some(gh_exe) = self.gh_exe() else {
-            self.pull_commit_files.insert(sha.to_string(), None);
+            self.pull_commit_files.insert(key, None);
             return;
         };
         let _ = self.net.send_blocking(NetCommand::GitHubPullCommitFiles {

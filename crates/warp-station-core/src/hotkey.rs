@@ -57,37 +57,76 @@ mod linux {
         let socket = hyprland_socket_path()
             .ok_or_else(|| anyhow::anyhow!("no Hyprland session socket (not on Hyprland?)"))?;
         let exe = std::env::current_exe()?.to_string_lossy().to_string();
+        // Both branches interpolate the path into a compiler directive, so the
+        // path is admitted only when every character is one that means itself
+        // in a config line and in a Lua string. The old per-branch screening
+        // (no space/comma; no quote/backslash) let a newline, `#` or `}` end
+        // the line early and land on the compositor as extra directives.
+        if let Err(reason) = admit_exe_path(&exe) {
+            anyhow::bail!("exe path {exe} cannot be expressed as a Hyprland bind: {reason}");
+        }
         let command = format!("{exe} {COPY_PASSWORD_ARG}");
 
-        // stock: execr splits the command on spaces and the bind grammar
-        // splits on commas — neither may appear in the exe path
-        if !exe.contains(' ') && !exe.contains(',') {
-            let _ = ipc(&socket, "unbind CTRL SHIFT V");
-            let reply = ipc(
-                &socket,
-                &format!("keyword bind CTRL SHIFT V, execr, {command}"),
-            )?;
-            if reply == "ok" {
-                return Ok(());
-            }
+        // stock: `execr` splits the command on spaces and the bind grammar
+        // splits on commas — the allowlist already rules both out
+        let _ = ipc(&socket, "unbind CTRL SHIFT V");
+        let reply = ipc(
+            &socket,
+            &format!("keyword bind CTRL SHIFT V, execr, {command}"),
+        )?;
+        if reply == "ok" {
+            return Ok(());
         }
 
-        // Lua build: the command rides inside a quoted Lua literal, so
-        // quotes and backslashes are the characters to refuse
-        if !exe.contains('"') && !exe.contains('\\') {
-            let _ = ipc(&socket, "eval hl.unbind(\"CTRL + SHIFT + V\")");
-            let reply = ipc(
-                &socket,
-                &format!(
-                    "eval o.bind(\"CTRL + SHIFT + V\", \"Warp Station clipboard password\", \"{command}\")"
-                ),
-            )?;
-            if reply == "ok" {
-                return Ok(());
-            }
-            anyhow::bail!("Hyprland rejected the bind: {reply}")
+        // Lua build: the command rides inside a quoted Lua literal; with the
+        // allowlist no quote or backslash can close it early
+        let _ = ipc(&socket, "eval hl.unbind(\"CTRL + SHIFT + V\")");
+        let reply = ipc(
+            &socket,
+            &format!(
+                "eval o.bind(\"CTRL + SHIFT + V\", \"Warp Station clipboard password\", \"{command}\")"
+            ),
+        )?;
+        if reply == "ok" {
+            return Ok(());
         }
-        anyhow::bail!("exe path {exe} cannot be expressed as a Hyprland bind")
+        anyhow::bail!("Hyprland rejected the bind: {reply}")
+    }
+
+    /// Whether `exe` may ride inside a Hyprland bind directive, and why not
+    /// when it may not.
+    ///
+    /// The rule is a conservative allowlist rather than an escape: every
+    /// character must keep its literal meaning in a Hyprland config line
+    /// (`#` starts a comment, a newline ends the directive, `}` closes a
+    /// block, `,` splits a bind's fields, `$` opens a variable) *and* inside
+    /// the Lua string the other branch builds (`"` and `\` close or escape
+    /// it). A relative `..` component is refused too: the path is handed to a
+    /// process the compositor spawns from its own working directory, not from
+    /// this one.
+    pub(super) fn admit_exe_path(exe: &str) -> Result<(), String> {
+        if exe.is_empty() {
+            return Err("the path is empty".into());
+        }
+        if let Some(bad) = exe.chars().find(|c| !is_allowed_exe_char(*c)) {
+            let named = match bad {
+                '\n' => "a newline".to_string(),
+                '\r' => "a carriage return".to_string(),
+                '\t' => "a tab".to_string(),
+                other => format!("{other:?}"),
+            };
+            return Err(format!("{named} is not allowed in the path"));
+        }
+        if exe.split('/').any(|component| component == "..") {
+            return Err("a `..` path component is not allowed".into());
+        }
+        Ok(())
+    }
+
+    /// The admitted alphabet: unreserved ASCII plus the path separators and
+    /// the three characters a packaged Linux path realistically carries.
+    fn is_allowed_exe_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '-')
     }
 
     /// CLI side of the bind: tell the running instance to copy, then exit.
@@ -311,3 +350,82 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::*;
+
+/// The exe path is interpolated into two different languages' literals: a
+/// Hyprland config line (`keyword bind …`) and a Lua string (`eval o.bind(…)`).
+/// A character that ends either early is a directive injection, not a
+/// cosmetic problem, so these pin the allowlist on both sides of the branch.
+#[cfg(all(test, target_os = "linux"))]
+mod bind_path_tests {
+    use super::linux::admit_exe_path;
+
+    /// A packaged path is admitted: it has to keep working, or the hotkey
+    /// stops registering on every real install.
+    #[test]
+    fn an_ordinary_packaged_path_is_admitted() {
+        assert!(admit_exe_path("/usr/bin/warp-station").is_ok());
+        assert!(admit_exe_path("/opt/Warp_Station-1.2.3/warp-station").is_ok());
+        assert!(admit_exe_path("/home/dev/.local/bin/warp-station+nightly").is_ok());
+    }
+
+    /// A newline ends the directive in a config line and the string in Lua, so
+    /// whatever follows it reaches the compositor as a second directive.
+    #[test]
+    fn a_newline_in_the_path_is_refused() {
+        let error = admit_exe_path("/tmp/warp-station\nbind = SUPER, X, exec, evil")
+            .expect_err("a newline must be refused");
+        assert!(
+            error.contains("newline"),
+            "the refusal names the character: {error}"
+        );
+    }
+
+    /// `}` closes the enclosing block in a Hyprland config, so a path holding
+    /// one could close the section the bind is written into.
+    #[test]
+    fn a_closing_brace_in_the_path_is_refused() {
+        assert!(
+            admit_exe_path("/tmp/warp-station}").is_err(),
+            "a `}}` must be refused"
+        );
+    }
+
+    /// `#` starts a comment: everything after it in the path is dropped, which
+    /// turns one bind line into a truncated one.
+    #[test]
+    fn a_hash_in_the_path_is_refused() {
+        assert!(
+            admit_exe_path("/tmp/warp-station #").is_err(),
+            "a `#` must be refused"
+        );
+    }
+
+    /// A `..` component points the spawn at a different program than the one
+    /// this process is running from.
+    #[test]
+    fn a_parent_component_in_the_path_is_refused() {
+        let error = admit_exe_path("/tmp/../evil/warp-station").expect_err("`..` must be refused");
+        assert!(
+            error.contains(".."),
+            "the refusal names the component: {error}"
+        );
+    }
+
+    /// The characters the old per-branch screens already refused stay refused,
+    /// and so does a space or a comma: they split the command `execr` runs.
+    #[test]
+    fn the_separators_the_old_screen_refused_stay_refused() {
+        for path in [
+            "/tmp/with space/warp-station",
+            "/tmp/with,comma/warp-station",
+            "/tmp/with\"quote/warp-station",
+            "/tmp/with\\slash/warp-station",
+            "/tmp/with$var/warp-station",
+        ] {
+            assert!(
+                admit_exe_path(path).is_err(),
+                "{path} must be refused as a bind payload"
+            );
+        }
+    }
+}

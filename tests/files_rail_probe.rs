@@ -129,7 +129,9 @@ fn open_files_view<'a>(
             merging: false,
             merge_armed: false,
         });
-        store.pull_diff.insert(7, Some(files));
+        store
+            .pull_diff
+            .insert(("/probe/alpha".into(), 7), Some(files));
     });
 
     let (_host, vcx) = cx.add_window_view(|window, cx| {

@@ -143,7 +143,7 @@ fn open_commits_window<'a>(
         for (commit, files) in commits.iter().zip(files) {
             store
                 .pull_commit_files
-                .insert(commit.oid.clone(), Some(files));
+                .insert(("/probe/alpha".into(), commit.oid.clone()), Some(files));
         }
         cx.notify();
     });

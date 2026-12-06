@@ -171,11 +171,14 @@ fn open_workbench<'a>(
             commits: commits.clone(),
             ..Default::default()
         });
-        store.pull_diff.insert(1, Some(files));
+        store
+            .pull_diff
+            .insert(("/probe/alpha".into(), 1), Some(files));
         for commit in commits {
-            store
-                .pull_commit_files
-                .insert(commit.oid, Some(vec![patch("src/a.rs"), patch("src/b.rs")]));
+            store.pull_commit_files.insert(
+                ("/probe/alpha".into(), commit.oid),
+                Some(vec![patch("src/a.rs"), patch("src/b.rs")]),
+            );
         }
         cx.notify();
     });

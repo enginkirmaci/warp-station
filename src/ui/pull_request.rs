@@ -102,9 +102,10 @@ pub struct PullRequestView {
     review_menu: bool,
     /// The "Add a comment" composer.
     comment: Entity<TextareaState>,
-    /// The pull request the view's state belongs to: a new selection starts
-    /// back on Overview with its own composer.
-    showing: Option<u64>,
+    /// The pull request the view's state belongs to, by (folder, number): a
+    /// new selection starts back on Overview with its own composer. The folder
+    /// is half the key — two repositories' PR #7 are different requests.
+    showing: Option<(String, u64)>,
     /// The view is the whole detail pane: the workbench's list is not beside it.
     pub stacked: bool,
     /// The detail column's own width, set by the workbench. The Files and
@@ -417,11 +418,12 @@ impl PullRequestView {
 
     /// A new pull request starts on Overview, with its own composer and no
     /// menu left over from the one before it.
-    fn reset_for(&mut self, number: u64) {
-        if self.showing == Some(number) {
+    fn reset_for(&mut self, folder: &str, number: u64) {
+        let key = (folder.to_string(), number);
+        if self.showing.as_ref() == Some(&key) {
             return;
         }
-        self.showing = Some(number);
+        self.showing = Some(key);
         self.tab = PullTab::Overview;
         self.file_ix = 0;
         self.files_folded.clear();
@@ -443,7 +445,7 @@ impl Render for PullRequestView {
             return div().into_any_element();
         };
         let number = open.item.number;
-        self.reset_for(number);
+        self.reset_for(&open.folder, number);
         // a comment that landed empties the composer it was written in
         if self
             .store
@@ -468,10 +470,22 @@ impl Render for PullRequestView {
         }
 
         let store = self.store.read(cx);
-        let diff = store.pull_diff.get(&number).cloned().flatten();
+        // both caches are keyed by (folder, number)/(folder, sha): the rows
+        // this view draws belong to the repository of the open pull request,
+        // never to another repository's request with the same number
+        let diff = store
+            .pull_diff
+            .get(&(open.folder.clone(), number))
+            .cloned()
+            .flatten();
         let commit_files = commit_sha
             .as_ref()
-            .and_then(|sha| store.pull_commit_files.get(sha).cloned())
+            .and_then(|sha| {
+                store
+                    .pull_commit_files
+                    .get(&(open.folder.clone(), sha.clone()))
+                    .cloned()
+            })
             .flatten();
         let acting = store.pull_acting;
         let show_tooltips = store.settings().general.show_tooltips;

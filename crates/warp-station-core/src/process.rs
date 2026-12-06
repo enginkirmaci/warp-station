@@ -92,12 +92,53 @@ pub struct ProcessRunResult {
     /// The cancel flag flipped and the tree was killed.
     pub cancelled: bool,
     pub truncated: bool,
+    /// The child exited but something it spawned kept the pipes open past the
+    /// drain timeout, so `stdout`/`stderr` may be short. The bytes that did
+    /// arrive are kept; callers that parse the output (git's commit hash) must
+    /// not read an empty answer as an empty result.
+    pub incomplete: bool,
 }
 
 impl ProcessRunResult {
     /// True only when the child ran and exited 0.
     pub fn succeeded(&self) -> bool {
         self.exit_code == Some(0)
+    }
+
+    /// True only when the child ran, exited 0, *and* its whole output arrived.
+    /// The extra condition is what a caller that parses stdout wants: a
+    /// grandchild holding the pipe can hand back half a line (or nothing) for
+    /// a run that really succeeded.
+    pub fn completed(&self) -> bool {
+        self.succeeded() && !self.incomplete
+    }
+}
+
+/// The read side of one pipe, shared with the drain so a timed-out read still
+/// yields what arrived instead of dropping it on the floor.
+#[derive(Clone, Default)]
+struct SharedBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl SharedBytes {
+    fn push(&self, bytes: &[u8]) {
+        // a poisoned lock only means another reader panicked mid-read; the
+        // bytes already in the buffer are still the best answer available
+        if let Ok(mut buffer) = self.0.lock() {
+            buffer.extend_from_slice(bytes);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().map(|buffer| buffer.len()).unwrap_or(0)
+    }
+
+    /// Take everything captured so far. Called once per pipe, after the read
+    /// task either finished or timed out.
+    fn take(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .map(|mut buffer| std::mem::take(&mut *buffer))
+            .unwrap_or_default()
     }
 }
 
@@ -135,10 +176,20 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
+    // Each pipe's bytes land in a buffer the drain below shares with the read
+    // task. A read task that a grandchild keeps open past the drain timeout is
+    // abandoned, not joined — and with the bytes only inside that task they
+    // used to be thrown away, so a `git commit` whose hooks left a daemon
+    // holding stdout came back with no output (and therefore no hash) after
+    // really committing.
+    let stdout_bytes = SharedBytes::default();
+    let stderr_bytes = SharedBytes::default();
+    let stdout_sink = stdout_bytes.clone();
+    let stderr_sink = stderr_bytes.clone();
+
     let stdout_task = tokio::spawn(async move {
-        let mut out = Vec::new();
         let Some(pipe) = stdout_pipe.as_mut() else {
-            return out;
+            return;
         };
         let mut buf = [0u8; 8192];
         loop {
@@ -146,24 +197,22 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Some(cap) = cap {
-                        let remaining = cap.saturating_sub(out.len());
-                        out.extend_from_slice(&buf[..n.min(remaining)]);
-                        if out.len() >= cap {
+                        let remaining = cap.saturating_sub(stdout_sink.len());
+                        stdout_sink.push(&buf[..n.min(remaining)]);
+                        if stdout_sink.len() >= cap {
                             // head captured — kill the tree so the pipes EOF and
                             // the exit wait completes
                             kill_tree(pid);
                             break;
                         }
                     } else {
-                        out.extend_from_slice(&buf[..n]);
+                        stdout_sink.push(&buf[..n]);
                     }
                 }
             }
         }
-        out
     });
     let stderr_task = tokio::spawn(async move {
-        let mut err = Vec::new();
         if let Some(pipe) = stderr_pipe.as_mut() {
             let mut buf = [0u8; 8192];
             loop {
@@ -174,13 +223,13 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
                         // is diagnostic, and the process may still exit 0.
                         // Draining the rest keeps the child from blocking on a
                         // full pipe.
-                        let keep = cap.map_or(n, |cap| cap.saturating_sub(err.len()).min(n));
-                        err.extend_from_slice(&buf[..keep]);
+                        let keep =
+                            cap.map_or(n, |cap| cap.saturating_sub(stderr_sink.len()).min(n));
+                        stderr_sink.push(&buf[..keep]);
                     }
                 }
             }
         }
-        err
     });
 
     let deadline = options.timeout;
@@ -243,20 +292,25 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
             timed_out,
             cancelled,
             truncated: false,
+            // a stopped run reports no output at all, by contract; the flag
+            // describes a *successful* run whose pipes outlived it
+            incomplete: false,
         });
     }
 
     // the child exited, but a grandchild that inherited its pipes (a git
     // hook daemon, a credential helper) can keep them open forever — bound
-    // the drain like the timeout path does, or the net thread wedges here
-    let stdout = match tokio::time::timeout(Duration::from_secs(3), stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
-    let stderr = match tokio::time::timeout(Duration::from_secs(3), stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
-    };
+    // the drain like the timeout path does, or the net thread wedges here.
+    // A timed-out drain keeps whatever the reader already put in the shared
+    // buffer and marks the result `incomplete`: reporting success with no
+    // output told a caller that parsed stdout (git's "[branch abc1234]" hash
+    // line) that a commit had produced nothing.
+    let drained = tokio::time::timeout(Duration::from_secs(3), stdout_task).await;
+    let incomplete_stdout = drained.is_err();
+    let drained_err = tokio::time::timeout(Duration::from_secs(3), stderr_task).await;
+    let incomplete_stderr = drained_err.is_err();
+    let stdout = stdout_bytes.take();
+    let stderr = stderr_bytes.take();
     let truncated = options.max_output_bytes.is_some_and(|c| stdout.len() >= c);
     Ok(ProcessRunResult {
         exit_code: exit.and_then(|s| s.code()),
@@ -265,6 +319,7 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
         timed_out: false,
         cancelled: false,
         truncated,
+        incomplete: incomplete_stdout || incomplete_stderr,
     })
 }
 
@@ -389,5 +444,58 @@ mod tests {
         .unwrap();
         assert!(result.truncated);
         assert_eq!(result.stdout.len(), 4096);
+    }
+
+    /// A grandchild that inherited stdout keeps the pipe open after the child
+    /// exits. The drain is bounded, so the run returns — but it must keep the
+    /// bytes that arrived and say the answer is short. Before the shared
+    /// buffer, this path returned `Vec::new()` and a `git commit` that
+    /// succeeded came back with no hash.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grandchild_holding_stdout_keeps_the_output_and_flags_it() {
+        // the shell prints the line, backgrounds a sleeper that inherits the
+        // pipe, and exits: the child is gone, the pipe is not
+        let script = "printf '[main abc1234] done\\n'; sleep 30 & exit 0";
+        let args = ["-c".to_string(), script.to_string()];
+        let started = std::time::Instant::now();
+        let result = run(ProcessRunOptions {
+            file_name: "sh",
+            args: &args,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the drain is bounded even with the pipe held open"
+        );
+        assert!(result.succeeded(), "the child itself exited 0");
+        assert_eq!(
+            result.stdout.trim(),
+            "[main abc1234] done",
+            "the bytes that arrived are kept, not discarded"
+        );
+        assert!(result.incomplete, "the result says its output may be short");
+        assert!(
+            !result.completed(),
+            "a caller that parses stdout must not treat it as whole"
+        );
+    }
+
+    /// The ordinary path is whole: nothing held the pipe, so `incomplete`
+    /// stays false and `completed()` is the plain success test.
+    #[tokio::test]
+    async fn an_ordinary_run_is_complete() {
+        let result = run(ProcessRunOptions {
+            file_name: "echo",
+            args: &["whole".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(result.completed(), "no held pipe means a whole answer");
+        assert!(!result.incomplete);
+        assert_eq!(result.stdout.trim(), "whole");
     }
 }

@@ -940,6 +940,92 @@ pub enum UiEvent {
     FocusRequested,
 }
 
+/// Which `Store::on_*_event` handler owns an event.
+///
+/// `Store::on_net_event` used to be one 1,296-line match over all 59 variants.
+/// The handler split needs a cheap way to route the whole event before it has
+/// been destructured, so each variant declares its domain here — one place to
+/// read, and the compiler checks the mapping is exhaustive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiEventGroup {
+    Scan,
+    Changes,
+    Merge,
+    Activity,
+    Pulls,
+    Pipeline,
+    AzurePull,
+    Wand,
+    Misc,
+    Warp,
+}
+
+impl UiEvent {
+    /// The handler this event belongs to. See [`UiEventGroup`].
+    pub fn group(&self) -> UiEventGroup {
+        match self {
+            UiEvent::ScanSettled { .. }
+            | UiEvent::StatusSettled { .. }
+            | UiEvent::DeepScanSettled { .. }
+            | UiEvent::CloneSettled { .. }
+            | UiEvent::FolderPicked { .. } => UiEventGroup::Scan,
+            UiEvent::ChangesLoaded { .. }
+            | UiEvent::ChangePatchLoaded { .. }
+            | UiEvent::HistoryLoaded { .. }
+            | UiEvent::CommitDetailsLoaded { .. }
+            | UiEvent::CommitFilePatchLoaded { .. }
+            | UiEvent::GitDone { .. } => UiEventGroup::Changes,
+            UiEvent::MergeLoaded { .. } | UiEvent::MergeActionDone { .. } => UiEventGroup::Merge,
+            UiEvent::AzureSettled { .. } | UiEvent::GitHubSettled { .. } | UiEvent::Nuget(..) => {
+                UiEventGroup::Activity
+            }
+            UiEvent::GitHubDetailsLoaded { .. }
+            | UiEvent::GitHubClosedLoaded { .. }
+            | UiEvent::AzureClosedLoaded { .. }
+            | UiEvent::GitHubPullLoaded { .. }
+            | UiEvent::GitHubMerged { .. }
+            | UiEvent::GitHubIssueLoaded { .. }
+            | UiEvent::GitHubPullDiffLoaded { .. }
+            | UiEvent::GitHubPullCommitFilesLoaded { .. }
+            | UiEvent::GitHubPullActed { .. }
+            | UiEvent::GithubAssigneesLoaded { .. }
+            | UiEvent::AzureUsersLoaded { .. }
+            | UiEvent::TipMessageLoaded { .. }
+            | UiEvent::CompareLoaded { .. }
+            | UiEvent::GitHubPullCreated { .. }
+            | UiEvent::AzurePullCreated { .. } => UiEventGroup::Pulls,
+            UiEvent::GitHubRunDetailLoaded { .. }
+            | UiEvent::AzureRunDetailLoaded { .. }
+            | UiEvent::GitHubRunsLoaded { .. }
+            | UiEvent::AzureRunsLoaded { .. } => UiEventGroup::Pipeline,
+            UiEvent::AzurePullLoaded { .. }
+            | UiEvent::AzurePullFilesLoaded { .. }
+            | UiEvent::AzurePullCommitsLoaded { .. }
+            | UiEvent::AzurePullFileDiffLoaded { .. }
+            | UiEvent::AzurePullActed { .. } => UiEventGroup::AzurePull,
+            UiEvent::HarnessesLoaded { .. }
+            | UiEvent::WandApproval { .. }
+            | UiEvent::WandReplyFailed { .. }
+            | UiEvent::ModelsLoaded { .. }
+            | UiEvent::WandLog { .. }
+            | UiEvent::SummaryDone { .. }
+            | UiEvent::WandDone { .. } => UiEventGroup::Wand,
+            UiEvent::TemplateLoaded { .. }
+            | UiEvent::CodeSearchSettled { .. }
+            | UiEvent::FocusRequested
+            | UiEvent::ClipboardHotkey { .. } => UiEventGroup::Misc,
+            UiEvent::WarpAvailability { .. }
+            | UiEvent::WarpStatus { .. }
+            | UiEvent::WorktreesLoaded { .. }
+            | UiEvent::WarpChatStarted { .. }
+            | UiEvent::FolderOpened { .. }
+            | UiEvent::WorktreeRemoved { .. }
+            | UiEvent::WorktreesPruned { .. }
+            | UiEvent::WarpOpened { .. } => UiEventGroup::Warp,
+        }
+    }
+}
+
 pub fn spawn_net_thread() -> (
     std::thread::JoinHandle<()>,
     Sender<NetCommand>,

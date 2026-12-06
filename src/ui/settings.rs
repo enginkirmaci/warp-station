@@ -653,6 +653,26 @@ impl SettingsPage {
             };
             cx.new(|cx| InputState::new(window, cx).default_value(initial))
         }
+        /// A credential field: the same input as [field], drawn as dots so a
+        /// personal access token is never shoulder-surfable, screen-shareable
+        /// or readable off a photo of the settings page. The Clipboard
+        /// password field beside it does the same (`.masked(true)`).
+        fn secret(
+            window: &mut Window,
+            cx: &mut Context<SettingsPage>,
+            value: &str,
+        ) -> Entity<InputState> {
+            let initial = if value.is_empty() {
+                String::new()
+            } else {
+                value.to_string()
+            };
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .default_value(initial)
+            })
+        }
         fn area(
             window: &mut Window,
             cx: &mut Context<SettingsPage>,
@@ -785,7 +805,7 @@ impl SettingsPage {
             enable_github: repos.enable_github,
             github_executable: field(window, cx, &repos.github_executable),
             enable_azure: repos.enable_azure_devops,
-            azure_pat: field(window, cx, &repos.azure_devops_pat),
+            azure_pat: secret(window, cx, &repos.azure_devops_pat),
             azure_url: field(window, cx, &repos.azure_devops_url),
             saved_note: None,
             commit_seq: 0,

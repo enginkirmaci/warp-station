@@ -444,3 +444,53 @@ fn scroll(
     });
     draw(vcx);
 }
+
+/// An idle repaint must not re-parse the patch. The head's counts and the
+/// find's rows both read the pane's one document now; before this each draw
+/// parsed the patch twice itself and let the kit parse a third behind them, so
+/// a 64 KiB patch cost tens of milliseconds per frame of a pane nobody touched.
+#[gpui_kit::gpui::test]
+fn an_idle_repaint_parses_the_patch_once(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let settings = scratch("parse-once");
+    let store = seeded_store(cx, settings);
+    let patch_store = store.clone();
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+
+    let before = warp_station::ui::changes::diff_parses();
+    inject_patch(vcx, &patch_store);
+    let after_patch = warp_station::ui::changes::diff_parses();
+    assert!(after_patch > before, "the first draw of a patch parses it");
+    assert!(
+        after_patch - before <= 1,
+        "one frame parses the patch at most once (parsed {})",
+        after_patch - before
+    );
+
+    // three idle frames: the selection and the text did not move, so no parse
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    assert_eq!(
+        warp_station::ui::changes::diff_parses(),
+        after_patch,
+        "an idle repaint reuses the parsed document"
+    );
+
+    // a layout switch re-parses once (the split rows are built differently),
+    // and then holds still again
+    click(vcx, "diff-view-toggle");
+    let after_split = warp_station::ui::changes::diff_parses();
+    assert!(
+        after_split > after_patch,
+        "the split layout parses its own document"
+    );
+    draw(vcx);
+    assert_eq!(
+        warp_station::ui::changes::diff_parses(),
+        after_split,
+        "a settled split pane parses nothing on repaint"
+    );
+}
