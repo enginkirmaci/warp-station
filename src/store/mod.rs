@@ -2845,6 +2845,23 @@ impl Store {
         cx.notify();
     }
 
+    /// The tab strip's own selection: what a click on a tab runs.
+    ///
+    /// A hidden tab is stale by definition — nothing polls a list nobody is
+    /// looking at, and a pass is minutes apart — so selecting one re-reads it,
+    /// which is the contract's "a hidden tab reloads when it is selected".
+    /// This is deliberately not folded into [`Self::open_detail_tab`]: that
+    /// runs from flow steps, a merge ending, a repository switch and probes,
+    /// where the caller has already asked for the data it needs. Only a real
+    /// change asks, so re-clicking the tab on screen fires no pass.
+    pub fn select_detail_tab(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let changed = self.detail_tab != tab;
+        self.open_detail_tab(tab, cx);
+        if changed && self.selected_repo.is_some() {
+            self.refresh_active_tab(cx);
+        }
+    }
+
     /// Asks the net thread for one repository's worktrees, whatever tab is on
     /// screen. The settle (`UiEvent::WorktreesLoaded`) owns the result, so an
     /// older error stays until the new answer arrives.

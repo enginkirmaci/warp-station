@@ -1,10 +1,10 @@
 //! The Pomodoro section: the live state of the sibling warp-pomodoro timer —
-//! its countdown, phase, cycle and day counts — with the three verbs Station
-//! owns. Start/Pause/Reset ride the app's door; when the app is closed, Start
-//! launches it with `--start`, and "Open Pomodoro" always opens it for the
-//! settings and history that live there. The page polls the snapshot once a
-//! second only while its section is on screen, off the UI thread; a closed app
-//! is a state, never an error toast.
+//! its countdown, phase, cycle and day counts — with the verbs Station owns.
+//! Start/Pause, Skip and Reset ride the app's door; when the app is closed,
+//! Start launches it with `--start`, and "Open Pomodoro" always opens it for
+//! the settings and history that live there. The page polls the snapshot once
+//! a second only while its section is on screen, off the UI thread; a closed
+//! app is a state, never an error toast.
 
 use crate::store::Store;
 use crate::theme;
@@ -144,6 +144,16 @@ impl PomodoroPage {
             return;
         }
         self.command(PomodoroCommand::Reset, cx);
+    }
+
+    /// End the running phase early — a break taken, or a work session the day
+    /// is not going to use. The door owns what "skip" means; the page only
+    /// relays it, so the phase word it lands on stays the app's answer.
+    fn skip_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.running() {
+            return;
+        }
+        self.command(PomodoroCommand::Skip, cx);
     }
 
     fn open_clicked(&mut self, cx: &mut Context<Self>) {
@@ -385,6 +395,9 @@ impl Render for PomodoroPage {
 
         let primary_label = if running { "Pause" } else { "Start" };
         let primary_enabled = !busy && (live || installed);
+        // Skip ends a phase early, so it only applies to a phase that is
+        // actually running
+        let skip_enabled = !busy && running;
         let reset_enabled = !busy && live;
         let open_enabled = !busy && installed;
         card = card.child(
@@ -398,6 +411,12 @@ impl Render for PomodoroPage {
                     primary_label,
                     primary_enabled,
                     cx.listener(|this, _, _, cx| this.primary_clicked(cx)),
+                ))
+                .child(neutral_button(
+                    "pomodoro-skip",
+                    "Skip",
+                    skip_enabled,
+                    cx.listener(|this, _, _, cx| this.skip_clicked(cx)),
                 ))
                 .child(neutral_button(
                     "pomodoro-reset",

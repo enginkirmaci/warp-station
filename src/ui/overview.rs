@@ -238,7 +238,7 @@ pub(crate) fn header(
                         .gap_1p5()
                         .child(motion::spinner(
                             "detail-refresh-spin",
-                            "icons/icon-refresh.svg",
+                            "icons/icon-spinner.svg",
                             px(theme::icon_small()),
                             theme::text_dim(),
                         ))

@@ -219,7 +219,15 @@ pub fn launchers(settings: &AppSettings, repo: &RepoEntry) -> Vec<Launcher> {
 pub fn primary(settings: &AppSettings, repo: &RepoEntry) -> Launcher {
     launcher_iter(settings, repo)
         .next()
-        .expect("the folder launcher is unconditional")
+        // Render paths hold no `unwrap`: falling back to the folder launcher
+        // keeps the row drawable even if the iterator's first arm ever moves.
+        .unwrap_or(Launcher {
+            label: "Open folder",
+            short: "Folder",
+            icon: "icons/icon-folder.svg",
+            key: "F",
+            launch: Launch::Folder,
+        })
 }
 
 /// One CLI launch. The selected model belongs to the AI harness, so opencode

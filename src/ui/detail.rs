@@ -174,7 +174,7 @@ pub fn render(
             shell::detail_tab(selector, tab.label(), tab == active)
                 .debug_selector(move || selector.into())
                 .on_click(move |_, _, cx| {
-                    target.update(cx, |s, cx| s.open_detail_tab(tab, cx));
+                    target.update(cx, |s, cx| s.select_detail_tab(tab, cx));
                 })
                 .children(count.filter(|count| *count > 0).map(|count| {
                     div()

@@ -2111,8 +2111,18 @@ impl SettingsPage {
     /// embedded editor while a template is open for editing.
     fn templates_section(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.editing_template {
-            Some(id) => self.template_editor_view(id, window, cx),
+            // an id that no longer names a registry entry (a template renamed
+            // across a version) falls back to the manager instead of letting a
+            // render-path lookup take the window down
+            Some(id)
+                if warp_station_core::opencode::PROMPT_TEMPLATES
+                    .iter()
+                    .any(|t| t.id == id) =>
+            {
+                self.template_editor_view(id, window, cx)
+            }
             None => self.template_rows(cx),
+            Some(_) => self.template_rows(cx),
         }
     }
 
@@ -2251,10 +2261,15 @@ impl SettingsPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let template = warp_station_core::opencode::PROMPT_TEMPLATES
+        // Render paths hold no `unwrap`: `templates_section` already refuses an
+        // id no registry entry carries, so this is the second half of the
+        // guard rather than a panic waiting to happen.
+        let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES
             .iter()
             .find(|t| t.id == id)
-            .expect("editing_template ids come from the registry");
+        else {
+            return div().into_any_element();
+        };
         let title = template.title;
         let editor = template_editor_box(&self.template_editor, title, window, cx);
         div()

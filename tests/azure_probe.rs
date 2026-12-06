@@ -276,6 +276,62 @@ fn the_run_list_merges_both_sources_newest_first(cx: &mut TestAppContext) {
 /// An Actions run opens the same detail an Azure run does: the head facts from
 /// its own call, the job cards, and the failed log's tail.
 #[gpui::test]
+fn selecting_a_hidden_tab_reloads_it(cx: &mut TestAppContext) {
+    // `AGENTS.md`: "A hidden tab reloads when it is selected." Nothing polls a
+    // list nobody is looking at, and a pass is minutes apart, so the click is
+    // the only thing that can make a hidden tab current. A programmatic
+    // `open_detail_tab` (flow steps, probes) must stay silent, or every tab
+    // change fires a pass.
+    let (store, net_rx) = scratch_store(cx, "hidden-tab-reload");
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    enable_github(&store, cx);
+    draw(cx);
+    // the setup's own passes are not what this probe is about
+    while net_rx.try_recv().is_ok() {}
+
+    // a programmatic tab change asks for nothing
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.open_detail_tab(warp_station::store::WorkspaceTab::Overview, cx);
+    });
+    let programmatic = std::iter::from_fn(|| net_rx.try_recv().ok()).count();
+    assert_eq!(
+        programmatic, 0,
+        "a programmatic tab change asks for nothing"
+    );
+
+    // the user's click does: Pipelines is not the tab on screen yet
+    click(cx, "detail-tab-pipelines");
+    let asked = std::iter::from_fn(|| net_rx.try_recv().ok())
+        .any(|command| matches!(command, NetCommand::GitHubPass { .. }));
+    assert!(asked, "the selected tab re-reads its list");
+
+    // and re-clicking the tab already on screen stays quiet
+    // (the auto-refresh beat may also pass between the two clicks, so the
+    // queue is drained right before the second one)
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+    click(cx, "detail-tab-pipelines");
+    let now_on = store.read_with(cx, |s, _| s.detail_tab);
+    assert_eq!(
+        now_on,
+        warp_station::store::WorkspaceTab::Pipelines,
+        "the click landed, so the second click sees the same tab"
+    );
+    let again: Vec<&'static str> = std::iter::from_fn(|| net_rx.try_recv().ok())
+        .map(|command| match command {
+            NetCommand::GitHubPass { .. } => "github-pass",
+            NetCommand::AzurePass { .. } => "azure-pass",
+            NetCommand::LoadHistory { .. } => "history",
+            NetCommand::LoadChanges { .. } => "changes",
+            NetCommand::GitHubRunDetail { .. } => "run-detail",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(again, Vec::<&str>::new(), "re-clicking fires no pass");
+}
+
+#[gpui::test]
 fn an_actions_run_opens_its_detail_and_asks_once(cx: &mut TestAppContext) {
     let (store, net_rx) = scratch_store(cx, "actions-run");
     let cx = open_window(&store, cx);
@@ -758,6 +814,14 @@ fn the_azure_pull_detail_draws_its_head_and_overview(cx: &mut TestAppContext) {
         "Complete is not the default verb"
     );
     assert!(cx.debug_bounds("azure-open").is_some());
+
+    // A running policy must turn, never show a clock: the clock already means
+    // queued and skipped in this card, and the per-check rows beside it spin.
+    seed_pull(&store, cx, blocked_policy());
+    assert!(
+        cx.debug_bounds("policy-Build validation-status").is_some(),
+        "a running policy draws the spinner node"
+    );
     assert!(
         cx.debug_bounds("azure-pull-back").is_none(),
         "Back belongs to the narrow pane"

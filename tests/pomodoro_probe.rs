@@ -183,6 +183,11 @@ fn serve(
         match cmd.as_str() {
             "pause" => snapshot["running"] = serde_json::json!(false),
             "start" => snapshot["running"] = serde_json::json!(true),
+            // a skip ends the phase and hands over the next one, still running
+            "skip" => {
+                snapshot["running"] = serde_json::json!(true);
+                snapshot["phase"] = serde_json::json!("long_break");
+            }
             "reset" => {
                 snapshot["running"] = serde_json::json!(false);
                 let phase_seconds = snapshot["phase_seconds"].clone();
@@ -314,6 +319,41 @@ fn the_pause_button_writes_the_door_command(cx: &mut TestAppContext) {
     );
     cx.debug_bounds("pomodoro-status-Paused")
         .expect("the answer moves the page to Paused");
+}
+
+/// (c2) Skip is a door verb the contract names, so the page must offer it:
+/// a running phase can be ended early, and the answer moves the page on.
+#[gpui_kit::gpui::test]
+fn the_skip_button_writes_the_door_command(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let door = FakeDoor::start();
+    // SAFETY: see the live-snapshot probe
+    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
+    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
+    let (_store, cx) = open_window(cx, "skip-command", "{}");
+    match original {
+        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
+        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    }
+
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    click(cx, "pomodoro-skip");
+    draw(cx);
+    draw(cx);
+
+    assert!(
+        door.commands().iter().any(|cmd| cmd == "skip"),
+        "Skip reaches the door: {:?}",
+        door.commands()
+    );
+    cx.debug_bounds("pomodoro-phase-Long break")
+        .expect("the answer moves the page to the next phase");
 }
 
 /// (d) No door and no state file: "Not running" is the page's state, and the

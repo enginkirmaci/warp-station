@@ -39,6 +39,16 @@ const RAIL_BAND: f32 = 180.;
 const STACKED_COLUMN: f32 = 900.;
 /// The reading column the description and the comments keep inside the tab.
 const READING: f32 = 760.;
+/// The one state glyph that turns. A running check and a running policy draw
+/// it through [`state_glyph`], which swaps it for `motion::spinner` instead of
+/// painting the path, so a caller never has to know how the turn is built.
+const RUNNING_GLYPH: &str = "icons/icon-spinner.svg";
+
+/// Whether a caller asked for the running state. One literal, so the check
+/// cannot drift from the animation it names.
+fn is_running_glyph(path: &str) -> bool {
+    path == RUNNING_GLYPH
+}
 
 /// The pull request's own tabs, under its status strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -731,7 +741,7 @@ impl PullRequestView {
             ));
         } else if running > 0 {
             rows = rows.child(policy_row(
-                "icons/icon-clock.svg",
+                RUNNING_GLYPH,
                 theme::BEHIND,
                 format!("{running} required check{} running", plural(running)),
                 "A required check is still running.".into(),
@@ -2057,7 +2067,7 @@ impl PullRequestView {
             } else {
                 menu = menu.child(menu_item(
                     "pull-menu-draft",
-                    "icons/icon-text.svg",
+                    "icons/file-text.svg",
                     "Mark as draft",
                     true,
                     move |_, _, cx| {
@@ -2733,7 +2743,7 @@ fn reviewer_card(pull: &GitHubPull) -> AnyElement {
                         ("Changes requested", theme::DANGER, "icons/icon-close.svg")
                     }
                     "DISMISSED" => ("Dismissed", theme::text_muted(), "icons/icon-clock.svg"),
-                    _ => ("Commented", theme::text_muted(), "icons/icon-text.svg"),
+                    _ => ("Commented", theme::text_muted(), "icons/icon-quote.svg"),
                 };
                 (review.author.as_str(), label, color, path)
             }),
@@ -2824,7 +2834,7 @@ fn check_summary(pull: &GitHubPull) -> Option<AnyElement> {
         )
     } else if running > 0 {
         (
-            "icons/icon-clock.svg",
+            RUNNING_GLYPH,
             theme::BEHIND,
             format!("{running} check{} running", plural(running)),
         )
@@ -2917,7 +2927,13 @@ fn policy_row(path: &'static str, color: Rgba, title: String, detail: String) ->
         .gap_3()
         .border_t_1()
         .border_color(theme::row_line())
-        .child(icon(path, px(theme::icon_small()), color))
+        .child(state_glyph(
+            "policy",
+            &title,
+            path,
+            color,
+            px(theme::icon_small()),
+        ))
         .child(
             div()
                 .flex_1()
@@ -3053,15 +3069,60 @@ pub(crate) fn comment_card(
 }
 
 fn labelled(path: &'static str, color: Rgba, word: impl Into<SharedString>) -> AnyElement {
+    let word = word.into();
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
         .gap_1p5()
         .text_color(color)
-        .child(icon(path, px(theme::icon_tiny()), color))
-        .child(word.into())
+        .child(state_glyph(
+            "labelled",
+            &word,
+            path,
+            color,
+            px(theme::icon_tiny()),
+        ))
+        .child(word)
         .into_any_element()
+}
+
+/// A state glyph at the given size, with one rule: a *running* state turns,
+/// it never shows a clock. `CheckState::Running` and a running policy were
+/// drawn as `icons/icon-clock.svg` here while the per-check rows beside them
+/// spun `icons/icon-spinner.svg` — one state, two glyphs, in the same card.
+/// The clock also means queued/skipped elsewhere, so it can only carry one of
+/// those. The spinner keeps the word the caller already prints and names
+/// itself for assistive tech, the same way `azure_tab`'s `run_glyph_element`
+/// does.
+pub(crate) fn state_glyph(
+    id: &str,
+    name: &str,
+    path: &'static str,
+    color: Rgba,
+    size: gpui::Pixels,
+) -> AnyElement {
+    if is_running_glyph(path) {
+        return div()
+            .id(SharedString::from(format!("{id}-{name}-status")))
+            .debug_selector({
+                let selector = format!("{id}-{name}-status");
+                move || selector.clone()
+            })
+            .role(gpui::Role::Status)
+            .aria_label(format!("Running {name}"))
+            .tooltip(crate::ui::tooltip_text(format!("Running {name}")))
+            .flex()
+            .items_center()
+            .child(motion::spinner(
+                SharedString::from(format!("{id}-{name}-spinner")),
+                "icons/icon-spinner.svg",
+                size,
+                color,
+            ))
+            .into_any_element();
+    }
+    icon(path, size, color).into_any_element()
 }
 
 /// How a button's corners sit: on its own, or as the left half of a split

@@ -1786,7 +1786,7 @@ fn loading(target: &str) -> AnyElement {
                 .gap_2()
                 .child(motion::spinner(
                     "merge-loading",
-                    "icons/icon-merge.svg",
+                    "icons/icon-spinner.svg",
                     px(16.),
                     theme::text_muted(),
                 ))

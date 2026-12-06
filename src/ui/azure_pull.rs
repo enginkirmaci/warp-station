@@ -15,7 +15,7 @@ use crate::ui::file_tree;
 use crate::ui::markdown as md;
 use crate::ui::pull_request::{
     Shape, avatar, comment_card, menu_divider, menu_item, menu_shell, plain_button,
-    plain_button_in, plural, source_tag, split_button,
+    plain_button_in, plural, source_tag, split_button, state_glyph,
 };
 use crate::ui::{A11y, icon, resize};
 use gpui::prelude::*;
@@ -1840,7 +1840,7 @@ fn policies_card(pull: &AzurePull, policies: &[AzurePolicy]) -> AnyElement {
         let (path, color) = if policy.status == "rejected" {
             ("icons/icon-close.svg", theme::DANGER)
         } else if policy.is_running() {
-            ("icons/icon-clock.svg", theme::BEHIND)
+            ("icons/icon-spinner.svg", theme::BEHIND)
         } else if policy.status == "approved" {
             ("icons/icon-check.svg", theme::SUCCESS_BRIGHT)
         } else {
@@ -2049,7 +2049,13 @@ fn policy_row(path: &'static str, color: Rgba, title: String, detail: String) ->
         .gap_3()
         .border_t_1()
         .border_color(theme::row_line())
-        .child(icon(path, px(theme::icon_small()), color))
+        .child(state_glyph(
+            "policy",
+            &title,
+            path,
+            color,
+            px(theme::icon_small()),
+        ))
         .child(
             div()
                 .flex_1()

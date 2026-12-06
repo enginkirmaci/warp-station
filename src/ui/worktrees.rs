@@ -118,7 +118,7 @@ impl Render for WorktreesView {
                     .text_color(theme::text_muted())
                     .child(motion::spinner(
                         "worktrees-loading",
-                        "icons/spinner.svg",
+                        "icons/icon-spinner.svg",
                         px(theme::icon_small()),
                         theme::text_muted(),
                     ))
