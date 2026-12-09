@@ -197,6 +197,18 @@ pub struct GitBranchRef {
     pub kind: GitBranchKind,
 }
 
+/// One stash entry as the Changes toolbar lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    /// The index git's own commands take: `0` is the newest.
+    pub index: usize,
+    /// `stash@{0}`, the ref a person would type.
+    pub reference: String,
+    /// The message after `stash@{n}: `, or the branch name when the entry was
+    /// made without one.
+    pub message: String,
+}
+
 /// One commit a branch would bring, as the new-pull-request preview lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompareCommit {

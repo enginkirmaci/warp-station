@@ -777,6 +777,65 @@ pub fn recent_commits(folder: &Path) -> Option<Vec<GitCommitInfo>> {
     .flatten()
 }
 
+/// The repository's stash entries, newest first, read in-process off the
+/// `refs/stash` reflog.
+///
+/// This used to be one `git stash list` per workspace load, which put a
+/// console-subsystem child on the refresh path: on Windows every refresh and
+/// every git verb's settle flashed a terminal window. The reflog holds exactly
+/// what that command printed, so the read belongs beside the other git2 reads
+/// and costs no process at all.
+///
+/// The message shaping mirrors `git stash list`: libgit2 stores the reflog
+/// entry as `WIP on <branch>: <sha> <subject>` for a plain stash and
+/// `On <branch>: <message>` for one made with `-m`. The useful half is the
+/// branch of the first and the message of the second. A repository with no
+/// stash is an empty list, not an error: the toolbar simply shows no verbs.
+pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
+    with_repo(folder, |repo| {
+        let reflog = repo.reflog("refs/stash").ok()?;
+        Some(
+            reflog
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let subject = entry
+                        .message()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    StashEntry {
+                        index,
+                        reference: format!("stash@{{{index}}}"),
+                        message: stash_message(&subject),
+                    }
+                })
+                .collect(),
+        )
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The stash subject reduced to what the band shows: the branch for git's own
+/// `WIP on <branch>: <sha> <subject>` line, the message for an `-m` one, and
+/// the subject verbatim when it is neither shape.
+fn stash_message(subject: &str) -> String {
+    if let Some(rest) = subject.strip_prefix("WIP on ") {
+        rest.split_once(": ")
+            .map(|(branch, _)| branch.to_string())
+            .unwrap_or_else(|| subject.to_string())
+    } else {
+        subject
+            .strip_prefix("On ")
+            .and_then(|rest| rest.split_once(": "))
+            .map(|(_, message)| message.to_string())
+            .unwrap_or_else(|| subject.to_string())
+    }
+}
+
 /// One local day's activity: commits committer-dated that day plus the
 /// still-uncommitted working-tree state with merged staged+unstaged counts.
 pub fn day_activity(folder: &Path, day: chrono::NaiveDate) -> Option<GitDayActivity> {

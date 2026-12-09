@@ -4,25 +4,8 @@
 //! working-directory and -e argument shapes.
 
 use crate::exe;
-use crate::process::DetachedSpawn;
+use crate::process::{DetachedSpawn, hide_console};
 use std::path::{Path, PathBuf};
-
-/// Suppresses the console window a console-subsystem helper would flash when
-/// spawned by the GUI-subsystem exe (cmd /C start, .cmd/.bat shims). Never
-/// applied to the terminal launch itself — a console terminal (powershell)
-/// IS the window the user asked for.
-fn hide_console(command: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = command;
-    }
-}
 
 /// PowerShell single-quoted literal ('' escapes an embedded quote).
 fn ps_single_quote(text: &str) -> String {

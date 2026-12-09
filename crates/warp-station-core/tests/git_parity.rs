@@ -309,3 +309,57 @@ fn the_pull_prefill_joins_the_range_and_drops_the_base() {
     let (_, one) = read::pull_prefill(root, &first, &tip).expect("prefill");
     assert_eq!(one.trim(), "the tip body");
 }
+
+/// The stash list is a git2 read, and `git stash list` is what it must match:
+/// same entries, same order, same message the band shows. The read used to be
+/// that command, and on Windows each run flashed a console on the refresh path
+/// (the file's own `spawn_guard` probe now pins that it stays in-process).
+#[test]
+fn stash_entries_match_the_cli_list() {
+    let dir = tempfile::tempdir().expect("scratch repo");
+    let root = dir.path();
+    git_in(root, &["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git_in(root, &["add", "a.txt"]);
+    git_in(root, &["commit", "-q", "-m", "first"]);
+
+    // no stash yet: an empty list, not an error
+    assert!(
+        read::stash_entries(root).is_empty(),
+        "a repository with no stash reads as empty"
+    );
+
+    // a plain stash keeps git's `WIP on <branch>` banner; the band shows the
+    // branch instead
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    git_in(root, &["stash", "push", "-q"]);
+    // and an explicit -m becomes `On <branch>: <message>`
+    std::fs::write(root.join("a.txt"), "one\nthree\n").unwrap();
+    git_in(root, &["stash", "push", "-q", "-m", "a named stash"]);
+
+    let ours = read::stash_entries(root);
+    let cli = git_in(root, &["stash", "list", "--format=%gd"]);
+    let references: Vec<&str> = cli.lines().collect();
+    assert_eq!(ours.len(), references.len(), "one entry per stash line");
+    assert_eq!(ours.len(), 2);
+    for (position, (entry, reference)) in ours.iter().zip(&references).enumerate() {
+        assert_eq!(&entry.reference, reference, "newest first, git's own refs");
+        assert_eq!(
+            entry.index, position,
+            "row {position} is stash@{{{position}}}"
+        );
+    }
+    assert_eq!(ours[0].message, "a named stash", "an -m stash shows its message");
+    assert!(
+        !ours[1].message.starts_with("WIP on "),
+        "the branch replaces git's WIP banner: {:?}",
+        ours[1].message
+    );
+
+    // dropping the newest leaves the older one in the index-0 slot
+    git_in(root, &["stash", "drop", "-q", "stash@{0}"]);
+    let after = read::stash_entries(root);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].reference, "stash@{0}");
+    assert_eq!(after[0].message, ours[1].message, "the older stash moves up");
+}

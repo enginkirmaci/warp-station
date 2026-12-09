@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use warpui_kit_platform::door::{self, ANSWER_TIMEOUT, MAX_LINE, cmd};
 
 use crate::opencode::{CatalogHarness, CatalogModel, ModelCatalog, default_harnesses};
-use crate::process::DetachedSpawn;
+use crate::process::{DetachedSpawn, hide_console};
 use crate::settings::AppSettings;
 
 /// Names warp-agent's built-in General workspace on the wire.
@@ -545,19 +545,6 @@ pub async fn connect_or_launch(exe: &Path, folder: Option<&Path>) -> Result<Clie
             return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-fn hide_console(command: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = command;
     }
 }
 

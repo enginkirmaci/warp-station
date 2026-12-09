@@ -647,10 +647,10 @@ pub enum UiEvent {
         branches: Vec<warp_station_core::model::GitBranchRef>,
         recent: Vec<warp_station_core::model::GitCommitInfo>,
         unpushed: Option<std::collections::HashSet<String>>,
-        /// The repository's stash entries, newest first: one `git stash list`
-        /// rides the same read, so a stash verb's settle shows the new list
-        /// without a second round trip.
-        stashes: Vec<warp_station_core::git::cli::StashEntry>,
+        /// The repository's stash entries, newest first: the `refs/stash`
+        /// reflog rides the same in-process read, so a stash verb's settle
+        /// shows the new list without a second round trip.
+        stashes: Vec<warp_station_core::model::StashEntry>,
     },
     MergeLoaded {
         folder: String,
@@ -1130,7 +1130,7 @@ async fn workspace_loaded(folder: PathBuf) -> UiEvent {
                 warp_station_core::git::read::branches(&folder).unwrap_or_default(),
                 warp_station_core::git::read::recent_commits(&folder).unwrap_or_default(),
                 warp_station_core::git::read::unpushed_hashes(&folder),
-                warp_station_core::git::cli::stash_entries(&folder),
+                warp_station_core::git::read::stash_entries(&folder),
             )
         }
     })

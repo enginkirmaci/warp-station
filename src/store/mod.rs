@@ -181,9 +181,9 @@ pub struct Store {
     changes_generation: u64,
     pub changes_loaded_for: Option<String>,
     /// The selected repository's stash entries, newest first. Read once per
-    /// workspace load and after every stash verb: `git stash list` is cheap
-    /// but it is still a process, so the render never runs it.
-    pub stashes: Vec<warp_station_core::git::cli::StashEntry>,
+    /// workspace load and after every stash verb, off the `refs/stash` reflog
+    /// in-process, so the render never runs it and no process is spawned.
+    pub stashes: Vec<warp_station_core::model::StashEntry>,
     /// Folders with a stopped merge-shaped operation, rebuilt by every status
     /// pass; the Merge rail item exists only while one is listed.
     pub merge_ops: std::collections::HashMap<String, MergeOperation>,

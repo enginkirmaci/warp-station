@@ -676,11 +676,10 @@ pub async fn amend_commit(folder: &Path, message: &str) -> Option<String> {
 /// what it is about to rewrite. `None` covers both "no commits yet" and a
 /// read git refused; the caller treats both as "nothing to amend".
 pub fn last_commit_message(folder: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["log", "-1", "--format=%B"])
-        .current_dir(folder)
-        .output()
-        .ok()?;
+    let mut command = std::process::Command::new("git");
+    command.args(["log", "-1", "--format=%B"]).current_dir(folder);
+    process::hide_console(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -710,62 +709,6 @@ pub async fn stash_push(folder: &Path, message: &str) -> GitOutcome {
         args.push(message.trim().to_string());
     }
     simple(folder, &args).await
-}
-
-/// One stash entry as the Changes toolbar lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StashEntry {
-    /// The index git's own commands take: `0` is the newest.
-    pub index: usize,
-    /// `stash@{0}`, the ref a person would type.
-    pub reference: String,
-    /// The message after `stash@{n}: `, or the branch name when the entry was
-    /// made without one.
-    pub message: String,
-}
-
-/// The repository's stash entries, newest first, read with one `git stash
-/// list`. A repository with no stash is an empty list, not an error: the
-/// toolbar simply shows no Stash verbs.
-pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
-    let Ok(output) = std::process::Command::new("git")
-        .args(["stash", "list", "--format=%gd%x00%gs"])
-        .current_dir(folder)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let (reference, subject) = line.split_once('\0')?;
-            // git wraps the subject two ways: an explicit `-m` becomes "On
-            // <branch>: <message>", and the no-message default is "WIP on
-            // <branch>: <sha> <subject>". The message is the useful half of
-            // the first; the branch is the useful half of the second, which
-            // is what one-press Stash produces.
-            let message = if let Some(rest) = subject.strip_prefix("WIP on ") {
-                rest.split_once(": ")
-                    .map(|(branch, _)| branch.to_string())
-                    .unwrap_or_else(|| subject.to_string())
-            } else {
-                subject
-                    .strip_prefix("On ")
-                    .and_then(|rest| rest.split_once(": "))
-                    .map(|(_, message)| message.to_string())
-                    .unwrap_or_else(|| subject.to_string())
-            };
-            Some(StashEntry {
-                index,
-                reference: reference.to_string(),
-                message,
-            })
-        })
-        .collect()
 }
 
 /// `git stash pop <ref>`: apply the entry and drop it. A conflict leaves the
@@ -909,14 +852,17 @@ mod tests {
         let pushed = stash_push(&dir, "parked for later").await;
         assert!(pushed.ok, "{:?}", pushed.error);
 
-        let entries = stash_entries(&dir);
+        let entries = read::stash_entries(&dir);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].reference, "stash@{0}");
         assert_eq!(entries[0].message, "parked for later");
 
         let popped = stash_pop(&dir, &entries[0].reference).await;
         assert!(popped.ok, "{:?}", popped.error);
-        assert!(stash_entries(&dir).is_empty(), "the pop drops the entry");
+        assert!(
+            read::stash_entries(&dir).is_empty(),
+            "the pop drops the entry"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "one\nchanged\n",
@@ -934,7 +880,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
 
         assert!(stash_push(&dir, "").await.ok);
-        let entries = stash_entries(&dir);
+        let entries = read::stash_entries(&dir);
         assert_eq!(entries.len(), 1);
         assert!(
             !entries[0].message.starts_with("WIP on "),
@@ -944,7 +890,7 @@ mod tests {
 
         let dropped = stash_drop(&dir, &entries[0].reference).await;
         assert!(dropped.ok, "{:?}", dropped.error);
-        assert!(stash_entries(&dir).is_empty());
+        assert!(read::stash_entries(&dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

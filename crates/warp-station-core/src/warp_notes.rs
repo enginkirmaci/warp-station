@@ -3,7 +3,7 @@
 //! shared ~/notes store. A missing binary only fails that one launch.
 
 use crate::exe;
-use crate::process::DetachedSpawn;
+use crate::process::{DetachedSpawn, hide_console};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -38,12 +38,7 @@ pub fn launch(
     let mut command = std::process::Command::new(&path);
     command.args(launch_args(store_root, scope, note));
     // the window outlives Warp Station: fully detached, no --parent watcher
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut command);
     command
         .spawn_detached()
         .map_err(|err| format!("could not start warp-notes: {err}"))

@@ -35,10 +35,23 @@ impl DetachedSpawn for std::process::Command {
 /// Node processes.
 pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
 
-/// Every GUI-spawned CLI on Windows needs this, or the child pops a fresh
-/// console window (the release exe is GUI-subsystem and has none to inherit).
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Suppresses the console window a GUI-spawned child would otherwise open on
+/// Windows: the release exe is GUI-subsystem, so it has no console to hand
+/// down and Windows creates one for every console-subsystem child. Every spawn
+/// in this crate goes through here — a background read that flips a console is
+/// exactly the bug this exists to prevent, so this is the one definition.
+pub fn hide_console(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
 
 /// A one-way stop request for a running child: the UI flips it, the runner
 /// kills the process tree and reports the run as cancelled. Used by the clone
@@ -166,8 +179,7 @@ pub async fn run(options: ProcessRunOptions<'_>) -> anyhow::Result<ProcessRunRes
     // signal; Windows tree-kill goes through taskkill /T.
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
+    hide_console(command.as_std_mut());
 
     let mut child = command.spawn()?;
 
@@ -342,8 +354,7 @@ pub fn kill_tree(pid: Option<u32>) {
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        hide_console(&mut command);
         let _ = command.status();
     }
 }

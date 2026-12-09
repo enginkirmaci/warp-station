@@ -9,8 +9,7 @@ use gpui::prelude::*;
 use warp_station::net::{GitAction, NetCommand};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
-use warp_station_core::git::cli::StashEntry;
-use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitCommitInfo};
+use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitCommitInfo, StashEntry};
 use warp_station_core::repo_store::RepoEntry;
 
 fn entry(name: &str, path: &str) -> RepoEntry {

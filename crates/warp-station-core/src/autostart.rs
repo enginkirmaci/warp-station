@@ -35,9 +35,7 @@ pub fn reconcile(enable: bool) {
             Ok(path) => path.to_string_lossy().to_string(),
             Err(_) => return,
         };
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut command = Command::new("reg");
         if enable {
             // the Run value carries embedded quotes: at logon an unquoted
@@ -63,7 +61,7 @@ pub fn reconcile(enable: bool) {
                 "/f",
             ]);
         }
-        command.creation_flags(CREATE_NO_WINDOW);
+        crate::process::hide_console(&mut command);
         let result = command.output();
         if let Ok(output) = result {
             if !output.status.success() && enable {

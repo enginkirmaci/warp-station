@@ -62,9 +62,7 @@ pub fn start(configured: &str) -> Result<(), String> {
     let mut command = Command::new(&path);
     command.arg("--parent").arg(std::process::id().to_string());
     // no stray console window behind the companion
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
+    crate::process::hide_console(&mut command);
 
     *slot = Some(
         command

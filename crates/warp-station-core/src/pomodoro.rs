@@ -10,7 +10,7 @@
 //! fall back to the state file and never raise a toast over a closed app.
 
 use crate::exe;
-use crate::process::DetachedSpawn;
+use crate::process::{DetachedSpawn, hide_console};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -284,12 +284,7 @@ pub fn launch(executable: &str, start: bool) -> Result<(), String> {
     let mut command = std::process::Command::new(&path);
     command.args(launch_args(start));
     // the window outlives Warp Station: fully detached, no watcher
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut command);
     command
         .spawn_detached()
         .map_err(|err| format!("could not start warp-pomodoro: {err}"))
