@@ -1874,6 +1874,31 @@ fn a_pull_request_opens_beside_the_list(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("pull-comments").is_some());
     assert!(cx.debug_bounds("pull-policies").is_some());
     assert!(cx.debug_bounds("pull-reviewers-card").is_some());
+
+    // the split's two halves are one control: the chevron continues the
+    // action's edges instead of sitting beside it
+    for (action, chevron) in [
+        ("pull-approve", "pull-approve-menu"),
+        ("pull-merge", "pull-primary-menu"),
+    ] {
+        let action = cx
+            .debug_bounds(action)
+            .unwrap_or_else(|| panic!("{action} draws"));
+        let chevron = cx
+            .debug_bounds(chevron)
+            .unwrap_or_else(|| panic!("{chevron} draws"));
+        assert_eq!(action.top(), chevron.top(), "one top edge: {action:?}");
+        assert_eq!(
+            action.bottom(),
+            chevron.bottom(),
+            "one bottom edge: {action:?}"
+        );
+        assert_eq!(
+            action.right(),
+            chevron.left(),
+            "the chevron continues the action: {action:?}"
+        );
+    }
 }
 
 /// Below 900 px of pane the list and the pull request take turns: a row opens
@@ -2105,6 +2130,15 @@ fn the_new_pull_request_form_opens_in_the_pane(cx: &mut TestAppContext) {
         cx.debug_bounds("new-pull-back").is_none(),
         "Back belongs to the narrow pane"
     );
+    let create = cx
+        .debug_bounds("new-pull-create")
+        .expect("the create verb draws");
+    let create_menu = cx
+        .debug_bounds("new-pull-primary-menu")
+        .expect("its chevron draws");
+    assert_eq!(create.top(), create_menu.top(), "one top edge");
+    assert_eq!(create.bottom(), create_menu.bottom(), "one bottom edge");
+    assert_eq!(create.right(), create_menu.left(), "one control, not two");
     assert_eq!(
         store.read_with(cx, |s, _| s.new_pull.as_ref().map(|f| f.head.clone())),
         Some("main".into()),

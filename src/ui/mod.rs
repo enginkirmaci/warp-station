@@ -409,6 +409,50 @@ fn primary_button_inner(
         .into_any_element()
 }
 
+/// [`primary_button`] shaped as the left half of a split: the same filled
+/// control, square on the right where the chevron that follows it shares the
+/// edge.
+///
+/// The kit's button carries one corner radius for the whole control, and a
+/// clip cannot square a rounded fill (the corner is a hole, not overflow), so a
+/// split's action states this one box itself. Height, padding, weight, hover
+/// and disabled opacity stay the kit primary's.
+pub fn primary_button_split(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let id = id.into();
+    let label = label.into();
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .a11y_button(label.clone())
+        .flex_shrink_0()
+        .h(warpui_kit_core::shell::control_height())
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded_l(px(6.))
+        .bg(theme::accent())
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::on_accent())
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.9))
+        .when(!enabled, |d| d.opacity(0.5))
+        .on_click(move |event, window, cx| {
+            if enabled {
+                on_click(event, window, cx);
+            }
+        })
+        .child(label)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

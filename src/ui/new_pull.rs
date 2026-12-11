@@ -735,7 +735,7 @@ impl NewPullView {
                 .a11y_button(label)
                 .tooltip(crate::ui::tooltip_text("Creating the pull request"))
                 .flex_shrink_0()
-                .h(px(shell::CONTROL_HEIGHT))
+                .h(warpui_kit_core::shell::control_height())
                 .px_3()
                 .rounded_l(px(6.))
                 .bg(theme::accent())
@@ -755,8 +755,8 @@ impl NewPullView {
                 .child(label)
                 .into_any_element()
         } else {
-            // the design's one primary; the split wrapper rounds its left corners
-            crate::ui::primary_button("new-pull-create", label, !over_limits, create)
+            // the design's one primary, square where the chevron continues it
+            crate::ui::primary_button_split("new-pull-create", label, !over_limits, create)
         };
 
         div()

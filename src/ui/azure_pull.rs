@@ -602,7 +602,7 @@ impl AzurePullView {
                 // the split's menu.
                 let store_click = self.store.clone();
                 let reviewer = pull.me.clone();
-                crate::ui::primary_button(
+                crate::ui::primary_button_split(
                     "azure-autocomplete",
                     "Set auto-complete",
                     !acting && reviewer.is_some(),

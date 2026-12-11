@@ -2429,11 +2429,14 @@ fn head_actions(
         if !closed && !pull.is_draft {
             let this_click = this.clone();
             let store_click = store.clone();
-            let approve = plain_button(
+            // left-shaped: the chevron beside it is the control's other half,
+            // so this one keeps its right corners square
+            let approve = plain_button_in(
                 "pull-approve",
                 "Approve",
                 "icons/icon-check.svg",
                 !busy,
+                Shape::Left,
                 move |_, _, cx| {
                     store_click.update(cx, |store, cx| {
                         store.act_on_pull(PullAction::Approve, cx);
@@ -2631,6 +2634,12 @@ fn head_actions(
 /// A split button: the action, then the chevron that opens its menu. The two
 /// halves share one fill and one edge, so they read as the one control the
 /// design draws.
+///
+/// `action` must already be square on the right — pass
+/// `Shape::Left` to `plain_button_in`, or [`crate::ui::primary_button_split`]
+/// for a filled verb. The chevron then only continues that half: a filled
+/// action's left border is the divider, and a quiet action's own right border
+/// is, so no edge is drawn twice.
 pub(crate) fn split_button(
     prefix: &'static str,
     action: AnyElement,
@@ -2647,14 +2656,7 @@ pub(crate) fn split_button(
         .flex_shrink_0()
         .flex()
         .flex_row()
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .child(action)
-                .rounded_l(px(6.))
-                .overflow_hidden(),
-        )
+        .child(div().flex_shrink_0().flex().child(action))
         .child(
             div()
                 .id(chevron.clone())
@@ -2663,20 +2665,27 @@ pub(crate) fn split_button(
                 .cursor_pointer()
                 .flex_shrink_0()
                 .w(px(28.))
-                .h(px(shell::CONTROL_HEIGHT))
+                // no height: the row stretches this half to the action's, so
+                // the pair shares one height at every text size
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_r(px(6.))
                 .when(filled, |d| {
                     d.bg(theme::accent())
-                        .border_1()
+                        // the fill is shared, so the divider is the one edge
+                        // this half draws
+                        .border_l_1()
                         .border_color(theme::accent_hover())
                         .hover(|s| s.bg(theme::accent_hover()))
                 })
                 .when(!filled, |d| {
                     d.bg(theme::panel())
-                        .border_1()
+                        // the action carries the shared left edge; this half
+                        // continues the outline around its own corners
+                        .border_t_1()
+                        .border_r_1()
+                        .border_b_1()
                         .border_color(theme::line_strong())
                         .hover(|s| s.bg(theme::raised()))
                 })
