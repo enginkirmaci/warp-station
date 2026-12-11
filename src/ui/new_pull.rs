@@ -197,9 +197,9 @@ impl NewPullView {
 
 impl Render for NewPullView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        // the form's prefill is a read: seed the title from the workspace's
-        // tip commit and the body from base..head when the net answer lands,
-        // never over text the user already typed
+        // the form's prefill is a read: seed the title and the body from the
+        // workspace's tip commit when the net answer lands, never over text
+        // the user already typed
         let form = self.store.read(cx).new_pull.clone();
         if let Some(form) = form.as_ref() {
             if self.form_seq != Some(form.seq) {

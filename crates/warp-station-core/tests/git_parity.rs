@@ -248,29 +248,20 @@ fn the_pull_prefill_matches_the_log() {
     let (subject, body) = read::pull_prefill(&root, base.trim(), head.trim()).expect("prefill");
     let cli_subject = git(&["log", "-1", "--format=%s"]).unwrap_or_default();
     assert_eq!(subject, cli_subject.trim(), "tip subject");
-
-    // the body carries every commit's message body in `base..head`, and the
-    // base is excluded: it is already what the pull lands on
-    let range =
-        git(&["rev-list", &format!("{}..{}", base.trim(), head.trim())]).unwrap_or_default();
-    for revision in range.lines().filter(|line| !line.trim().is_empty()) {
-        let cli_body = git(&["log", "-1", "--format=%b", revision]).unwrap_or_default();
-        let cli_body = cli_body.trim();
-        if !cli_body.is_empty() {
-            assert!(
-                body.contains(cli_body),
-                "the {revision} message body is in the prefill"
-            );
-        }
-    }
+    let cli_body = git(&["log", "-1", "--format=%b"]).unwrap_or_default();
+    assert_eq!(
+        body.trim(),
+        cli_body.trim(),
+        "the tip commit's body is the description"
+    );
 }
 
-/// The range's shape is the contract, so the probe builds its own history
-/// instead of leaning on this repository's latest two commits: every body in
-/// `base..head` joins the prefill, the tip's subject is the title, and the base
-/// — already on the branch the pull lands on — contributes nothing.
+/// The tip's subject and body are the contract, so the probe builds its own
+/// history instead of leaning on this repository's latest two commits: one
+/// commit names both fields, and the bodies of the rest of the range — the
+/// base's, already on the branch the pull lands on, included — stay out.
 #[test]
-fn the_pull_prefill_joins_the_range_and_drops_the_base() {
+fn the_pull_prefill_takes_the_tip_body_and_drops_the_rest() {
     let dir = tempfile::tempdir().expect("scratch repo");
     let root = dir.path();
     git_in(root, &["init", "--quiet", "--initial-branch=main"]);
@@ -284,13 +275,10 @@ fn the_pull_prefill_joins_the_range_and_drops_the_base() {
 
     let (subject, body) = read::pull_prefill(root, &base, &tip).expect("prefill");
     assert_eq!(subject, "tip subject", "the tip subject is the title");
+    assert_eq!(body.trim(), "the tip body", "the tip body is the description");
     assert!(
-        body.contains("the first body"),
-        "every body in range joins: {body:?}"
-    );
-    assert!(
-        body.contains("the tip body"),
-        "the tip body joins: {body:?}"
+        !body.contains("the first body"),
+        "an earlier commit's body stays out: {body:?}"
     );
     assert!(
         !body.contains("the base body is already on the branch"),
@@ -300,14 +288,14 @@ fn the_pull_prefill_joins_the_range_and_drops_the_base() {
         !body.contains("first subject"),
         "bodies carry no subjects: {body:?}"
     );
-    assert!(
-        body.find("the tip body") < body.find("the first body"),
-        "the walk is newest first, as pull_prefill documents"
-    );
 
-    // a single-commit range is the common case: one body, no separators
+    // a single-commit range is the common case: the value is the same
     let (_, one) = read::pull_prefill(root, &first, &tip).expect("prefill");
     assert_eq!(one.trim(), "the tip body");
+
+    // a branch compared with itself has nothing to land, so it has no body
+    let (_, same) = read::pull_prefill(root, &tip, &tip).expect("prefill");
+    assert_eq!(same, "", "an empty range carries no body");
 }
 
 /// The stash list is a git2 read, and `git stash list` is what it must match:

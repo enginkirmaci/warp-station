@@ -94,9 +94,9 @@ pub enum NetCommand {
         folder: PathBuf,
         hash: String,
     },
-    /// The New pull request form's prefill: HEAD's subject and the message
-    /// bodies of base..head. `seq` names the form that asked, so a stale
-    /// answer cannot seed a form the user reopened.
+    /// The New pull request form's prefill: the tip commit's subject and its
+    /// message body. `seq` names the form that asked, so a stale answer cannot
+    /// seed a form the user reopened.
     TipMessage {
         folder: PathBuf,
         base: String,

@@ -7859,7 +7859,8 @@ pub struct NewPullForm {
     pub creating: bool,
     /// The form's generation; a tip-message answer for an older one is stale.
     pub seq: u64,
-    /// The tip commit's subject, and the message body once the read answers.
+    /// The tip commit's subject, and that same commit's message body once the
+    /// read answers.
     pub prefill_title: String,
     pub prefill_body: String,
 }

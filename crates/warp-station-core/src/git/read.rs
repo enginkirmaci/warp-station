@@ -489,9 +489,15 @@ pub fn commit_details(folder: &Path, hash: &str) -> Option<GitCommitDetails> {
     .flatten()
 }
 
-/// The New pull request form's prefill: HEAD's one-line subject and the bodies
-/// of the commits between `base` and `head` (newest first), joined. A read,
-/// never a write.
+/// The New pull request form's prefill: the tip commit's one-line subject and
+/// its message body. A read, never a write.
+///
+/// One commit seeds both fields, so the title and the description describe the
+/// same change. The rest of the range keeps its messages in the Commits tab,
+/// where each body sits beside its own subject; joining every body here made a
+/// long branch open with a wall of paragraphs in no commit's name. The base
+/// still says whether a range exists at all: a form opened between a branch and
+/// itself has nothing to land, so it gets no body.
 pub fn pull_prefill(folder: &Path, base: &str, head: &str) -> Option<(String, String)> {
     with_repo(folder, |repo| {
         let head_commit = repo.revparse_single(head).ok()?.peel_to_commit().ok()?;
@@ -510,18 +516,14 @@ pub fn pull_prefill(folder: &Path, base: &str, head: &str) -> Option<(String, St
         {
             let _ = walk.hide(base.id());
         }
-        let mut bodies = Vec::new();
-        for id in walk.flatten() {
-            let Ok(commit) = repo.find_commit(id) else {
-                continue;
-            };
-            if let Some(body) = message_body(commit.message().unwrap_or_default())
-                && !body.trim().is_empty()
-            {
-                bodies.push(body);
-            }
-        }
-        Some((subject, bodies.join("\n\n")))
+        // the range's tip is the commit the title names, so its body is the
+        // description; an empty range (base == head) carries no body
+        let body = if walk.flatten().next().is_some() {
+            message_body(head_commit.message().unwrap_or_default()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some((subject, body))
     })
     .flatten()
 }
