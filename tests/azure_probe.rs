@@ -938,6 +938,67 @@ fn the_reviewers_card_adds_a_person_from_the_list(cx: &mut TestAppContext) {
     assert!(found, "the picker sends the AddReviewer verb");
 }
 
+/// Someone else's pull request lists its own reviewers, not me. Azure adds a
+/// voter to that list on the first vote, so Approve must stay pressable and
+/// must vote as the signed-in identity.
+#[gpui::test]
+fn approving_someone_elses_pull_request_votes_as_me(cx: &mut TestAppContext) {
+    let (store, net_rx) = scratch_store(cx, "azure-vote-not-listed");
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    seed_azure(
+        &store,
+        AzureSnapshot {
+            available: true,
+            pulls: vec![AzureItem {
+                number: 214,
+                title: "Sync the bridge".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        cx,
+    );
+    click(cx, "detail-tab-pulls");
+    click(cx, "PR-az-214");
+
+    let mut pull = azure_pull();
+    pull.reviewers.retain(|reviewer| reviewer.id != "me-1");
+    pull.me = Some("me-1".into());
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::AzurePullLoaded {
+                folder: "/probe/alpha".into(),
+                number: 214,
+                detail: Some(Box::new(AzurePullDetail {
+                    pull,
+                    policies: Vec::new(),
+                    threads: Vec::new(),
+                })),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+
+    click(cx, "azure-approve");
+    let sent: Vec<AzurePullAction> = std::iter::from_fn(|| net_rx.try_recv().ok())
+        .filter_map(|command| match command {
+            NetCommand::AzurePullAction { action, .. } => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [AzurePullAction::Vote {
+            reviewer: "me-1".into(),
+            vote: 10
+        }],
+        "the vote is cast as me, though the list does not name me yet"
+    );
+}
+
 /// The Files tab reads the changed files, and a file's diff is its own ask.
 #[gpui::test]
 fn the_azure_files_tab_asks_for_the_diff_it_shows(cx: &mut TestAppContext) {

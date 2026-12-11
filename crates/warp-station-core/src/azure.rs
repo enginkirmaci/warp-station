@@ -1088,6 +1088,17 @@ impl AzurePull {
             .find(|reviewer| reviewer.id.eq_ignore_ascii_case(me))
     }
 
+    /// The identity a vote is cast as: the signed-in user's reviewer row when
+    /// they are on the list, else the signed-in user themselves. Azure adds a
+    /// voter to the reviewer list on the first vote, so a pull request that
+    /// does not name me yet — someone else's, before my first vote — must
+    /// still let me approve.
+    pub fn my_vote_target(&self) -> Option<String> {
+        self.my_reviewer()
+            .map(|reviewer| reviewer.id.clone())
+            .or_else(|| self.me.clone())
+    }
+
     pub fn has_conflicts(&self) -> bool {
         self.merge_status.as_deref() == Some("conflicts")
     }
@@ -2829,8 +2840,24 @@ mod tests {
 
         pull.me = Some("me-1".into());
         assert_eq!(pull.my_reviewer().map(|r| r.name.as_str()), Some("Engin K"));
+        assert_eq!(pull.my_vote_target().as_deref(), Some("me-1"));
         assert!(pull.ready_to_complete(&[]), "active, clean and not a draft");
         assert_eq!(parse_pull(Some(&serde_json::json!({"title": "x"}))), None);
+    }
+
+    /// Someone else's pull request lists its own reviewers, not me: the vote
+    /// is still mine to cast, as the signed-in identity.
+    #[test]
+    fn a_pull_request_that_does_not_name_me_is_still_mine_to_approve() {
+        let payload: serde_json::Value = serde_json::from_str(PULL).unwrap();
+        let mut pull = parse_pull(Some(&payload)).expect("a pull request");
+        pull.reviewers.retain(|reviewer| reviewer.id != "me-1");
+        pull.me = Some("me-1".into());
+        assert!(pull.my_reviewer().is_none(), "I am not on the list");
+        assert_eq!(pull.my_vote_target().as_deref(), Some("me-1"));
+
+        pull.me = None;
+        assert_eq!(pull.my_vote_target(), None, "no identity, no vote");
     }
 
     #[test]

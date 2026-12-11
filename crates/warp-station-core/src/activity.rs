@@ -167,6 +167,17 @@ impl ActivityItem {
         self.source.reference(self.kind, self.number)
     }
 
+    /// Whether pressing the row opens a pane inside the app. A GitHub pull
+    /// request or issue and an Azure pull request do; an Azure work item has
+    /// no pane yet and opens its platform's web page instead, which only a
+    /// press may ask for — never a paint.
+    pub fn opens_in_app(&self) -> bool {
+        !matches!(
+            (self.source, self.kind),
+            (ActivitySource::Azure, ActivityKind::Issue)
+        )
+    }
+
     /// The row's state in the list's words: a draft says so, a merged pull
     /// request reads `merged` and an abandoned one `abandoned`.
     pub fn state_word(&self) -> String {
@@ -1033,6 +1044,19 @@ mod tests {
         let counts = ActivityCounts::of(&items);
         assert_eq!(counts.pulls, 2);
         assert_eq!(counts.issues, 2);
+    }
+
+    /// The workbench's automatic first row may only be a row whose press
+    /// lands in the app. An Azure work item opens on the web, and a paint
+    /// that asked for it would launch a browser on every frame.
+    #[test]
+    fn a_work_item_opens_on_the_web_and_every_other_row_in_the_app() {
+        assert!(ActivityItem::of_github(&github_row(1, true)).opens_in_app());
+        assert!(ActivityItem::of_github(&github_row(2, false)).opens_in_app());
+        assert!(
+            ActivityItem::of_azure(&azure_row(3, true), ActivityKind::PullRequest).opens_in_app()
+        );
+        assert!(!ActivityItem::of_azure(&azure_row(4, false), ActivityKind::Issue).opens_in_app());
     }
 }
 

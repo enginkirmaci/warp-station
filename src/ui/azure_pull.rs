@@ -471,7 +471,7 @@ impl AzurePullView {
             if active && !draft {
                 let this_click = this.clone();
                 let store_click = self.store.clone();
-                let reviewer = pull.my_reviewer().map(|r| r.id.clone());
+                let reviewer = pull.my_vote_target();
                 let approve = plain_button_in(
                     "azure-approve",
                     "Approve",
@@ -1520,7 +1520,7 @@ impl AzurePullView {
     ) -> AnyElement {
         let mut menu = menu_shell("azure-review-card");
         if let Some(pull) = pull {
-            let reviewer = pull.my_reviewer().map(|r| r.id.clone());
+            let reviewer = pull.my_vote_target();
             let vote = |vote: i64| {
                 let this = this.clone();
                 let store = self.store.clone();

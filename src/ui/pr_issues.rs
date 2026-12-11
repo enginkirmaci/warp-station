@@ -691,9 +691,12 @@ impl ItemListView {
             .map(|open| (open.source, open.number));
         let azure_open = self.pull_requests && self.store.read(cx).open_azure_pull.is_some();
         // the first visible row is the selection where both columns show, but
-        // never over the form that is already being written
-        if !stacked && !writing && selected.is_none() {
-            let first = items[0].clone();
+        // never over the form that is already being written, and never a row
+        // whose press leaves the app: a work item opens its web page, and a
+        // paint that asked for it would open one on every frame.
+        if selected.is_none()
+            && let Some(first) = auto_select_row(items, stacked, writing).cloned()
+        {
             self.store
                 .update(cx, |store, cx| store.open_activity_row(first, cx));
         }
@@ -1203,6 +1206,17 @@ fn new_verb(pull_requests: bool, source: Option<ActivitySource>) -> &'static str
     }
 }
 
+/// The row the workbench picks for its detail when nothing is selected yet:
+/// the first visible row, but only one whose press stays in the app. A work
+/// item opens its platform's web page, which only a press may ask for — a
+/// paint that opened it would launch a browser on every frame.
+fn auto_select_row(items: &[ActivityItem], stacked: bool, writing: bool) -> Option<&ActivityItem> {
+    if stacked || writing {
+        return None;
+    }
+    items.first().filter(|item| item.opens_in_app())
+}
+
 /// The New verb's destination: a GitHub pull request is written in the pane,
 /// so it has no URL; the other verbs open the platform's create page.
 #[derive(Clone, Debug)]
@@ -1261,7 +1275,16 @@ fn empty_note(title: String, detail: String) -> gpui::AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::missing_target_note;
+    use super::{auto_select_row, missing_target_note};
+    use warp_station_core::activity::{ActivityItem, ActivityKind, ActivitySource};
+
+    fn row(source: ActivitySource, kind: ActivityKind) -> ActivityItem {
+        ActivityItem {
+            source,
+            kind,
+            ..Default::default()
+        }
+    }
 
     /// An Azure-only tab names Azure — the switch that is on — and, when no
     /// token resolves, the one setting that stands in the way. It used to say
@@ -1284,5 +1307,41 @@ mod tests {
             missing_target_note(false, false, false),
             "Connect GitHub to file an issue."
         );
+    }
+
+    /// The workbench opens its first row by itself, but only a row that lands
+    /// in a pane. A work item opens on Azure, and asking for that from paint
+    /// was the browser storm: every frame launched the first issue.
+    #[test]
+    fn the_automatic_selection_never_leaves_the_app() {
+        assert!(
+            auto_select_row(
+                &[row(ActivitySource::Azure, ActivityKind::Issue)],
+                false,
+                false
+            )
+            .is_none(),
+            "a work item opens on the web, so paint must not pick it"
+        );
+        for (source, kind) in [
+            (ActivitySource::GitHub, ActivityKind::Issue),
+            (ActivitySource::GitHub, ActivityKind::PullRequest),
+            (ActivitySource::Azure, ActivityKind::PullRequest),
+        ] {
+            assert!(
+                auto_select_row(&[row(source, kind)], false, false).is_some(),
+                "{source:?} {kind:?} has a pane of its own"
+            );
+        }
+        let items = [row(ActivitySource::Azure, ActivityKind::PullRequest)];
+        assert!(
+            auto_select_row(&items, true, false).is_none(),
+            "a stacked pane shows one column and its list is the page"
+        );
+        assert!(
+            auto_select_row(&items, false, true).is_none(),
+            "the form being written is the detail"
+        );
+        assert!(auto_select_row(&[], false, false).is_none());
     }
 }
