@@ -12,6 +12,8 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
+![Warp Station: the repository rail beside a split Changes diff](docs/screenshots/station.png)
+
 ## Run
 
 ```sh
