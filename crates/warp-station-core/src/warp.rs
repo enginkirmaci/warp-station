@@ -95,6 +95,11 @@ const LAUNCH_DEADLINE: Duration = Duration::from_secs(15);
 /// answers a cancel with the run's error frame, but a wedged or half-closed
 /// connection may never deliver it; the client must not wait forever.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// A door that answers a run without any assistant text settled it before the
+/// model wrote anything: the shape of a session reported idle the moment it
+/// was added, not a failed request. Such a run is worth one more attempt
+/// rather than a user-facing failure.
+const NO_TEXT: &str = "the model returned no text";
 
 fn config_dir() -> PathBuf {
     // the door endpoint lives in warp-agent's own folder under the suite root
@@ -367,6 +372,13 @@ impl Client {
 
     /// [`Client::run_prompt`] with the cancel grace exposed so probes can
     /// exercise a silent door without waiting the production 30 s.
+    ///
+    /// A door can answer a run before its turn starts — the session it was
+    /// opened in reads idle the moment it is added — and that answer carries
+    /// no text. It is a settled run, not a failed request, so the prompt is
+    /// tried once more on the same connection before the caller sees the
+    /// error: without the retry the user gets "Could not generate" for a run
+    /// the model never had a chance to answer.
     #[expect(
         clippy::too_many_arguments,
         reason = "one door request's fields plus the probe's grace; a struct would only rename them"
@@ -379,6 +391,56 @@ impl Client {
         background: bool,
         mut on_log: impl FnMut(String),
         mut on_harness: impl FnMut(Value),
+        cancel: async_channel::Receiver<()>,
+        grace: Duration,
+    ) -> Result<String> {
+        let first = self
+            .run_prompt_once(
+                workspace,
+                prompt,
+                choice,
+                background,
+                &mut on_log,
+                &mut on_harness,
+                cancel.clone(),
+                grace,
+            )
+            .await;
+        if first
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.to_string() == NO_TEXT)
+        {
+            return self
+                .run_prompt_once(
+                    workspace,
+                    prompt,
+                    choice,
+                    background,
+                    &mut on_log,
+                    &mut on_harness,
+                    cancel,
+                    grace,
+                )
+                .await;
+        }
+        first
+    }
+
+    /// One prompt on the wire: [`Client::run_prompt_with_grace`] without the
+    /// empty-answer retry, so the retry can reuse the callbacks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one door request's fields plus the probe's grace; a struct would only rename them"
+    )]
+    async fn run_prompt_once(
+        &mut self,
+        workspace: &str,
+        prompt: &str,
+        choice: &ModelChoice,
+        background: bool,
+        on_log: &mut impl FnMut(String),
+        on_harness: &mut impl FnMut(Value),
         cancel: async_channel::Receiver<()>,
         grace: Duration,
     ) -> Result<String> {
@@ -461,7 +523,7 @@ impl Client {
                     .unwrap_or_default();
                 let text = text.trim().to_string();
                 if text.is_empty() {
-                    return Err(anyhow!("the model returned no text"));
+                    return Err(anyhow!("{NO_TEXT}"));
                 }
                 return Ok(text);
             }
@@ -744,6 +806,73 @@ mod tests {
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0]["type"], "permission-asked");
         assert_eq!(approvals[0]["session"], "ses_1");
+        let _ = client.reader.get_mut().shutdown().await;
+        let _ = door.await;
+    }
+
+    /// A run the door settles before the model writes anything is retried
+    /// once: the empty answer is the add-time-idle race, not a failed
+    /// request, and the retry usually lands the real text.
+    #[tokio::test]
+    async fn an_empty_answer_is_retried_once() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = runs.clone();
+        let door = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            write_half
+                .write_all(format!("{}\n", json!({"ok": true})).as_bytes())
+                .await
+                .unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap();
+                if request.get("cmd").and_then(Value::as_str) != Some(cmd::RUN_PROMPT) {
+                    continue;
+                }
+                // the first run is settled with no text at all: a session
+                // that read idle the moment it was added
+                let nth = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let text = if nth == 1 { "" } else { "hello" };
+                let answer = json!({"id": request["id"], "ok": true, "text": text});
+                write_half
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ipc.token"), "test-token\n").unwrap();
+        std::fs::write(dir.path().join("ipc.port"), format!("{port}\n")).unwrap();
+        let mut client = Client::connect_in(dir.path()).await.unwrap();
+        let (_cancel_tx, cancel_rx) = async_channel::bounded(1);
+        let answer = client
+            .run_prompt_with_harness_events(
+                "general",
+                "hello",
+                &ModelChoice::default(),
+                true,
+                |_| {},
+                |_| {},
+                cancel_rx,
+            )
+            .await
+            .expect("the retry answers with the model's text");
+        assert_eq!(answer, "hello");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one empty answer is retried once"
+        );
         let _ = client.reader.get_mut().shutdown().await;
         let _ = door.await;
     }
