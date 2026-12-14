@@ -1443,11 +1443,11 @@ fn notifications_section_rows_persist(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The Repositories card seeds its Scan-folders area once, when the page is
-/// built, and a text edit commits the whole page. A repository added from the
-/// Add-Repositories dialog after that lives in the settings file and the live
-/// store but not in that stale area — the save must keep it instead of
-/// writing the startup list back over the roots the add persisted.
+/// The Repositories card seeds its Scan-folders area when the page is built,
+/// and a text edit commits the whole page. A repository added from the
+/// Add-Repositories dialog after that is shown in the area on the next draw,
+/// but a save must still keep it instead of writing the launch list back over
+/// the roots the add persisted.
 #[gpui_kit::gpui::test]
 fn settings_save_keeps_scan_roots_added_after_the_page_opened(cx: &mut TestAppContext) {
     let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -1510,8 +1510,8 @@ fn settings_save_keeps_scan_roots_added_after_the_page_opened(cx: &mut TestAppCo
         "the add persists its root: {saved}"
     );
 
-    // any text edit commits the whole page after 600ms; the Scan-folders
-    // area still shows the list this page was built with
+    // any text edit commits the whole page after 600ms; the edit is elsewhere,
+    // so the Scan-folders area carries the launch list plus the added root
     click(&mut wcx, "settings-workflow");
     click(&mut wcx, "settings-field-Branch name prefix");
     wcx.simulate_input("x");
@@ -1530,8 +1530,8 @@ fn settings_save_keeps_scan_roots_added_after_the_page_opened(cx: &mut TestAppCo
         "the page's own root survives too: {saved}"
     );
 
-    // the area never showed beta, so a second keystroke must not read the
-    // saved root as a deletion the user made
+    // beta is part of the area's baseline by now, so a second keystroke must
+    // not read the saved root as a deletion the user made
     wcx.simulate_input("y");
     wcx.run_until_parked();
     wcx.executor()
@@ -1541,6 +1541,81 @@ fn settings_save_keeps_scan_roots_added_after_the_page_opened(cx: &mut TestAppCo
     assert!(
         saved.contains("/roots/beta"),
         "a later save keeps it too: {saved}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Scan folders area follows a root another surface added while the page
+/// was open: the "I added my first repository and the settings list stayed
+/// empty until I restarted the app" report.
+#[gpui_kit::gpui::test]
+fn scan_folders_area_shows_a_root_added_while_the_page_was_open(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = std::env::temp_dir().join(format!("warp-station-scan-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).unwrap();
+    // SAFETY: process-global env; serialized against the sibling HOME probes
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(
+        &scratch,
+        r#"{"schema_version":1,"repos":{"repo_scan_folders":["/roots/alpha"]}}"#,
+    )
+    .expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let (page, cx) = cx.add_window_view(|window, cx| SettingsPage::new(store.clone(), window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "settings-scanning");
+
+    let opened = page.read_with(cx, |page, cx| page.scan_folders_text(cx));
+    assert!(
+        opened.contains("/roots/alpha"),
+        "the seeded root shows: {opened}"
+    );
+
+    // the Add-Repositories dialog commits after this page was built
+    store.update(cx, |store, cx| {
+        store.register_repos(
+            &[warp_station_core::scan::ScannedRepo {
+                name: "beta".into(),
+                folder_path: std::path::PathBuf::from("/roots/beta"),
+                solution_path: None,
+                tags: Vec::new(),
+            }],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let text = page.read_with(cx, |page, cx| page.scan_folders_text(cx));
+    assert!(
+        text.contains("/roots/beta"),
+        "the added repository shows without a restart: {text}"
+    );
+    assert!(
+        text.contains("/roots/alpha"),
+        "the page's own root stays: {text}"
     );
 
     let _ = std::fs::remove_dir_all(&home);

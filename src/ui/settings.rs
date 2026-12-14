@@ -22,7 +22,7 @@ use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::{A11y, resize};
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, px, relative};
+use gpui::{App, Context, Entity, Focusable, FontWeight, SharedString, Window, div, px, relative};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, TextareaState};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -286,11 +286,13 @@ fn text_lines(text: &str) -> Vec<String> {
 
 /// Fold the folders area's edits into the live scan roots.
 ///
-/// The Settings page is built once and its Scan folders area is a snapshot;
-/// the Add-Repositories, Clone and Remove actions persist roots while it is
-/// alive. A save therefore applies only what the user changed in the area: a
-/// seeded root they deleted leaves, a root they typed joins, and roots
-/// another surface added meanwhile stay.
+/// The Settings page is built once and its Scan folders area is seeded from
+/// the roots at that moment; the Add-Repositories, Clone and Remove actions
+/// persist roots while it is alive, and [`SettingsPage::sync_scan_folders`]
+/// keeps the area showing them. The seed is still the baseline a save compares
+/// against, so a save applies only what the user changed in the area: a seeded
+/// root they deleted leaves, a root they typed joins, and roots another
+/// surface added meanwhile stay.
 fn merge_scan_folder_edits(seed: &[String], live: &[String], edited: &[String]) -> Vec<String> {
     if edited == seed {
         return live.to_vec();
@@ -314,6 +316,25 @@ fn merge_scan_folder_edits(seed: &[String], live: &[String], edited: &[String]) 
         }
     }
     merged
+}
+
+/// The roots the Scan folders area should adopt from the live settings.
+///
+/// The area is the user's while it holds the keyboard, and its text is the
+/// user's once it differs from the seed: neither may be replaced under them. A
+/// root another surface added while the area was untouched is the one change
+/// this page can safely show, and showing it is what saves the user from
+/// restarting the app to see the repository they just added.
+fn scan_folders_to_adopt(
+    seed: &[String],
+    live: &[String],
+    current: &[String],
+    focused: bool,
+) -> Option<Vec<String>> {
+    if focused || live == seed || current != seed {
+        return None;
+    }
+    Some(live.to_vec())
 }
 
 /// A family heading in the settings rail: the list's quiet step, drawn once
@@ -960,6 +981,47 @@ impl SettingsPage {
             .collect()
     }
 
+    /// The Scan folders area's text as drawn, for the probe that proves the
+    /// area follows a root another surface added while the page was open.
+    pub fn scan_folders_text(&self, cx: &App) -> String {
+        self.scan_folders.read(cx).value().to_string()
+    }
+
+    /// Keep the Scan folders area in step with the live roots.
+    ///
+    /// The page is built before the repositories are added: the Add-Repositories
+    /// dialog, a Clone and a Remove all persist roots while it is alive, and the
+    /// area used to keep showing the list from launch until the app restarted.
+    /// Fold the live roots in here instead, but only while the area is not
+    /// being edited — a caret mid-line and a half-typed path are the user's.
+    /// Runs from `render`, because seeding an input needs a `Window` and the
+    /// store observer has none.
+    fn sync_scan_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self
+            .scan_folders
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let current = Self::lines(&self.scan_folders, cx);
+        let live = self
+            .store
+            .read(cx)
+            .settings()
+            .repos
+            .repo_scan_folders
+            .clone()
+            .unwrap_or_default();
+        let Some(roots) = scan_folders_to_adopt(&self.scan_folders_seed, &live, &current, focused)
+        else {
+            return;
+        };
+        let text = roots.join("\n");
+        self.scan_folders
+            .update(cx, |state, cx| state.set_value(text.as_str(), window, cx));
+        // the text just drawn is the baseline the next save compares against
+        self.scan_folders_seed = roots;
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         // the folders area is a snapshot from page construction; fold only
         // its edits into the live roots so an Add/Clone/Remove that persisted
@@ -1204,6 +1266,9 @@ impl SettingsPage {
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        // a repository added or removed while this page was open reaches the
+        // Scan folders area here; the store observer can only ask for a redraw
+        self.sync_scan_folders(window, cx);
         // the settled TemplateLoaded seeds the open editor here (set_value
         // needs a Window, which the store observer does not carry)
         if self.editing_template.is_some()
@@ -3044,5 +3109,32 @@ mod tests {
             merge_scan_folder_edits(&seed, &live, &edited),
             vec!["/roots/b".to_string(), "/roots/added".to_string()]
         );
+    }
+
+    /// The area follows a root another surface added while it was untouched:
+    /// this is the "the settings list is empty until I restart" report.
+    #[test]
+    fn an_untouched_folders_area_adopts_a_root_added_elsewhere() {
+        let seed = vec!["/roots/a".to_string()];
+        let live = vec!["/roots/a".to_string(), "/roots/added".to_string()];
+        assert_eq!(
+            scan_folders_to_adopt(&seed, &live, &seed, false),
+            Some(live)
+        );
+    }
+
+    /// Neither a caret in the area nor a half-typed line is overwritten, and
+    /// an unchanged live list asks for no rewrite at all.
+    #[test]
+    fn the_folders_area_never_rewrites_text_under_the_user() {
+        let seed = vec!["/roots/a".to_string()];
+        let live = vec!["/roots/a".to_string(), "/roots/added".to_string()];
+        // focused: the user owns the text even before it differs
+        assert_eq!(scan_folders_to_adopt(&seed, &live, &seed, true), None);
+        // edited but not yet saved: the typed line stays
+        let edited = vec!["/roots/a".to_string(), "/roots/typed".to_string()];
+        assert_eq!(scan_folders_to_adopt(&seed, &live, &edited, false), None);
+        // nothing new to show
+        assert_eq!(scan_folders_to_adopt(&seed, &seed, &seed, false), None);
     }
 }
