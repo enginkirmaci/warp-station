@@ -33,7 +33,8 @@ AND [System.State] NOT IN ('Done', 'Closed', 'Removed', 'Completed') \
 ORDER BY [System.ChangedDate] DESC";
 
 const WORK_ITEM_FIELDS: &str = "System.Id,System.Title,System.State,System.WorkItemType,\
-                                 System.AssignedTo,System.ChangedDate";
+                                 System.AssignedTo,System.ChangedDate,System.CreatedDate,\
+                                 System.CommentCount";
 
 /// The closed half: the states the open query excludes.
 const CLOSED_WORK_ITEM_QUERY: &str = "SELECT [System.Id] FROM WorkItems \
@@ -278,6 +279,10 @@ pub struct AzureItem {
     pub assigned_to: Option<String>,
     /// Work items: when it last changed, which is the row's age.
     pub changed_at: Option<String>,
+    /// When the item was created, as the platform reports it.
+    pub created_at: Option<String>,
+    /// Issues/work items: how many comments the row carries.
+    pub comments: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -621,7 +626,7 @@ pub async fn closed_items(
         items.sort_by_key(|item| std::cmp::Reverse(item.number));
         Some(items)
     } else {
-        Some(fetch_work_items_for(&client, &remote, CLOSED_WORK_ITEM_QUERY).await)
+        fetch_work_items_for(&client, &remote, CLOSED_WORK_ITEM_QUERY).await
     }
 }
 
@@ -692,6 +697,11 @@ fn parse_pull_item(p: &serde_json::Value) -> Option<AzureItem> {
         work_item_type: None,
         assigned_to: None,
         changed_at: None,
+        created_at: p
+            .get("creationDate")
+            .and_then(|d| d.as_str())
+            .map(str::to_string),
+        comments: 0,
     })
 }
 
@@ -712,14 +722,18 @@ async fn fetch_pulls(client: &Client, remote: &AzureRemote, repo_id: &str) -> Ve
 }
 
 async fn fetch_work_items(client: &Client, remote: &AzureRemote) -> Vec<AzureItem> {
-    fetch_work_items_for(client, remote, WORK_ITEM_QUERY).await
+    // The open list rides beside the pull-request list in one snapshot; a
+    // failure there is best-effort and must not fail the whole probe.
+    fetch_work_items_for(client, remote, WORK_ITEM_QUERY)
+        .await
+        .unwrap_or_default()
 }
 
 async fn fetch_work_items_for(
     client: &Client,
     remote: &AzureRemote,
     query: &str,
-) -> Vec<AzureItem> {
+) -> Option<Vec<AzureItem>> {
     // WIQL for the ids, then one batch call for the fields (WIQL results
     // carry ids only)
     #[derive(serde::Serialize)]
@@ -732,9 +746,7 @@ async fn fetch_work_items_for(
     );
     let wiql_body = WiqlRequest { query };
     let wiql_result: Option<serde_json::Value> = client.post_json(&wiql_url, &wiql_body).await;
-    let Some(wiql) = wiql_result else {
-        return Vec::new();
-    };
+    let wiql = wiql_result?;
     let ids: Vec<u64> = wiql
         .get("workItems")
         .and_then(|w| w.as_array())
@@ -745,22 +757,24 @@ async fn fetch_work_items_for(
         })
         .unwrap_or_default();
     if ids.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let id_list = ids
         .iter()
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let Some(payload) = client
+    let payload = client
         .get_json::<serde_json::Value>(&format!(
             "{}/{}/_apis/wit/workitems?api-version=7.1&ids={id_list}&fields={WORK_ITEM_FIELDS}",
             remote.base_url, remote.project
         ))
-        .await
-    else {
-        return Vec::new();
-    };
+        .await?;
+    Some(parse_work_items(&payload, remote))
+}
+
+/// The work-item rows of the batch response, shaped for the Issues list.
+fn parse_work_items(payload: &serde_json::Value, remote: &AzureRemote) -> Vec<AzureItem> {
     let mut items: Vec<AzureItem> = payload
         .get("value")
         .and_then(|v| v.as_array())
@@ -796,6 +810,12 @@ async fn fetch_work_items_for(
                         work_item_type,
                         assigned_to: field("System.AssignedTo"),
                         changed_at: field("System.ChangedDate"),
+                        created_at: field("System.CreatedDate"),
+                        comments: w
+                            .pointer("/fields/System.CommentCount")
+                            .and_then(|count| count.as_u64())
+                            .unwrap_or(0)
+                            .min(u64::from(u32::MAX)) as u32,
                     })
                 })
                 .collect()
@@ -999,10 +1019,12 @@ impl AzureFile {
     /// The rail's letter.
     pub fn letter(&self) -> &'static str {
         let change = self.change.to_ascii_lowercase();
-        if change.contains("delete") {
-            "D"
-        } else if change.contains("add") || change.contains("undelete") {
+        // `undelete` contains `delete`; a restored file is an addition, not
+        // a removal, so additions are tested first.
+        if change.contains("add") || change.contains("undelete") {
             "A"
+        } else if change.contains("delete") {
+            "D"
         } else if change.contains("rename") {
             "R"
         } else {
@@ -1034,6 +1056,8 @@ pub struct AzurePull {
     pub auto_complete: bool,
     /// The commit the completion call has to name.
     pub last_merge_source: Option<String>,
+    /// The target commit the pull request's diff is based on.
+    pub last_merge_target: Option<String>,
     /// The signed-in user, for the reviewer vote.
     pub me: Option<String>,
 }
@@ -1327,8 +1351,67 @@ pub async fn pull_detail(
     })
 }
 
+/// The largest page Azure accepts for a pull request's iteration changes.
+const CHANGES_PAGE_TOP: u64 = 2000;
+/// A hard cap on paged reads, beside the repeated-cursor guard.
+const PULL_PAGE_LIMIT: usize = 100;
+
+/// One iteration-changes page URL: the first page asks for the largest page
+/// Azure accepts, later pages carry the server's `nextSkip`/`nextTop`.
+fn changes_page_url(base: &str, iteration: u64, skip: u64, top: u64) -> String {
+    format!("{base}/iterations/{iteration}/changes?api-version=7.1&$top={top}&$skip={skip}")
+}
+
+/// Appends one changes page and returns the next page's `($skip, $top)`.
+/// `nextSkip == 0` ends the list, and a repeated cursor (which a misbehaving
+/// server could answer) also ends it instead of looping forever.
+fn merge_changes_page(
+    files: &mut Vec<AzureFile>,
+    payload: &serde_json::Value,
+    seen_skips: &mut std::collections::HashSet<u64>,
+) -> Option<(u64, u64)> {
+    files.extend(parse_files(payload));
+    let next_skip = payload
+        .get("nextSkip")
+        .and_then(|skip| skip.as_u64())
+        .unwrap_or(0);
+    if next_skip == 0 || !seen_skips.insert(next_skip) {
+        return None;
+    }
+    let next_top = payload
+        .get("nextTop")
+        .and_then(|top| top.as_u64())
+        .filter(|top| *top > 0)
+        .unwrap_or(CHANGES_PAGE_TOP);
+    Some((next_skip, next_top))
+}
+
+/// One pull-request-commits page URL.
+fn commits_page_url(base: &str, continuation: Option<&str>) -> String {
+    match continuation {
+        Some(token) => format!(
+            "{base}?api-version=7.1&continuationToken={}",
+            escape_query(token)
+        ),
+        None => format!("{base}?api-version=7.1"),
+    }
+}
+
+/// Appends one commits page and returns the next continuation token, unless
+/// the page ended the list or repeated a token already followed.
+fn merge_commits_page(
+    commits: &mut Vec<AzureCommit>,
+    payload: &serde_json::Value,
+    token: Option<String>,
+    seen_tokens: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    commits.extend(parse_commits(payload));
+    let token = token.filter(|token| !token.trim().is_empty())?;
+    seen_tokens.insert(token.clone()).then_some(token)
+}
+
 /// The changed files: the newest iteration's changes, which is the whole
-/// branch's delta against the target.
+/// branch's delta against the target, across every server page.
 pub async fn pull_files(
     folder: &Path,
     pat: &str,
@@ -1351,13 +1434,26 @@ pub async fn pull_files(
         .iter()
         .filter_map(|entry| entry.get("id").and_then(|id| id.as_u64()))
         .max()?;
-    let changes_url = format!("{base}/iterations/{iteration}/changes?api-version=7.1");
-    let changes = client.get_json::<serde_json::Value>(&changes_url).await?;
-    Some(parse_files(&changes))
+    let mut files = Vec::new();
+    let mut seen_skips = std::collections::HashSet::new();
+    let mut skip = 0;
+    let mut top = CHANGES_PAGE_TOP;
+    for _ in 0..PULL_PAGE_LIMIT {
+        let url = changes_page_url(&base, iteration, skip, top);
+        let payload = client.get_json::<serde_json::Value>(&url).await?;
+        match merge_changes_page(&mut files, &payload, &mut seen_skips) {
+            Some((next_skip, next_top)) => {
+                skip = next_skip;
+                top = next_top;
+            }
+            None => break,
+        }
+    }
+    Some(files)
 }
 
 /// One commit's list: the pull request's commits, newest first as Azure keeps
-/// them.
+/// them, following the continuation token across pages.
 pub async fn pull_commits(
     folder: &Path,
     pat: &str,
@@ -1366,12 +1462,53 @@ pub async fn pull_commits(
 ) -> Option<Vec<AzureCommit>> {
     let remote = remote_for(folder, custom_base)?;
     let client = Client::new(pat);
-    let url = format!(
-        "{}/{}/_apis/git/repositories/{}/pullrequests/{number}/commits?api-version=7.1",
+    let base = format!(
+        "{}/{}/_apis/git/repositories/{}/pullrequests/{number}/commits",
         remote.base_url, remote.project, remote.repository
     );
-    let payload = client.get_json::<serde_json::Value>(&url).await?;
-    Some(parse_commits(&payload))
+    let mut commits = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut token: Option<String> = None;
+    for _ in 0..PULL_PAGE_LIMIT {
+        let url = commits_page_url(&base, token.as_deref());
+        let (payload, next_token) = client.get_json_with_continuation(&url).await?;
+        match merge_commits_page(&mut commits, &payload, next_token, &mut seen_tokens) {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    Some(commits)
+}
+
+/// One side of a pull request's diff: a commit SHA when the record carries
+/// the merge commits, the branch name as a fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffVersion {
+    kind: &'static str,
+    value: String,
+}
+
+fn commit_or_branch(commit: Option<&str>, branch: String) -> DiffVersion {
+    match commit.map(str::trim).filter(|commit| !commit.is_empty()) {
+        Some(commit) => DiffVersion {
+            kind: "commit",
+            value: commit.to_string(),
+        },
+        None => DiffVersion {
+            kind: "branch",
+            value: branch,
+        },
+    }
+}
+
+/// The two immutable versions a pull request's diff compares: the target
+/// commit first, the source commit second. Branch heads are only a fallback
+/// for a record that carries no merge commits.
+fn diff_versions(pull: &AzurePull) -> (DiffVersion, DiffVersion) {
+    (
+        commit_or_branch(pull.last_merge_source.as_deref(), pull.source_branch()),
+        commit_or_branch(pull.last_merge_target.as_deref(), pull.target_branch()),
+    )
 }
 
 /// One file's diff, built from the two versions Azure serves. Azure hands out
@@ -1386,17 +1523,18 @@ pub async fn pull_file_diff(
     // A pull request's diff reads target -> source: the base is the "before"
     // side and the head is the "after" side. Asking for the pair in PR order
     // would render every added line as a deletion.
-    let (source, target) = pull_refs(folder, pat, custom_base, number).await?;
+    let (source, target) = pull_diff_versions(folder, pat, custom_base, number).await?;
     let remote = remote_for(folder, custom_base)?;
     let client = Client::new(pat);
-    let items = |version: &str| {
+    let items = |version: &DiffVersion| {
         format!(
-            "{}/{}/_apis/git/repositories/{}/items?path={}&includeContent=true&api-version=7.1&versionDescriptor.versionType=branch&versionDescriptor.version={}",
+            "{}/{}/_apis/git/repositories/{}/items?path={}&includeContent=true&api-version=7.1&versionDescriptor.versionType={}&versionDescriptor.version={}",
             remote.base_url,
             remote.project,
             remote.repository,
             escape_query(path),
-            escape_query(version)
+            version.kind,
+            escape_query(&version.value)
         )
     };
     let before = client.get_json::<serde_json::Value>(&items(&target)).await;
@@ -1420,13 +1558,13 @@ pub async fn pull_file_diff(
     ))
 }
 
-/// The pull request's two branch names, for the item lookups.
-async fn pull_refs(
+/// The pull request's two immutable diff versions, for the item lookups.
+async fn pull_diff_versions(
     folder: &Path,
     pat: &str,
     custom_base: &str,
     number: u64,
-) -> Option<(String, String)> {
+) -> Option<(DiffVersion, DiffVersion)> {
     let remote = remote_for(folder, custom_base)?;
     let client = Client::new(pat);
     let url = format!(
@@ -1435,7 +1573,7 @@ async fn pull_refs(
     );
     let record = client.get_json::<serde_json::Value>(&url).await?;
     let pull = parse_pull(Some(&record))?;
-    Some((pull.source_branch(), pull.target_branch()))
+    Some(diff_versions(&pull))
 }
 
 /// One verb on the pull request. `remote` and `client` are the resolved
@@ -1661,6 +1799,10 @@ pub fn parse_pull(payload: Option<&serde_json::Value>) -> Option<AzurePull> {
         auto_complete: p.get("autoCompleteSetBy").is_some_and(|v| !v.is_null()),
         last_merge_source: p
             .pointer("/lastMergeSourceCommit/commitId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        last_merge_target: p
+            .pointer("/lastMergeTargetCommit/commitId")
             .and_then(|v| v.as_str())
             .map(str::to_string),
         me: None,
@@ -2335,6 +2477,41 @@ impl Client {
             return None;
         }
         response.json().await.ok()
+    }
+
+    /// A JSON answer with Azure's paging cursor: the continuation token rides
+    /// an `x-ms-continuationtoken` header (older payloads also echo it in the
+    /// body). Both are read before the body is consumed.
+    async fn get_json_with_continuation(
+        &self,
+        url: &str,
+    ) -> Option<(serde_json::Value, Option<String>)> {
+        let response = self.send_json(reqwest::Method::GET, url, None).await?;
+        if response.status().as_u16() == 401 {
+            tracing::warn!("azure devops: 401 — the PAT was rejected");
+            return None;
+        }
+        if !response.status().is_success() {
+            tracing::debug!("azure devops GET {url} -> {}", response.status());
+            return None;
+        }
+        let header = response
+            .headers()
+            .get("x-ms-continuationtoken")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        let value: serde_json::Value = response.json().await.ok()?;
+        let continuation = header.or_else(|| {
+            value
+                .get("continuationToken")
+                .and_then(|token| token.as_str())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+        });
+        Some((value, continuation))
     }
 
     async fn post_json<T: for<'de> Deserialize<'de>, B: serde::Serialize>(
@@ -3195,5 +3372,239 @@ mod create_tests {
             None,
             "the cap counts characters, not bytes"
         );
+    }
+}
+
+#[cfg(test)]
+mod pull_paging_tests {
+    use super::*;
+
+    fn remote() -> AzureRemote {
+        AzureRemote {
+            base_url: "https://dev.azure.com/o".into(),
+            project: "p".into(),
+            repository: "r".into(),
+        }
+    }
+
+    #[test]
+    fn pull_files_follows_next_skip_and_top() {
+        let base = "https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests/7";
+        assert_eq!(
+            changes_page_url(base, 3, 0, CHANGES_PAGE_TOP),
+            "https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests/7/iterations/3/changes?api-version=7.1&$top=2000&$skip=0"
+        );
+
+        let first = serde_json::json!({
+            "changeEntries": [{"item": {"path": "/src/a.rs"}, "changeType": "edit"}],
+            "nextSkip": 2000,
+            "nextTop": 500
+        });
+        let second = serde_json::json!({
+            "changeEntries": [{"item": {"path": "/src/b.rs"}, "changeType": "add"}]
+        });
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            merge_changes_page(&mut files, &first, &mut seen),
+            Some((2000, 500))
+        );
+        assert_eq!(merge_changes_page(&mut files, &second, &mut seen), None);
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/a.rs", "src/b.rs"]
+        );
+    }
+
+    #[test]
+    fn a_repeated_changes_cursor_ends_the_list() {
+        let page = serde_json::json!({"changeEntries": [], "nextSkip": 2000, "nextTop": 500});
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            merge_changes_page(&mut files, &page, &mut seen),
+            Some((2000, 500))
+        );
+        assert_eq!(merge_changes_page(&mut files, &page, &mut seen), None);
+    }
+
+    #[test]
+    fn pull_commits_follows_the_continuation_token() {
+        let base = "https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests/7/commits";
+        assert_eq!(
+            commits_page_url(base, None),
+            format!("{base}?api-version=7.1")
+        );
+        assert_eq!(
+            commits_page_url(base, Some("a b+c")),
+            format!("{base}?api-version=7.1&continuationToken=a%20b%2Bc")
+        );
+
+        let first = serde_json::json!({
+            "value": [{"commitId": "a1", "comment": "one"}],
+            "continuationToken": "next"
+        });
+        let second = serde_json::json!({
+            "value": [{"commitId": "b2", "comment": "two"}]
+        });
+        let mut commits = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            merge_commits_page(&mut commits, &first, Some("next".into()), &mut seen),
+            Some("next".into())
+        );
+        assert_eq!(
+            merge_commits_page(&mut commits, &second, None, &mut seen),
+            None
+        );
+        assert_eq!(commits.len(), 2);
+    }
+
+    #[test]
+    fn a_deleted_source_branch_still_diffs_the_pr_commits() {
+        let record = serde_json::json!({
+            "pullRequestId": 9,
+            "sourceRefName": "refs/heads/feat/gone",
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": {"commitId": "srcsha"},
+            "lastMergeTargetCommit": {"commitId": "tgtsha"}
+        });
+        let pull = parse_pull(Some(&record)).expect("a pull request");
+        let (source, target) = diff_versions(&pull);
+        assert_eq!(
+            source,
+            DiffVersion {
+                kind: "commit",
+                value: "srcsha".into()
+            }
+        );
+        assert_eq!(
+            target,
+            DiffVersion {
+                kind: "commit",
+                value: "tgtsha".into()
+            }
+        );
+
+        // a record with no merge commits falls back to branch names
+        let fallback = serde_json::json!({
+            "pullRequestId": 10,
+            "sourceRefName": "refs/heads/feat/x",
+            "targetRefName": "refs/heads/main"
+        });
+        let pull = parse_pull(Some(&fallback)).expect("a pull request");
+        let (source, target) = diff_versions(&pull);
+        assert_eq!(
+            source,
+            DiffVersion {
+                kind: "branch",
+                value: "feat/x".into()
+            }
+        );
+        assert_eq!(
+            target,
+            DiffVersion {
+                kind: "branch",
+                value: "main".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_undeleted_file_is_an_addition() {
+        let letter = |change: &str| {
+            AzureFile {
+                change: change.into(),
+                ..Default::default()
+            }
+            .letter()
+        };
+        assert_eq!(letter("undelete"), "A");
+        assert_eq!(letter("undelete, edit"), "A");
+        assert_eq!(letter("delete"), "D");
+        assert_eq!(letter("add"), "A");
+        assert_eq!(letter("rename, edit"), "R");
+    }
+
+    #[test]
+    fn work_items_read_their_created_date_and_comment_count() {
+        let payload = serde_json::json!({"value": [{
+            "id": 12,
+            "fields": {
+                "System.Title": "Fix the bridge",
+                "System.State": "Active",
+                "System.WorkItemType": "Bug",
+                "System.ChangedDate": "2026-11-02T10:00:00Z",
+                "System.CreatedDate": "2026-11-01T09:00:00Z",
+                "System.CommentCount": 3
+            }
+        }]});
+        let items = parse_work_items(&payload, &remote());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].number, 12);
+        assert_eq!(items[0].changed_at.as_deref(), Some("2026-11-02T10:00:00Z"));
+        assert_eq!(items[0].created_at.as_deref(), Some("2026-11-01T09:00:00Z"));
+        assert_eq!(items[0].comments, 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_closed_work_item_query_is_a_failed_call() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the stub");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if request.starts_with("GET ")
+                    && request.contains("/_apis/git/repositories/")
+                {
+                    ("200 OK", r#"{"id":"repo-id"}"#)
+                } else if request.contains("/_apis/wit/wiql") {
+                    ("500 Internal Server Error", r#"{"message":"boom"}"#)
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("scratch repo");
+        std::fs::create_dir_all(dir.path().join(".git")).expect("git dir");
+        std::fs::write(
+            dir.path().join(".git").join("config"),
+            format!(
+                "[remote \"origin\"]\n\turl = http://127.0.0.1:{port}/tfs/Collection/Proj/_git/repo\n"
+            ),
+        )
+        .expect("git config");
+
+        let result = closed_items(
+            dir.path(),
+            "pat",
+            &format!("http://127.0.0.1:{port}"),
+            false,
+        )
+        .await;
+        assert!(
+            result.is_none(),
+            "a failed closed work-item query must be None, not an empty success"
+        );
+        server.abort();
     }
 }

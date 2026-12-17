@@ -10,7 +10,7 @@
 //! for one commit's files. Every verb is a `gh pr` subcommand, so the app never
 //! speaks GraphQL itself.
 
-use crate::process::{self, ProcessRunOptions};
+use crate::process::{self, OutputWindow, ProcessRunOptions};
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,6 +22,11 @@ const ITEM_LIMIT: usize = 50;
 
 /// How much of a failed run's log the detail keeps.
 const RUN_LOG_CAP: usize = 8000;
+
+/// Memory cap for one non-log `gh` answer (JSON, list, diff, metadata). A
+/// larger payload is cut off and treated as a failed/missing call — a half
+/// JSON document or patch is never parsed into rows.
+const GH_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
 const PR_FIELDS: &str = "number,title,url,author,labels,isDraft,headRefName,baseRefName,\
                          reviewDecision,updatedAt,createdAt,state";
@@ -377,6 +382,8 @@ impl GitHubPull {
             && !self.has_conflicts()
             // the repository wants a review before anything merges
             && self.review_decision.as_deref() != Some("REVIEW_REQUIRED")
+            // an outstanding change request blocks the merge as well
+            && self.changes_requested() == 0
             && self.count_checks(CheckState::Failed) == 0
             && self.count_checks(CheckState::Running) == 0
     }
@@ -412,17 +419,30 @@ pub struct GitHubRepoDetails {
 }
 
 async fn run_gh(gh_exe: &str, folder: &Path, args: &[&str]) -> Option<String> {
-    run_gh_checked(gh_exe, folder, args).await.ok()
+    let result = run_gh_bounded(gh_exe, folder, args, GH_OUTPUT_CAP, OutputWindow::Head)
+        .await
+        .ok()?;
+    is_complete(&result).then_some(result.stdout)
 }
 
-/// As [`run_gh`], with gh's own words on a failure.
-async fn run_gh_checked(gh_exe: &str, folder: &Path, args: &[&str]) -> Result<String, String> {
+/// One `gh` call whose stdout is capped at `cap` bytes, kept from the head
+/// (JSON/list/diff; the cap stops the child) or the tail (run logs; the pipe
+/// keeps draining and only the end is retained).
+async fn run_gh_bounded(
+    gh_exe: &str,
+    folder: &Path,
+    args: &[&str],
+    cap: usize,
+    window: OutputWindow,
+) -> Result<process::ProcessRunResult, String> {
     let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let result = process::run(ProcessRunOptions {
+    process::run(ProcessRunOptions {
         file_name: gh_exe,
         args: &argv,
         working_dir: Some(folder),
         timeout: Some(GH_TIMEOUT),
+        max_output_bytes: Some(cap),
+        output_window: window,
         environment: vec![
             ("GIT_TERMINAL_PROMPT".into(), "0".into()),
             ("GH_PROMPT".into(), "disabled".into()),
@@ -430,12 +450,80 @@ async fn run_gh_checked(gh_exe: &str, folder: &Path, args: &[&str]) -> Result<St
         ..Default::default()
     })
     .await
-    .map_err(|err| err.to_string())?;
-    if result.succeeded() {
+    .map_err(|err| err.to_string())
+}
+
+/// Whether a child ran to completion with its whole stdout captured. A
+/// truncated answer (head cap reached) is not whole.
+fn is_complete(result: &process::ProcessRunResult) -> bool {
+    result.succeeded() && !result.truncated
+}
+
+/// As [`run_gh`], with gh's own words on a failure. Timeouts, cancels and
+/// cap-truncated payloads name their reason instead of returning nothing.
+async fn run_gh_checked(gh_exe: &str, folder: &Path, args: &[&str]) -> Result<String, String> {
+    let result = run_gh_bounded(gh_exe, folder, args, GH_OUTPUT_CAP, OutputWindow::Head).await?;
+    if is_complete(&result) {
         Ok(result.stdout)
     } else {
-        Err(result.stderr.trim().to_string())
+        Err(gh_failure(&result, GH_OUTPUT_CAP))
     }
+}
+
+/// The error text for a failed/cut `gh` call: gh's own stderr when it said
+/// something, otherwise (or additionally) the distinct stop reason.
+fn gh_failure(result: &process::ProcessRunResult, cap: usize) -> String {
+    let detail = result.stderr.trim();
+    let reason = if result.timed_out {
+        "gh timed out".to_string()
+    } else if result.cancelled {
+        "gh was cancelled".to_string()
+    } else if result.truncated {
+        format!("gh output exceeded the {cap}-byte limit")
+    } else if detail.is_empty() {
+        return "gh failed with no error output".to_string();
+    } else {
+        return detail.to_string();
+    };
+    if detail.is_empty() {
+        reason
+    } else {
+        format!("{reason}: {detail}")
+    }
+}
+
+/// A run log read with a tail cap: the child drains to completion and only
+/// the last `cap` bytes stay in memory.
+async fn run_gh_tail(
+    gh_exe: &str,
+    folder: &Path,
+    args: &[&str],
+    cap: usize,
+) -> Option<process::ProcessRunResult> {
+    run_gh_bounded(gh_exe, folder, args, cap, OutputWindow::Tail)
+        .await
+        .ok()
+}
+
+/// Turns a tail-capped log into the excerpt the detail keeps. When the cap
+/// dropped earlier bytes, the first retained line may be partial: drop
+/// through its newline so the excerpt starts on a whole line, matching
+/// `activity::log_tail` on the whole log. `run_gh_tail` keeps one extra
+/// leading byte so a cut that already sits on a line start is recognized and
+/// does not lose that first complete line.
+fn run_log(result: &process::ProcessRunResult) -> String {
+    if result.truncated && result.stdout.starts_with('\n') {
+        return crate::activity::log_tail(&result.stdout[1..], RUN_LOG_CAP);
+    }
+    let text = if result.truncated {
+        match result.stdout.find('\n') {
+            Some(offset) => &result.stdout[offset + 1..],
+            None => result.stdout.as_str(),
+        }
+    } else {
+        result.stdout.as_str()
+    };
+    crate::activity::log_tail(text, RUN_LOG_CAP)
 }
 
 /// One repo's full GitHub probe. A missing gh binary returns an unavailable
@@ -633,7 +721,9 @@ pub async fn run_detail(
     let (view, log) = if with_log {
         let (view, log) = tokio::join!(
             run_gh(gh_exe, folder, &view_args),
-            run_gh(gh_exe, folder, &log_args)
+            // one extra byte before the kept tail tells run_log whether the
+            // cut already sits on a line start
+            run_gh_tail(gh_exe, folder, &log_args, RUN_LOG_CAP + 1)
         );
         (view, log)
     } else {
@@ -651,7 +741,8 @@ pub async fn run_detail(
         )),
         stages: parse_jobs(&value),
         log: log
-            .map(|text| crate::activity::log_tail(&text, RUN_LOG_CAP))
+            .filter(|result| result.succeeded())
+            .map(|result| run_log(&result))
             .unwrap_or_default(),
     })
 }
@@ -1100,6 +1191,7 @@ pub fn split_unified_diff(text: &str) -> Vec<GitHubFilePatch> {
     let mut files: Vec<GitHubFilePatch> = Vec::new();
     let mut current: Option<GitHubFilePatch> = None;
     let mut body = String::new();
+    let mut in_hunk = false;
 
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -1114,6 +1206,7 @@ pub fn split_unified_diff(text: &str) -> Vec<GitHubFilePatch> {
                 status: "M".into(),
                 ..Default::default()
             });
+            in_hunk = false;
             continue;
         }
         let Some(file) = current.as_mut() else {
@@ -1127,8 +1220,18 @@ pub fn split_unified_diff(text: &str) -> Vec<GitHubFilePatch> {
         } else if line.starts_with("rename from") || line.starts_with("copy from") {
             file.status = "R".into();
         }
-        // the `+++`/`---` header pair is not a changed line
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if line.starts_with("@@") {
+            in_hunk = true;
+        }
+        if in_hunk {
+            // Inside a hunk every `+`/`-` is a changed line, even when the
+            // content itself starts with `++` or `--`.
+            if line.starts_with('+') {
+                file.additions += 1;
+            } else if line.starts_with('-') {
+                file.deletions += 1;
+            }
+        } else if line.starts_with('+') && !line.starts_with("+++") {
             file.additions += 1;
         } else if line.starts_with('-') && !line.starts_with("---") {
             file.deletions += 1;
@@ -1143,26 +1246,135 @@ pub fn split_unified_diff(text: &str) -> Vec<GitHubFilePatch> {
     files
 }
 
-/// `a/src/foo.rs b/src/foo.rs` → `src/foo.rs`. A quoted header (a path with a
-/// space in it) is unquoted; a rename's two paths resolve to the new one.
+/// `a/src/foo.rs b/src/foo.rs` → `src/foo.rs`. A quoted header carries git's
+/// C-style escapes and must be decoded; a rename's two paths resolve to the
+/// new one.
 fn header_path(rest: &str) -> String {
     let rest = rest.trim();
-    if !rest.starts_with('"')
-        && let Some((_, right)) = rest.rsplit_once(" b/")
+    // Quoted headers: git quotes both sides when either path needs it, e.g.
+    // `"a/caf\303\251.txt" "b/caf\303\251.txt"`.
+    if rest.starts_with('"')
+        && let Some((first, remainder)) = quoted_header_path(rest)
     {
-        return right.to_string();
+        let second = remainder.trim_start();
+        if second.starts_with('"') {
+            if let Some((second, _)) = quoted_header_path(second) {
+                return second
+                    .strip_prefix("b/")
+                    .map(str::to_string)
+                    .unwrap_or(second);
+            }
+        }
+        if let Some(second) = second.strip_prefix("b/") {
+            return second.to_string();
+        }
+        return first
+            .strip_prefix("a/")
+            .map(str::to_string)
+            .unwrap_or(first);
     }
-    // "a/path with a space" "b/path with a space"
-    let quoted: Vec<&str> = rest
-        .split('"')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    if let Some(last) = quoted.last() {
-        return last.strip_prefix("b/").unwrap_or(last).to_string();
+    if let Some((_, right)) = rest.rsplit_once(" b/") {
+        return right.to_string();
     }
     let left = rest.split_whitespace().next().unwrap_or_default();
     left.strip_prefix("a/").unwrap_or(left).to_string()
+}
+
+/// One quoted token at the start of `input`, decoded, and the text after its
+/// closing quote.
+fn quoted_header_path(input: &str) -> Option<(String, &str)> {
+    let after = input.strip_prefix('"')?;
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                return Some((decode_git_quoted(&after[..i]), &after[i + 1..]));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// git's C-style quoted form back to bytes (`\303\251` → `é`). Git quotes
+/// non-ASCII and control characters one byte at a time.
+fn decode_git_quoted(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte != b'\\' {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&escaped) = bytes.get(i) else {
+            break;
+        };
+        match escaped {
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < 3 {
+                    let Some(&digit) = bytes.get(i) else {
+                        break;
+                    };
+                    if !(b'0'..=b'7').contains(&digit) {
+                        break;
+                    }
+                    value = value * 8 + u32::from(digit - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                out.push((value & 0xff) as u8);
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The rollup mixes two shapes: `CheckRun` (name, status, conclusion) and
@@ -1290,6 +1502,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_standing_change_request_blocks_the_merge() {
+        let mut pull = parse_pull(PULL).expect("a pull request");
+        pull.reviews = vec![GitHubReview {
+            author: "aykut".into(),
+            state: "CHANGES_REQUESTED".into(),
+        }];
+        assert_eq!(pull.changes_requested(), 1);
+        assert!(
+            !pull.ready_to_merge(),
+            "a requested change is not a mergeable state"
+        );
+    }
+
     /// gh answers `null`, not an empty value, for what a repo doesn't have.
     #[test]
     fn repo_details_tolerate_absent_fields() {
@@ -1405,6 +1631,32 @@ mod tests {
         assert_eq!((files[0].additions, files[0].deletions), (0, 1));
         assert_eq!(files[1].path, "new.rs");
         assert_eq!(files[1].status, "R");
+    }
+
+    #[test]
+    fn content_starting_with_plus_or_minus_still_counts_as_a_changed_line() {
+        let diff = "diff --git a/cpp.rs b/cpp.rs\n\
+                    --- a/cpp.rs\n\
+                    +++ b/cpp.rs\n\
+                    @@ -1,2 +1,2 @@\n\
+                    --- old comment\n\
+                    +++i;\n\
+                     keep\n";
+        let files = split_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "cpp.rs");
+        assert_eq!(files[0].additions, 1);
+        assert_eq!(files[0].deletions, 1);
+    }
+
+    #[test]
+    fn a_quoted_header_path_is_decoded() {
+        assert_eq!(
+            header_path(r#""a/caf\303\251.txt" "b/caf\303\251.txt""#),
+            "café.txt"
+        );
+        assert_eq!(header_path(r#""a/old name" "b/new name""#), "new name");
+        assert_eq!(header_path("a/src/foo.rs b/src/foo.rs"), "src/foo.rs");
     }
 
     const RUNS: &str = r#"[
@@ -1687,5 +1939,198 @@ mod tests {
             ..pull
         };
         assert!(!blocked.ready_to_merge());
+    }
+
+    fn stopped(
+        exit_code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+        timed_out: bool,
+        cancelled: bool,
+        truncated: bool,
+    ) -> process::ProcessRunResult {
+        process::ProcessRunResult {
+            exit_code,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            timed_out,
+            cancelled,
+            truncated,
+            incomplete: false,
+        }
+    }
+
+    /// A cut payload is never a complete answer: callers treat it as missing
+    /// data (failed call) instead of parsing half a JSON document or patch.
+    #[test]
+    fn a_truncated_payload_is_not_a_complete_answer() {
+        assert!(is_complete(&stopped(
+            Some(0),
+            "[]",
+            "",
+            false,
+            false,
+            false
+        )));
+        assert!(
+            !is_complete(&stopped(Some(0), "[", "", false, false, true)),
+            "a head-capped stdout is not whole even if the exit looks clean"
+        );
+        assert!(!is_complete(&stopped(
+            Some(1),
+            "",
+            "fatal: nope",
+            false,
+            false,
+            false
+        )));
+        assert!(!is_complete(&stopped(None, "", "", true, false, false)));
+        assert!(!is_complete(&stopped(None, "", "", false, true, false)));
+    }
+
+    #[test]
+    fn a_failed_gh_call_names_its_reason_and_keeps_ghs_words() {
+        assert_eq!(
+            gh_failure(
+                &stopped(
+                    Some(1),
+                    "",
+                    "GraphQL: Resource not accessible",
+                    false,
+                    false,
+                    false
+                ),
+                GH_OUTPUT_CAP
+            ),
+            "GraphQL: Resource not accessible",
+            "an ordinary failure keeps gh's own message"
+        );
+        let cut = gh_failure(&stopped(Some(0), "", "", false, false, true), GH_OUTPUT_CAP);
+        assert!(cut.contains("exceeded the"), "{cut}");
+        assert!(cut.contains(&GH_OUTPUT_CAP.to_string()), "{cut}");
+        assert_eq!(
+            gh_failure(
+                &stopped(None, "", "fatal: could not read", true, false, false),
+                GH_OUTPUT_CAP
+            ),
+            "gh timed out: fatal: could not read"
+        );
+        assert_eq!(
+            gh_failure(&stopped(None, "", "", false, true, false), GH_OUTPUT_CAP),
+            "gh was cancelled"
+        );
+        assert_eq!(
+            gh_failure(
+                &stopped(Some(2), "", "", false, false, false),
+                GH_OUTPUT_CAP
+            ),
+            "gh failed with no error output"
+        );
+    }
+
+    /// The process keeps only the last RUN_LOG_CAP bytes of a run log; the
+    /// excerpt still starts on a whole line, exactly as trimming the whole
+    /// log did.
+    #[test]
+    fn a_tail_capped_log_still_cuts_on_a_whole_line() {
+        let full = format!(
+            "{}\n{}\nlast line\n",
+            "a".repeat(RUN_LOG_CAP / 2),
+            "b".repeat(RUN_LOG_CAP)
+        );
+        let expected = crate::activity::log_tail(&full, RUN_LOG_CAP);
+        let kept = full[full.len() - (RUN_LOG_CAP + 1)..].to_string();
+        let capped = stopped(Some(0), &kept, "", false, false, true);
+        assert_eq!(run_log(&capped), expected);
+        assert!(run_log(&capped).ends_with("last line\n"));
+        assert!(run_log(&capped).len() <= RUN_LOG_CAP);
+
+        // a cut exactly on a line start keeps that complete first line
+        let tail = format!("first kept\n{}end\n", "c".repeat(RUN_LOG_CAP - 15));
+        let full = format!("dropped prefix\n{tail}");
+        let kept = full[full.len() - (RUN_LOG_CAP + 1)..].to_string();
+        assert!(kept.starts_with('\n'));
+        let capped = stopped(Some(0), &kept, "", false, false, true);
+        assert_eq!(run_log(&capped), tail);
+        assert_eq!(
+            run_log(&capped),
+            crate::activity::log_tail(&full, RUN_LOG_CAP)
+        );
+        assert!(run_log(&capped).starts_with("first kept\n"));
+
+        // an untruncated log is kept whole
+        let whole = stopped(Some(0), "line one\nline two\n", "", false, false, false);
+        assert_eq!(run_log(&whole), "line one\nline two\n");
+    }
+
+    #[cfg(unix)]
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ws-github-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Head-capped stdout is cut at the cap and marked truncated; a caller
+    /// reading JSON/list/diff rejects that answer instead of parsing a piece.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_head_capped_payload_is_truncated_and_not_an_answer() {
+        let dir = scratch_dir("head-cap");
+        let script = "i=0; while [ $i -lt 100 ]; do printf '0123456789'; i=$((i+1)); done";
+        let args = ["-c", script];
+        let result = run_gh_bounded("sh", &dir, &args, 32, OutputWindow::Head)
+            .await
+            .expect("spawn sh");
+        assert!(result.truncated);
+        assert_eq!(result.stdout.len(), 32);
+        assert!(!is_complete(&result), "a cut payload is missing data");
+
+        let ok_args = ["-c", "printf '[]'"];
+        let ok = run_gh_bounded("sh", &dir, &ok_args, 32, OutputWindow::Head)
+            .await
+            .expect("spawn sh");
+        assert!(is_complete(&ok));
+        assert_eq!(ok.stdout, "[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The run detail's failed-log call keeps the *tail* of a log larger than
+    /// RUN_LOG_CAP without materializing the whole output, and the excerpt
+    /// matches trimming the whole log.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_detail_keeps_only_the_log_tail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("log-tail");
+        let log_file = dir.join("full-log.txt");
+        let mut full = String::new();
+        for i in 0..2000 {
+            full.push_str(&format!("log line {i:04}\n"));
+        }
+        assert!(full.len() > RUN_LOG_CAP * 2);
+        std::fs::write(&log_file, &full).unwrap();
+
+        let gh = dir.join("gh");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *--log-failed*) cat '{}' ;;\n  *) printf '%s\\n' '{{\"databaseId\":1,\"status\":\"completed\",\"conclusion\":\"failure\",\"jobs\":[]}}' ;;\nesac\n",
+            log_file.display()
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let detail = run_detail(&dir, &gh.to_string_lossy(), 1, true)
+            .await
+            .expect("a run detail");
+        let expected = crate::activity::log_tail(&full, RUN_LOG_CAP);
+        assert_eq!(detail.log, expected);
+        assert!(detail.log.len() <= RUN_LOG_CAP);
+        assert!(detail.log.contains("log line 1999"), "the end is kept");
+        assert!(
+            !detail.log.contains("log line 0000"),
+            "the head was dropped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

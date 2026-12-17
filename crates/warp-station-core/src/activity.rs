@@ -153,8 +153,8 @@ impl ActivityItem {
             is_draft: item.is_draft,
             review_decision: None,
             updated_at: item.changed_at.clone(),
-            created_at: None,
-            comments: 0,
+            created_at: item.created_at.clone(),
+            comments: item.comments,
             head_ref: item.source_ref_name.as_deref().map(short_ref),
             base_ref: item.target_ref_name.as_deref().map(short_ref),
             work_item_type: item.work_item_type.clone(),
@@ -240,6 +240,8 @@ impl ActivityItem {
             work_item_type: self.work_item_type.clone(),
             assigned_to: self.assigned_to.clone(),
             changed_at: self.updated_at.clone(),
+            created_at: self.created_at.clone(),
+            comments: self.comments,
         }
     }
 
@@ -312,14 +314,51 @@ impl IssueSort {
     }
 
     /// Both platforms answer RFC 3339 timestamps, so they sort as text. A work
-    /// item that carries no update time sorts last on `Updated`.
+    /// item that carries no time sorts last whichever direction it is asked
+    /// for: a missing date is not evidence of being the oldest.
     pub fn sort(self, items: &mut [ActivityItem]) {
         match self {
-            Self::Updated => items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
-            Self::Newest => items.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
-            Self::Oldest => items.sort_by(|a, b| a.created_at.cmp(&b.created_at)),
+            Self::Updated => {
+                items.sort_by(|a, b| compare_issue_time(&a.updated_at, &b.updated_at, true))
+            }
+            Self::Newest => {
+                items.sort_by(|a, b| compare_issue_time(&a.created_at, &b.created_at, true))
+            }
+            Self::Oldest => {
+                items.sort_by(|a, b| compare_issue_time(&a.created_at, &b.created_at, false))
+            }
             Self::Comments => items.sort_by_key(|item| std::cmp::Reverse(item.comments)),
         }
+    }
+}
+
+/// One RFC 3339 timestamp as an instant, with its fractional second kept so
+/// platforms that answer different precisions still order correctly.
+fn issue_time_key(value: &Option<String>) -> Option<(i64, u32)> {
+    value
+        .as_deref()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| (at.timestamp(), at.timestamp_subsec_nanos()))
+}
+
+/// Orders two timestamps, putting a missing/unreadable one last in either
+/// direction.
+fn compare_issue_time(
+    a: &Option<String>,
+    b: &Option<String>,
+    newest_first: bool,
+) -> std::cmp::Ordering {
+    match (issue_time_key(a), issue_time_key(b)) {
+        (Some(left), Some(right)) => {
+            if newest_first {
+                right.cmp(&left)
+            } else {
+                left.cmp(&right)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
     }
 }
 
@@ -671,9 +710,16 @@ pub fn log_tail(text: &str, cap: usize) -> String {
     // a log cut can land inside a multi-byte character (→, ✓); step back to
     // the character's first byte before slicing
     let start = text.floor_char_boundary(text.len() - cap);
-    let start = text[start..]
-        .find('\n')
-        .map_or(start, |offset| start + offset + 1);
+    // The cut is already at a line start when the byte before it is a
+    // newline: keep that whole first line. Only a cut inside a line drops
+    // through the partial remainder.
+    let start = if start > 0 && !text[..start].ends_with('\n') {
+        text[start..]
+            .find('\n')
+            .map_or(start, |offset| start + offset + 1)
+    } else {
+        start
+    };
     text[start..].to_string()
 }
 
@@ -877,6 +923,22 @@ mod tests {
         assert_eq!(log_tail(&text, cap), "last line\n");
     }
 
+    #[test]
+    fn a_log_tail_already_at_a_line_start_keeps_that_complete_line() {
+        let text = "one\ntwo\nthree\nfour\n";
+        let tail = "two\nthree\nfour\n";
+        let cap = tail.len();
+        assert_eq!(text.len() - cap, "one\n".len(), "the cut is a line start");
+        assert_eq!(log_tail(text, cap), tail);
+
+        // the same boundary after a multi-byte line
+        let text = "ö\nfirst\nlast\n";
+        let tail = "first\nlast\n";
+        let cap = tail.len();
+        assert_eq!(text.len() - cap, "ö\n".len(), "the cut is a line start");
+        assert_eq!(log_tail(text, cap), tail);
+    }
+
     fn github_row(number: u64, pull: bool) -> crate::github::GitHubItem {
         crate::github::GitHubItem {
             number,
@@ -914,6 +976,8 @@ mod tests {
             work_item_type: (!pull).then(|| "Bug".to_string()),
             assigned_to: (!pull).then(|| "engin".to_string()),
             changed_at: Some("2026-11-02T10:00:00Z".into()),
+            created_at: Some("2026-11-01T09:00:00Z".into()),
+            comments: if pull { 0 } else { 3 },
         }
     }
 
@@ -1031,6 +1095,43 @@ mod tests {
             assert_eq!(IssueSort::from_key(Some(sort.key())), sort);
         }
         assert_eq!(IssueSort::from_key(None), IssueSort::Updated);
+    }
+
+    #[test]
+    fn issue_sorts_compare_instants_and_put_missing_dates_last() {
+        let mut github = row(1, "2026-11-01T10:00:00Z", 0);
+        github.updated_at = Some("2026-11-01T10:00:00Z".into());
+        github.created_at = Some("2026-11-01T10:00:00Z".into());
+        let mut fractional = row(2, "2026-11-01T10:00:00.500Z", 0);
+        fractional.updated_at = Some("2026-11-01T10:00:00.500Z".into());
+        fractional.created_at = Some("2026-11-01T10:00:00.500Z".into());
+        let mut offset = row(3, "2026-11-01T12:00:00+03:00", 0);
+        offset.updated_at = Some("2026-11-01T12:00:00+03:00".into());
+        offset.created_at = Some("2026-11-01T12:00:00+03:00".into());
+        let missing = ActivityItem {
+            number: 4,
+            title: "no dates".into(),
+            ..Default::default()
+        };
+        let mut items = vec![missing, offset, github, fractional];
+
+        IssueSort::Updated.sort(&mut items);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [2, 1, 3, 4],
+            "fraction and offset aware, missing last"
+        );
+        IssueSort::Newest.sort(&mut items);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [2, 1, 3, 4]
+        );
+        IssueSort::Oldest.sort(&mut items);
+        assert_eq!(
+            items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            [3, 1, 2, 4],
+            "oldest first, and a missing date is not evidence of being oldest"
+        );
     }
 
     #[test]

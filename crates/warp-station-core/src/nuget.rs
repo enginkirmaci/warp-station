@@ -47,8 +47,11 @@ pub struct NugetService {
 
 struct State {
     watching: bool,
+    /// Identifies the current watch slot; a replaced run may not release the
+    /// slot that replaced it.
+    generation: u64,
     /// Stop arrived before the watch loop installed its channel.
-    stop_requested: bool,
+    stop_requested: Option<u64>,
     count: u32,
     last_change: Option<std::time::Instant>,
     folder: Option<String>,
@@ -65,7 +68,8 @@ impl NugetService {
             events,
             state: Mutex::new(State {
                 watching: false,
-                stop_requested: false,
+                generation: 0,
+                stop_requested: None,
                 count: 0,
                 last_change: None,
                 folder: None,
@@ -81,15 +85,17 @@ impl NugetService {
     /// Reserves the watch slot synchronously and spawns the loop, so a second
     /// start racing the first is a no-op.
     pub fn start(self: &Arc<Self>, config: NugetConfig) {
-        {
+        let generation = {
             let mut state = self.state.lock().unwrap();
             if state.watching {
                 return;
             }
             state.watching = true;
-        }
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
         let this = self.clone();
-        tokio::spawn(async move { this.run(config).await });
+        tokio::spawn(async move { this.run(config, generation).await });
     }
 
     /// No-op when not watching; the "⏹ Stopped watching." line is logged here
@@ -100,8 +106,9 @@ impl NugetService {
             return;
         }
         state.watching = false;
+        let generation = state.generation;
         let sender = state.stop.take();
-        state.stop_requested = sender.is_none();
+        state.stop_requested = sender.is_none().then_some(generation);
         drop(state);
         if let Some(sender) = sender {
             let _ = sender.send_blocking(());
@@ -139,20 +146,23 @@ impl NugetService {
 
     /// Watch-slot release for the setup-failure paths (disabled in settings,
     /// invalid folder): silent, no error surface.
-    fn release(&self) {
+    fn release(&self, generation: u64) {
         {
             let mut state = self.state.lock().unwrap();
+            if state.generation != generation {
+                return;
+            }
             state.watching = false;
             state.stop = None;
-            state.stop_requested = false;
+            state.stop_requested = None;
         }
         self.emit();
     }
 
-    async fn run(self: Arc<Self>, config: NugetConfig) {
+    async fn run(self: Arc<Self>, config: NugetConfig, generation: u64) {
         if !config.enable {
             self.push_log("✗ NuGet is disabled in settings (EnableNuget).");
-            self.release();
+            self.release(generation);
             return;
         }
         let Some(folder) = config
@@ -161,7 +171,7 @@ impl NugetService {
             .filter(|f| !f.trim().is_empty() && Path::new(f).is_dir())
         else {
             self.push_log("✗ Watch folder path is invalid or not set in settings.");
-            self.release();
+            self.release(generation);
             return;
         };
 
@@ -170,14 +180,20 @@ impl NugetService {
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
         {
             let mut state = self.state.lock().unwrap();
-            if state.stop_requested {
+            if state.generation != generation {
+                // a newer watch replaced this one while it was setting up
+                return;
+            }
+            if state.stop_requested == Some(generation) {
                 // stop() ran while we were setting up
-                state.stop_requested = false;
+                state.stop_requested = None;
                 state.watching = false;
                 drop(state);
                 self.emit();
                 return;
             }
+            state.stop_requested = None;
+            state.watching = true;
             state.folder = Some(folder.clone());
             state.copy_folder = copy_folder;
             state.global_packages = global_packages.map(PathBuf::from);
@@ -206,7 +222,10 @@ impl NugetService {
                     let new_packages: Vec<PathBuf> = current.difference(&known).cloned().collect();
                     known = current;
                     for package in new_packages {
-                        if !self.process_package(&package, &config, &stop_rx).await {
+                        if !self
+                            .process_package(&package, &config, &stop_rx, generation)
+                            .await
+                        {
                             running = false;
                             break;
                         }
@@ -215,7 +234,7 @@ impl NugetService {
                 _ = stop_rx.recv() => running = false,
             }
         }
-        self.release();
+        self.release(generation);
     }
 
     /// One discovered .nupkg: clear its global cache entry, advance the
@@ -226,6 +245,7 @@ impl NugetService {
         path: &Path,
         config: &NugetConfig,
         stop_rx: &async_channel::Receiver<()>,
+        generation: u64,
     ) -> bool {
         enum Flow {
             Done,
@@ -320,7 +340,7 @@ impl NugetService {
                 true
             }
             Ok(Flow::Cancelled) => {
-                self.release();
+                self.release(generation);
                 false
             }
             Err(err) => {
@@ -637,5 +657,75 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(stopped, "stop never settled: {:?}", latest.activity);
+    }
+
+    /// Changing the folder restarts the watch; the replaced run's exit must
+    /// not clear the new run's `watching`/stop state.
+    #[tokio::test]
+    async fn changing_the_folder_keeps_the_new_watch_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let first = first.to_string_lossy().to_string();
+        let second = second.to_string_lossy().to_string();
+
+        let (events, receiver) = async_channel::unbounded();
+        let service = Arc::new(NugetService::new(events));
+        service.start(NugetConfig {
+            enable: true,
+            watch_folder: Some(first.clone()),
+            filter: "*.nupkg".into(),
+            copy_delay: Duration::from_millis(10),
+            count_window: Duration::from_secs(60),
+        });
+
+        let mut latest = NugetSnapshot::default();
+        let mut started = false;
+        for _ in 0..100 {
+            while let Ok(snapshot) = receiver.try_recv() {
+                started |= snapshot
+                    .activity
+                    .iter()
+                    .any(|line| line.starts_with("▶ Watching") && line.contains(&first));
+                latest = snapshot;
+            }
+            if started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(started, "first watch never started");
+
+        service.set_folder(second.clone());
+        let mut restarted = false;
+        for _ in 0..100 {
+            while let Ok(snapshot) = receiver.try_recv() {
+                restarted |= snapshot
+                    .activity
+                    .iter()
+                    .any(|line| line.starts_with("▶ Watching") && line.contains(&second));
+                latest = snapshot;
+            }
+            if restarted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(restarted, "new watch never started: {:?}", latest.activity);
+
+        // let the replaced run's exit/release settle
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while let Ok(snapshot) = receiver.try_recv() {
+            latest = snapshot;
+        }
+        assert!(
+            latest.watching,
+            "the replaced run cleared the new slot: {:?}",
+            latest.activity
+        );
+        assert_eq!(latest.watch_folder.as_deref(), Some(second.as_str()));
+        service.stop();
     }
 }

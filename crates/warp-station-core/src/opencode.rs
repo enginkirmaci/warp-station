@@ -183,30 +183,65 @@ fn load_template(id: &str) -> String {
     tpl.default.to_string()
 }
 
+/// Fills the template in one pass. A value that itself contains another
+/// placeholder (a diff containing `{context}`, say) stays literal because
+/// inserted text is never rescanned.
+fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next = values
+            .iter()
+            .filter_map(|(placeholder, value)| {
+                rest.find(placeholder)
+                    .map(|position| (position, *placeholder, *value))
+            })
+            .min_by_key(|(position, _, _)| *position);
+        match next {
+            Some((position, placeholder, value)) => {
+                out.push_str(&rest[..position]);
+                out.push_str(value);
+                rest = &rest[position + placeholder.len()..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The commit-message wand's filled prompt (Conventional Commits generator).
 pub fn commit_message_prompt(file_list: &str, diff: &str, context: &str) -> String {
-    load_template("commit-message")
-        .replace("{file_list}", file_list)
-        .replace("{diff}", diff)
-        .replace("{context}", context)
-        + NO_TOOLS_SUFFIX
+    fill_placeholders(
+        &load_template("commit-message"),
+        &[
+            ("{file_list}", file_list),
+            ("{diff}", diff),
+            ("{context}", context),
+        ],
+    ) + NO_TOOLS_SUFFIX
 }
 
 /// The README wand's filled prompt.
 pub fn readme_prompt(repo_name: &str, file_tree: &str, context: &str) -> String {
-    load_template("readme")
-        .replace("{repo_name}", repo_name)
-        .replace("{file_tree}", file_tree)
-        .replace("{context}", context)
-        + NO_TOOLS_SUFFIX
+    fill_placeholders(
+        &load_template("readme"),
+        &[
+            ("{repo_name}", repo_name),
+            ("{file_tree}", file_tree),
+            ("{context}", context),
+        ],
+    ) + NO_TOOLS_SUFFIX
 }
 
 /// The daily-summary wand's filled prompt.
 pub fn daily_summary_prompt(date_label: &str, repositories_block: &str) -> String {
-    load_template("daily-summary-all")
-        .replace("{date}", date_label)
-        .replace("{repos}", repositories_block)
-        + NO_TOOLS_SUFFIX
+    fill_placeholders(
+        &load_template("daily-summary-all"),
+        &[("{date}", date_label), ("{repos}", repositories_block)],
+    ) + NO_TOOLS_SUFFIX
 }
 
 /// The README prompt's file tree: a recursive listing capped at
@@ -582,6 +617,18 @@ mod tests {
         assert!(prompt.contains("Changed files: a.cs"));
         assert!(prompt.contains("@@ -1 +1 @@"));
         assert!(prompt.contains("tone: stuff"));
+        // a placeholder-looking token in the data stays literal
+        let injected =
+            commit_message_prompt("a.cs", "let template = \"{context}\";", "tone: stuff");
+        assert!(
+            injected.contains("let template = \"{context}\";"),
+            "the diff must not be rewritten by a later replacement"
+        );
+        assert_eq!(
+            injected.matches("tone: stuff").count(),
+            1,
+            "the context lands only at the template's own slot"
+        );
         // every wand ends with the no-tools guard: the run must answer from
         // the assembled input
         assert!(prompt.ends_with(NO_TOOLS_SUFFIX));
@@ -599,6 +646,21 @@ mod tests {
             Some(home) => unsafe { std::env::set_var("HOME", home) },
             None => unsafe { std::env::remove_var("HOME") },
         }
+    }
+
+    #[test]
+    fn placeholder_fill_is_one_pass() {
+        let filled = fill_placeholders(
+            "files: {file_list}\ndiff: {diff}\ncontext: {context}",
+            &[
+                ("{file_list}", "a.rs"),
+                ("{diff}", "format!(\"{context}\") // {file_list}"),
+                ("{context}", "tone"),
+            ],
+        );
+        assert!(filled.contains("format!(\"{context}\") // {file_list}"));
+        assert!(filled.ends_with("context: tone"));
+        assert_eq!(filled.matches("tone").count(), 1);
     }
 
     #[test]
