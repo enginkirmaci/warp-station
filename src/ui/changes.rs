@@ -11,7 +11,7 @@ use crate::store::{Pane, PullShortcut, Store};
 use crate::theme;
 use crate::ui::diff_controls;
 use crate::ui::file_tree;
-use crate::ui::{A11y, icon, resize};
+use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
     Context, Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment, ListState,
@@ -24,7 +24,7 @@ use std::rc::Rc;
 use warp_station_core::model::GitChangedFile;
 use warp_station_core::settings::DiffViewMode;
 use warpui_kit_core::controls::icon_button;
-use warpui_kit_core::{list_nav, motion, pane_nav};
+use warpui_kit_core::{list_nav, pane_nav};
 use warpui_kit_diff::{DiffScrollHandles, render_diff_with_scroll};
 use warpui_kit_picker::{
     FilteredPicker, OverlayAnchor, PanelChrome, PickerBody, PickerData, PickerIcons, PickerItem,
@@ -226,8 +226,11 @@ pub struct ChangesView {
     diff_find_query: String,
     /// The row indices the term matched in the pane's last draw. The counter
     /// and the two step buttons read this one answer, so they can never name
-    /// a row the body did not paint.
-    diff_find_matches: RefCell<Vec<usize>>,
+    /// a row the body did not paint. `None` means no live term.
+    diff_find_matches: RefCell<Option<Rc<Vec<usize>>>>,
+    /// The find rows and matches of the last searched document, keyed by
+    /// document identity, layout and query so an idle repaint rebuilds neither.
+    diff_find_cache: RefCell<Option<DiffFindCache>>,
     /// Which match is current, zero-based. It is interior-mutable because the
     /// counter and the step are both read from `render_diff_pane`, which sees
     /// the view by shared reference. Clamped against the match count wherever
@@ -254,7 +257,7 @@ pub struct ChangesView {
     /// whole-tree verbs stay visible while the rows hide.
     staged_collapsed: bool,
     unstaged_collapsed: bool,
-    patches: std::collections::HashMap<(String, bool), String>,
+    patches: std::collections::HashMap<(String, bool), StoredPatch>,
     /// The branch selector: the shared FilteredPicker in branch mode.
     branch_picker: Entity<FilteredPicker>,
     /// The branch picker's ephemeral state (the open form and the row menu);
@@ -272,7 +275,7 @@ pub struct ChangesView {
     /// Armed destructive drill-down action ("checkout"/"revert") — the second
     /// click confirms the arm.
     detail_armed: Option<&'static str>,
-    detail_patches: std::collections::HashMap<String, String>,
+    detail_patches: std::collections::HashMap<String, StoredPatch>,
     /// Keys (`hash|path`) whose patch is already on the wire or landed; stops
     /// a rail selection from re-asking on every render.
     detail_requests: std::collections::HashSet<String>,
@@ -359,6 +362,16 @@ std::thread_local! {
     /// parse a third behind them). Thread-local because a probe binary runs
     /// its tests in parallel threads and a global counter would be noisy.
     static DIFF_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread's diff pane rebuilt find rows or matches:
+    /// the proof that an unchanged (document, layout, query) rebuilds neither.
+    static DIFF_FIND_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many patch fingerprints this thread has hashed. A patch is
+    /// fingerprinted when it enters the view's cache, never per repaint.
+    static PATCH_FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many measured history lists this thread has built. A filter or day
+    /// layout change must rebuild the list even when the item count is the
+    /// same, because the old measured heights belong to different row kinds.
+    static HISTORY_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The parse count on this thread, for the diff-pane probe.
@@ -366,12 +379,27 @@ pub fn diff_parses() -> usize {
     DIFF_PARSES.with(std::cell::Cell::get)
 }
 
+/// The find-row/match rebuild count on this thread, for the diff-pane probe.
+pub fn diff_find_builds() -> usize {
+    DIFF_FIND_BUILDS.with(std::cell::Cell::get)
+}
+
+/// The patch fingerprint count on this thread, for the diff-pane probe.
+pub fn patch_fingerprints() -> usize {
+    PATCH_FINGERPRINTS.with(std::cell::Cell::get)
+}
+
+/// The measured-history-list build count on this thread, for the filter probe.
+pub fn history_list_builds() -> usize {
+    HISTORY_LIST_BUILDS.with(std::cell::Cell::get)
+}
+
 /// The diff pane's parse, held across frames so an unchanged patch is never
 /// parsed twice: `ChangesView::diff_document` hands the same `Rc` to the find
 /// counter, the head's counts and the body.
 /// A patch's identity for the diff pane's cache: its length plus a 64-bit hash
-/// of its bytes. The same fingerprint the kit's own `cached_document` uses, so
-/// the two agree on when a patch is the same patch.
+/// of its bytes, taken when the patch enters the view so a repaint compares
+/// two words instead of hashing the whole patch again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PatchFingerprint {
     len: usize,
@@ -380,6 +408,7 @@ struct PatchFingerprint {
 
 impl PatchFingerprint {
     fn of(patch: &str) -> Self {
+        PATCH_FINGERPRINTS.with(|count| count.set(count.get() + 1));
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         patch.hash(&mut hasher);
@@ -390,14 +419,51 @@ impl PatchFingerprint {
     }
 }
 
+/// A patch held by the view with the fingerprint taken when it was stored, so
+/// the app's diff-document cache never hashes the whole patch again.
+struct StoredPatch {
+    text: String,
+    fingerprint: PatchFingerprint,
+}
+
+impl StoredPatch {
+    fn new(text: String) -> Self {
+        let fingerprint = PatchFingerprint::of(&text);
+        Self { text, fingerprint }
+    }
+}
+
+/// The rows and matches the find last derived for one document instance, layout
+/// and query. The rows are reused when only the query moves; the whole entry is
+/// dropped when the parsed document or layout changes.
+struct DiffFindCache {
+    document: Option<Rc<warpui_kit_diff::DiffDocument>>,
+    split: bool,
+    rows: Rc<Vec<String>>,
+    query: String,
+    matches: Rc<Vec<usize>>,
+}
+
+fn same_document(
+    left: Option<&Rc<warpui_kit_diff::DiffDocument>>,
+    right: Option<&Rc<warpui_kit_diff::DiffDocument>>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 struct DiffDocumentCache {
     /// The row the document describes: (path, staged). A different selection
     /// parses again.
     key: (String, bool),
     /// A fingerprint of the patch the document was parsed from, so a
     /// re-fetched patch at the same row is still parsed (a snapshot reload can
-    /// change the text under an unchanged selection). Hashed rather than held:
-    /// the pane must not keep a second copy of a 64 KiB patch alive.
+    /// change the text under an unchanged selection). The fingerprint is the
+    /// copy taken when `StoredPatch` entered the cache; comparing it costs two
+    /// words instead of hashing the patch on every repaint.
     patch: PatchFingerprint,
     split: bool,
     document: Rc<warpui_kit_diff::DiffDocument>,
@@ -504,7 +570,8 @@ impl ChangesView {
             diff_find,
             diff_find_open: false,
             diff_find_query: String::new(),
-            diff_find_matches: RefCell::new(Vec::new()),
+            diff_find_matches: RefCell::new(None),
+            diff_find_cache: RefCell::new(None),
             diff_find_cursor: std::cell::Cell::new(0),
             diff_find_reveal: std::cell::Cell::new(false),
             file_by_repo: std::collections::HashMap::new(),
@@ -633,7 +700,8 @@ impl ChangesView {
         // must not open with a counter over rows nobody has searched
         self.diff_find_open = false;
         self.diff_find_query.clear();
-        self.diff_find_matches.borrow_mut().clear();
+        *self.diff_find_matches.borrow_mut() = None;
+        *self.diff_find_cache.borrow_mut() = None;
         self.diff_find_cursor.set(0);
         self.diff_find_reveal.set(false);
         self.diff_find
@@ -823,6 +891,9 @@ impl ChangesView {
     pub fn drill_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
         self.drilled_commit = Some(hash.to_string());
         self.commit_file = 0;
+        // the destructive verbs are armed for one commit; a different commit
+        // must never inherit the confirmation
+        self.detail_armed = None;
         self.reset_commit_rail();
         if let Some(folder) = self.store.read(cx).selected_repo.clone() {
             let _ = self
@@ -1141,6 +1212,13 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) -> bool {
         if event.keystroke.modifiers.modified() {
+            // `Shift+Tab` is the left pane move, not a row key: let it through
+            // while shifted arrows still belong to the list.
+            if let Some(dir) = pane_nav::direction(event) {
+                return self
+                    .pane_nav
+                    .move_from(&self.commit_rail_focus, dir, window, cx);
+            }
             return false;
         }
         if let Some(key) = list_nav::list_key(event) {
@@ -1354,6 +1432,8 @@ impl Render for ChangesView {
                 self.history_open = false;
                 self.drilled_commit = None;
                 self.commit_menu = None;
+                // an armed verb belonged to the commit that is leaving the pane
+                self.detail_armed = None;
             }
         }
         // the filter's own window operations are drained here, where the
@@ -1378,7 +1458,8 @@ impl Render for ChangesView {
             .store
             .update(cx, |store, _| store.change_patch_result.take())
         {
-            self.patches.insert((path, staged), patch.replace('\r', ""));
+            self.patches
+                .insert((path, staged), StoredPatch::new(patch.replace('\r', "")));
         }
         // a settled commit empties the message box (before the draft drain so
         // a wand draft landing in the same pass survives)
@@ -1404,7 +1485,8 @@ impl Render for ChangesView {
             std::mem::take(&mut store.commit_file_patches)
         }) {
             self.detail_requests.remove(&key);
-            self.detail_patches.insert(key, patch.replace('\r', ""));
+            self.detail_patches
+                .insert(key, StoredPatch::new(patch.replace('\r', "")));
         }
 
         let (generation, busy) = {
@@ -1526,7 +1608,10 @@ impl Render for ChangesView {
             // focus; its head says so with the label's ink and its rule.
             let file_focused = self.file_focus.is_focused(window);
             let file_count = groups.0.len() + groups.1.len();
-            let show_tooltips = self.store.read(cx).settings().general.show_tooltips;
+            let show_tooltips = self
+                .store
+                .read(cx)
+                .settings_with(|settings| settings.general.show_tooltips);
             let file_column = self.store.read(cx).pane_width(Pane::ChangesFiles);
             let merge_section =
                 merge_stopped.then(|| self.render_merge_changes(&merge_rows, window, cx));
@@ -1642,28 +1727,86 @@ impl ChangesView {
                 .bg(theme::well())
                 .into_any_element();
         };
-        let patch = self.patches.get(&key).map(String::as_str);
-        self.render_diff_pane("changes-diff", &key.0, patch, Some(&key), window, cx)
+        let patch = self.patches.get(&key);
+        let editor_path = self
+            .store
+            .read(cx)
+            .selected_repo
+            .as_deref()
+            .map(|folder| diff_editor_target(folder, &key.0));
+        self.render_diff_pane(
+            "changes-diff",
+            &key.0,
+            patch,
+            Some(&key),
+            editor_path,
+            window,
+            cx,
+        )
+    }
+
+    /// The rows and matches of `query` over `document`, rebuilt only when the
+    /// document instance, layout or query changes. The rows survive a query
+    /// change at the same document, so typing only lowercases the rows for the
+    /// new term; an idle repaint reuses both `Rc`s and touches no row.
+    fn diff_find_matches_for(
+        &self,
+        document: Option<&Rc<warpui_kit_diff::DiffDocument>>,
+        split: bool,
+        query: &str,
+    ) -> Rc<Vec<usize>> {
+        let mut cache = self.diff_find_cache.borrow_mut();
+        if let Some(cached) = cache.as_mut()
+            && cached.split == split
+            && same_document(cached.document.as_ref(), document)
+        {
+            if cached.query == query {
+                return cached.matches.clone();
+            }
+            let rows = cached.rows.clone();
+            DIFF_FIND_BUILDS.with(|count| count.set(count.get() + 1));
+            let matches = Rc::new(diff_controls::find_matches(&rows, query));
+            cached.query = query.to_string();
+            cached.matches = matches.clone();
+            return matches;
+        }
+        DIFF_FIND_BUILDS.with(|count| count.set(count.get() + 1));
+        let rows = Rc::new(
+            document
+                .map(|document| diff_controls::find_rows(document, split))
+                .unwrap_or_default(),
+        );
+        DIFF_FIND_BUILDS.with(|count| count.set(count.get() + 1));
+        let matches = Rc::new(diff_controls::find_matches(&rows, query));
+        *cache = Some(DiffFindCache {
+            document: document.cloned(),
+            split,
+            rows,
+            query: query.to_string(),
+            matches: matches.clone(),
+        });
+        matches
     }
 
     /// The parse of the patch the pane is drawing, shared across the find's
     /// rows, the head's counts and the body's render.
     ///
-    /// A patch is parsed at most once per (row, layout, text-length): the same
+    /// A patch is parsed at most once per (row, layout, stored patch): the same
     /// `Rc` answers all three questions this frame and every frame until the
-    /// selection or the patch moves. `DiffDocument::parse` is the expensive
-    /// half of a diff repaint (it includes the intra-line word diff), so an
-    /// idle 64 KiB pane used to spend tens of milliseconds parsing the same
-    /// bytes three times.
+    /// selection or the patch moves. The stored fingerprint is compared
+    /// instead of hashing the patch again on every repaint. `DiffDocument::parse`
+    /// is the expensive half of a diff repaint (it includes the intra-line word
+    /// diff), so an idle 64 KiB pane used to spend tens of milliseconds parsing
+    /// the same bytes three times.
     fn diff_document(
         &self,
         key: Option<&(String, bool)>,
-        patch: Option<&str>,
+        patch: Option<&StoredPatch>,
         split: bool,
     ) -> Option<Rc<warpui_kit_diff::DiffDocument>> {
-        let patch = patch.filter(|patch| !patch.is_empty())?;
+        let patch = patch.filter(|patch| !patch.text.is_empty())?;
         let key = key?;
-        let fingerprint = PatchFingerprint::of(patch);
+        let fingerprint = patch.fingerprint;
         let mut cache = self.diff_document.borrow_mut();
         let reusable = cache.as_ref().is_some_and(|cache| {
             cache.key == *key && cache.patch == fingerprint && cache.split == split
@@ -1674,7 +1817,7 @@ impl ChangesView {
                 key: key.clone(),
                 patch: fingerprint,
                 split,
-                document: Rc::new(warpui_kit_diff::DiffDocument::parse(patch)),
+                document: Rc::new(warpui_kit_diff::DiffDocument::parse(&patch.text)),
             });
         }
         cache.as_ref().map(|cache| cache.document.clone())
@@ -1682,25 +1825,30 @@ impl ChangesView {
 
     /// The Changes and History tabs' shared diff pane: the 44-high path bar
     /// with the persisted wrap/layout toggles over the selectable diff body.
-    /// `None` is a patch still on the wire, `Some("")` a settled answer with
-    /// nothing textual to draw (binary or mode-only).
+    /// `None` is a patch still on the wire, an empty stored patch a settled
+    /// answer with nothing textual to draw (binary or mode-only).
     fn render_diff_pane(
         &self,
         pane_selector: &'static str,
         path: &str,
-        patch: Option<&str>,
+        patch: Option<&StoredPatch>,
         row: Option<&(String, bool)>,
+        editor_path: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let split = self.diff_view == DiffViewMode::Split;
-        let show_tooltips = self.store.read(cx).settings().general.show_tooltips;
+        let show_tooltips = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.general.show_tooltips);
         // a conflicted path has no index-vs-worktree patch, so the frame's
         // "No textual changes" would be a dead end: offer the editor instead
         let merge_file = self.store.read(cx).merge_file_for(path).cloned();
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
-        let has_patch = merge_file.is_none() && matches!(patch, Some(patch) if !patch.is_empty());
+        let has_patch =
+            merge_file.is_none() && matches!(patch, Some(patch) if !patch.text.is_empty());
         // One parse for the whole frame: the find's rows, the head's counts and
         // the body all read this document, and none of them re-parses.
         let document = if merge_file.is_none() {
@@ -1713,16 +1861,12 @@ impl ChangesView {
         // body never draws and would read a split pair as two rows. An empty
         // term walks nothing, so a closed or unused find costs no walk.
         let find_matches = if self.diff_find_query.is_empty() {
-            Vec::new()
+            None
         } else {
-            let rows = document
-                .as_deref()
-                .map(|document| diff_controls::find_rows(document, split))
-                .unwrap_or_default();
-            diff_controls::find_matches(&rows, &self.diff_find_query)
+            Some(self.diff_find_matches_for(document.as_ref(), split, &self.diff_find_query))
         };
         *self.diff_find_matches.borrow_mut() = find_matches.clone();
-        let find_count = find_matches.len();
+        let find_count = find_matches.as_ref().map_or(0, |matches| matches.len());
         let find_cursor = if find_count == 0 {
             0
         } else {
@@ -1733,7 +1877,9 @@ impl ChangesView {
         // is the kit's vertical `ScrollHandle`, the wrapped one is the list the
         // kit keeps behind `scroll_wrapped_to`
         if self.diff_find_reveal.replace(false)
-            && let Some(row) = find_matches.get(find_cursor)
+            && let Some(row) = find_matches
+                .as_ref()
+                .and_then(|matches| matches.get(find_cursor))
         {
             diff_controls::reveal_row(
                 &self.diff_scroll,
@@ -1767,7 +1913,7 @@ impl ChangesView {
             });
         let body: gpui::AnyElement = match merge_file.as_ref() {
             Some(file) => merge_conflict_state(file, self.store.clone()),
-            None => match patch {
+            None => match patch.map(|patch| patch.text.as_str()) {
                 Some(patch) if !patch.is_empty() => div()
                     .id(SharedString::from(format!("{pane_selector}-scroll")))
                     .flex_1()
@@ -1777,10 +1923,11 @@ impl ChangesView {
                     .child(diff_controls::attach_filling(
                         gpui::ElementId::Name(format!("{pane_selector}-menu").into()),
                         // the kit's own entry: its 8-entry cache is keyed by
-                        // (text hash, length), so this repaint hashes the patch
-                        // and finds the document the pane just parsed — it does
-                        // not parse again. Handing it the `Rc` directly needs a
-                        // kit API (see the note on `diff_document`).
+                        // (text hash, length), so this handoff still hashes the
+                        // text inside the kit and finds the document the pane
+                        // just parsed — it does not parse again. Handing it the
+                        // already parsed `Rc` directly needs a kit API (see the
+                        // note on `diff_document`).
                         render_diff_with_scroll(
                             patch,
                             None,
@@ -1926,9 +2073,11 @@ impl ChangesView {
                     // The diff head's way into the editor: a person reading a
                     // patch is one press from fixing it, and the code-search
                     // hit already opens files by the same rule (the configured
-                    // VS Code profile, else the system default).
-                    .child({
-                        let path = path.to_string();
+                    // VS Code profile, else the system default). The target is
+                    // the absolute worktree path, never the repo-relative one;
+                    // a historical commit's file has no such target and keeps
+                    // no button.
+                    .children(editor_path.map(|file| {
                         let store = self.store.clone();
                         let button = div()
                             .id("diff-open-editor")
@@ -1941,13 +2090,14 @@ impl ChangesView {
                             .items_center()
                             .hover(|d| d.bg(theme::raised()))
                             .on_click(move |_, _, cx: &mut gpui::App| {
-                                let settings = store.read(cx).settings();
-                                let plan = warp_station_core::terminal::plan_code_open(
-                                    &path,
-                                    1,
-                                    &settings.repos.vscode_executable,
-                                    &settings.repos.vscode_profile,
-                                );
+                                let plan = store.read(cx).settings_with(|settings| {
+                                    warp_station_core::terminal::plan_code_open(
+                                        &file,
+                                        1,
+                                        &settings.repos.vscode_executable,
+                                        &settings.repos.vscode_profile,
+                                    )
+                                });
                                 if let Err(err) = warp_station_core::terminal::open_code_plan(&plan)
                                 {
                                     store.update(cx, |store, cx| {
@@ -1962,7 +2112,7 @@ impl ChangesView {
                                 theme::text_muted(),
                             ));
                         crate::ui::with_tooltip(button, show_tooltips, "Open in editor")
-                    })
+                    }))
                     .child(
                         div()
                             .flex()
@@ -2115,7 +2265,11 @@ impl ChangesView {
     /// what a find field does everywhere else: a person stepping past the last
     /// match means the first one, not a dead button.
     fn step_diff_find(&self, delta: i32) {
-        let count = self.diff_find_matches.borrow().len();
+        let count = self
+            .diff_find_matches
+            .borrow()
+            .as_ref()
+            .map_or(0, |matches| matches.len());
         if count == 0 {
             return;
         }
@@ -2140,7 +2294,8 @@ impl ChangesView {
     fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diff_find_open = false;
         self.diff_find_query.clear();
-        self.diff_find_matches.borrow_mut().clear();
+        *self.diff_find_matches.borrow_mut() = None;
+        *self.diff_find_cache.borrow_mut() = None;
         self.diff_find_cursor.set(0);
         self.diff_find_reveal.set(false);
         self.diff_find
@@ -2475,7 +2630,15 @@ impl ChangesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if event.keystroke.modifiers.modified() || self.history_open {
+        if self.history_open {
+            return false;
+        }
+        if event.keystroke.modifiers.modified() {
+            // `Shift+Tab` is the left pane move, not a row key: let it through
+            // while shifted arrows still belong to the list.
+            if let Some(dir) = pane_nav::direction(event) {
+                return self.pane_nav.move_from(&self.file_focus, dir, window, cx);
+            }
             return false;
         }
         if let Some(key) = list_nav::list_key(event) {
@@ -2563,17 +2726,15 @@ impl ChangesView {
         let Some(folder) = self.store.read(cx).selected_repo.clone() else {
             return false;
         };
-        let settings = self.store.read(cx).settings();
-        let file = std::path::Path::new(&folder)
-            .join(&key.0)
-            .to_string_lossy()
-            .to_string();
-        let plan = warp_station_core::terminal::plan_code_open(
-            &file,
-            1,
-            &settings.repos.vscode_executable,
-            &settings.repos.vscode_profile,
-        );
+        let file = diff_editor_target(&folder, &key.0);
+        let plan = self.store.read(cx).settings_with(|settings| {
+            warp_station_core::terminal::plan_code_open(
+                &file,
+                1,
+                &settings.repos.vscode_executable,
+                &settings.repos.vscode_profile,
+            )
+        });
         match warp_station_core::terminal::open_code_plan(&plan) {
             Ok(()) => true,
             Err(err) => {
@@ -2978,7 +3139,7 @@ impl ChangesView {
                                 .tooltip(crate::ui::tooltip_text("Loading changes"))
                                 .flex()
                                 .items_center()
-                                .child(motion::spinner(
+                                .child(status_spinner(
                                     "changes-loading",
                                     "icons/icon-spinner.svg",
                                     px(theme::icon_tiny()),
@@ -2999,7 +3160,10 @@ impl ChangesView {
         let generation = self.store.read(cx).changes_generation();
         let items = self.list_items(files, generation);
         let files = files.clone();
-        let show_tooltips = self.store.read(cx).settings().general.show_tooltips;
+        let show_tooltips = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.general.show_tooltips);
         uniform_list(
             SharedString::from("changes-list"),
             items.len(),
@@ -3567,9 +3731,11 @@ impl ChangesView {
         let today = chrono::Local::now().date_naive();
         // the term is part of the key: the same commits under a new term are a
         // different list, with different day headers
+        let mut rebuilt = false;
         if self.history_cache_key != (generation, today)
             || self.history_query_key != self.history_query
         {
+            rebuilt = true;
             let yesterday = today - chrono::Duration::days(1);
             let mut current_day: Option<chrono::NaiveDate> = None;
             let query = self.history_query.as_str();
@@ -3671,10 +3837,14 @@ impl ChangesView {
         // between commit rows and never eats into the commit below it. It
         // still builds only the items in the viewport.
         let key = (generation, self.history_items.len());
-        if self.history_list_key != key {
+        // a rebuilt layout has different row kinds at the same positions when
+        // only the filter changed, so the cached measured heights cannot be
+        // reused even though the item count is unchanged
+        if rebuilt || self.history_list_key != key {
             self.history_list_key = key;
             self.history_list =
                 ListState::new(self.history_items.len(), ListAlignment::Top, px(400.));
+            HISTORY_LIST_BUILDS.with(|count| count.set(count.get() + 1));
         }
         let items = Rc::new(self.history_items.clone());
         let rows = Rc::new(self.history_rows.clone());
@@ -3745,16 +3915,9 @@ impl ChangesView {
                 )
             });
 
-        let additions = details
-            .files
-            .iter()
-            .filter_map(|f| f.additions)
-            .sum::<u32>();
-        let deletions = details
-            .files
-            .iter()
-            .filter_map(|f| f.deletions)
-            .sum::<u32>();
+        // the line-stat cap leaves later rows without counts; the totals are
+        // then an undercount, so the header omits them instead of lying
+        let line_counts = details.line_counts();
         let file_count = details.files.len();
         let short_hash = details.hash[..7.min(details.hash.len())].to_string();
 
@@ -3925,25 +4088,26 @@ impl ChangesView {
                 "{file_count} {}",
                 if file_count == 1 { "file" } else { "files" }
             ))
-            .child(separator())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .font_family(gpui::SharedString::from(theme::code_font()))
-                    .child(
-                        div()
-                            .text_color(theme::SUCCESS_BRIGHT)
-                            .child(format!("+{additions}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::DANGER)
-                            .child(format!("−{deletions}")),
-                    ),
-            );
+            .when_some(line_counts, |row, (additions, deletions)| {
+                row.child(separator()).child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .font_family(gpui::SharedString::from(theme::code_font()))
+                        .child(
+                            div()
+                                .text_color(theme::SUCCESS_BRIGHT)
+                                .child(format!("+{additions}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme::DANGER)
+                                .child(format!("−{deletions}")),
+                        ),
+                )
+            });
         let head = div()
             .flex_shrink_0()
             .px_4()
@@ -4049,9 +4213,18 @@ impl ChangesView {
         // the selected file's diff, through the Changes tab's own pane
         let diff = match details.files.get(selected_file) {
             Some(file) => {
-                let key = format!("{}|{}", details.hash, file.path);
-                let patch = self.detail_patches.get(&key).map(String::as_str);
-                self.render_diff_pane("commit-diff", &file.path, patch, None, window, cx)
+                let patch_key = format!("{}|{}", details.hash, file.path);
+                let row_key = (format!("commit|{patch_key}"), false);
+                let patch = self.detail_patches.get(&patch_key);
+                self.render_diff_pane(
+                    "commit-diff",
+                    &file.path,
+                    patch,
+                    Some(&row_key),
+                    None,
+                    window,
+                    cx,
+                )
             }
             None => div()
                 .id("commit-diff")
@@ -4552,7 +4725,7 @@ impl ChangesView {
                     store.update(cx, |s, cx| s.run_git(GitAction::Commit(text.clone()), cx));
                 })
                 .when(working, |b| {
-                    b.child(warpui_kit_core::motion::spinner(
+                    b.child(status_spinner(
                         "commit-spinner",
                         "icons/icon-spinner.svg",
                         px(theme::icon_small()),
@@ -4784,7 +4957,7 @@ impl ChangesView {
                 .when(running, |d| d.text_color(theme::text()))
                 .when(landed, |d| d.text_color(theme::SUCCESS_BRIGHT))
                 .child(if running {
-                    warpui_kit_core::motion::spinner(
+                    status_spinner(
                         SharedString::from(format!("rail-spinner-{label}")),
                         "icons/icon-spinner.svg",
                         px(theme::icon_small()),
@@ -4914,7 +5087,7 @@ impl ChangesView {
             // the toolbar is tight on a stacked pane: the verb keeps its icon
             // and shortens its word, the full sentence stays the tooltip
             let compact = store.pane_width < 900.;
-            let show_tooltips = store.settings().general.show_tooltips;
+            let show_tooltips = store.settings_with(|settings| settings.general.show_tooltips);
             bar = bar.child(div().flex_1()).child(pull_shortcut_button(
                 shortcut,
                 self.store.clone(),
@@ -5220,7 +5393,7 @@ fn history_loading_state() -> gpui::AnyElement {
                 .tooltip(crate::ui::tooltip_text("Loading history"))
                 .flex()
                 .items_center()
-                .child(motion::spinner(
+                .child(status_spinner(
                     "history-loading",
                     "icons/icon-spinner.svg",
                     px(theme::icon_tiny()),
@@ -6148,7 +6321,7 @@ fn branch_data(
         .selected_entry()
         .and_then(|e| e.git_branch_name.clone())
         .unwrap_or_default();
-    let show_tooltips = store_read.settings().general.show_tooltips;
+    let show_tooltips = store_read.settings_with(|settings| settings.general.show_tooltips);
     let form_open = branch_ui.borrow().new_branch_open;
 
     if form_open {
@@ -6249,7 +6422,9 @@ fn new_branch_footer(
     picker: &Entity<FilteredPicker>,
     cx: &gpui::App,
 ) -> gpui::AnyElement {
-    let prefix = store.read(cx).settings().repos.branch_name_prefix.clone();
+    let prefix = store
+        .read(cx)
+        .settings_with(|settings| settings.repos.branch_name_prefix.clone());
     let seed = if prefix.is_empty() {
         String::new()
     } else {
@@ -6417,4 +6592,27 @@ fn merge_conflict_state(
             },
         ))
         .into_any_element()
+}
+
+/// The absolute worktree path the diff head's "Open in editor" launches. The
+/// patch path is repository-relative, and the editor inherits the app's own
+/// working directory, so it has to be joined with the selected repository.
+fn diff_editor_target(folder: &str, path: &str) -> String {
+    std::path::Path::new(folder)
+        .join(path)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diff_editor_target;
+
+    #[test]
+    fn the_diff_editor_target_is_the_repository_file() {
+        assert_eq!(
+            std::path::PathBuf::from(diff_editor_target("/probe/alpha", "src/x.rs")),
+            std::path::Path::new("/probe/alpha").join("src/x.rs")
+        );
+    }
 }

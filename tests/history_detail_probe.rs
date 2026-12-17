@@ -10,7 +10,7 @@ use gpui::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use warp_station::net::{NetCommand, UiEvent};
+use warp_station::net::{GitAction, NetCommand, UiEvent};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::changes::ChangesView;
 use warp_station_core::model::{GitChangedFile, GitCommitDetails, GitCommitInfo};
@@ -18,6 +18,7 @@ use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::SettingsService;
 
 const HASH: &str = "6272a3c0000000000000000000000000000000000";
+const HASH_B: &str = "bbbbbbb0000000000000000000000000000000000";
 const FILE: &str = "src/x.rs";
 const OTHER_FILE: &str = "Cargo.toml";
 const PATCH: &str = "\
@@ -134,6 +135,7 @@ fn the_selected_file_diff_stays_selectable(cx: &mut TestAppContext) {
             hash: HASH.into(),
             files: vec![changed_file(FILE, 1, 1), changed_file(OTHER_FILE, 1, 0)],
             body: Some("The body stays readable too.".into()),
+            stats_truncated: false,
         }));
         store.commit_file_patches = vec![(format!("{HASH}|{FILE}"), PATCH.into())];
     });
@@ -314,6 +316,7 @@ fn a_huge_commit_rail_draws_only_the_viewport(cx: &mut TestAppContext) {
                 .map(|ix| changed_file(&format!("src/f{ix:04}.rs"), 1, 0))
                 .collect(),
             body: None,
+            stats_truncated: false,
         }));
     });
 
@@ -365,6 +368,7 @@ fn the_commit_rail_folds_its_tree(cx: &mut TestAppContext) {
                 changed_file("Cargo.toml", 1, 0),
             ],
             body: None,
+            stats_truncated: false,
         }));
     });
 
@@ -430,5 +434,193 @@ fn the_commit_rail_folds_its_tree(cx: &mut TestAppContext) {
     assert!(
         vcx.debug_bounds("commit-file-1").is_none(),
         "enter toggles it"
+    );
+}
+
+/// The accessible text of one drawn control, read off the element tree.
+fn label_text(vcx: &mut VisualTestContext, selector: &'static str) -> String {
+    use gpui_kit::test::TestQueryExt as _;
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    vcx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .find(|element| element.bounds() == bounds)
+            .and_then(|element| element.label().or(element.value()).map(str::to_string))
+            .unwrap_or_default()
+    })
+}
+
+/// Arming Revert on one commit must not turn the next commit's Revert into an
+/// immediate confirmation of the wrong hash.
+#[gpui_kit::gpui::test]
+fn arming_a_commit_verb_does_not_follow_to_the_next_commit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let settings = scratch("armed-verbs");
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, Arc::new(SettingsService::at(settings)));
+        store.replace_repos(vec![repo()]);
+        store.select_repo("/probe/alpha", cx);
+        store.set_history(vec![
+            GitCommitInfo {
+                hash: HASH.into(),
+                subject: "first: arm the verb".into(),
+                author: Some("Probe Author".into()),
+                date: chrono::Local::now(),
+            },
+            GitCommitInfo {
+                hash: HASH_B.into(),
+                subject: "second: keep it unarmed".into(),
+                author: Some("Probe Author".into()),
+                date: chrono::Local::now() - chrono::Duration::hours(1),
+            },
+        ]);
+        store.open_detail_tab(WorkspaceTab::History, cx);
+        store
+    });
+    store.update(cx, |store, _| {
+        store.commit_details = Some(Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: None,
+            stats_truncated: false,
+        }));
+    });
+
+    let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), window, cx));
+        Host { changes }
+    });
+    draw(vcx);
+    draw(vcx);
+    while net_rx.try_recv().is_ok() {}
+    click(vcx, "detail-revert");
+    let mut armed_only = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Git {
+            action: GitAction::Revert(hash),
+            ..
+        } = command
+        {
+            armed_only.push(hash);
+        }
+    }
+    assert!(
+        armed_only.is_empty(),
+        "one press on the first commit only arms it: {armed_only:?}"
+    );
+
+    // pick the other commit in the history list
+    click(vcx, "commit-bbbbbbb");
+    vcx.update_entity(&store, |store, cx| {
+        store.commit_details = Some(Arc::new(GitCommitDetails {
+            hash: HASH_B.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: None,
+            stats_truncated: false,
+        }));
+        cx.notify();
+    });
+    draw(vcx);
+    draw(vcx);
+    while net_rx.try_recv().is_ok() {}
+
+    assert!(
+        vcx.debug_bounds("detail-revert").is_some(),
+        "the next commit's Revert draws"
+    );
+    click(vcx, "detail-revert");
+    let mut reverted = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Git {
+            action: GitAction::Revert(hash),
+            ..
+        } = command
+        {
+            reverted.push(hash);
+        }
+    }
+    assert!(
+        reverted.is_empty(),
+        "one press on the new commit only arms it: {reverted:?}"
+    );
+
+    click(vcx, "detail-revert");
+    let mut reverted = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Git {
+            action: GitAction::Revert(hash),
+            ..
+        } = command
+        {
+            reverted.push(hash);
+        }
+    }
+    assert_eq!(
+        reverted,
+        vec![HASH_B.to_string()],
+        "the second press reverts the commit whose confirm was armed"
+    );
+}
+
+/// The shared diff pane's find works in History too: the commit's patch is
+/// parsed for the counter and stepping, not only handed to the kit highlighter.
+#[gpui_kit::gpui::test]
+fn the_commit_diff_find_counts_its_matches(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let settings = scratch("find-history");
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, Arc::new(SettingsService::at(settings)));
+        store.replace_repos(vec![repo()]);
+        store.select_repo("/probe/alpha", cx);
+        store.set_history(vec![GitCommitInfo {
+            hash: HASH.into(),
+            subject: "fix: find in the commit diff".into(),
+            author: Some("Probe Author".into()),
+            date: chrono::Local::now(),
+        }]);
+        store.open_detail_tab(WorkspaceTab::History, cx);
+        store
+    });
+    store.update(cx, |store, _| {
+        store.commit_details = Some(Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: None,
+            stats_truncated: false,
+        }));
+        store.commit_file_patches = vec![(format!("{HASH}|{FILE}"), PATCH.into())];
+    });
+
+    let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), window, cx));
+        Host { changes }
+    });
+    draw(vcx);
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("diff-text").is_some(),
+        "the commit's patch draws"
+    );
+    assert!(
+        vcx.debug_bounds("diff-open-editor").is_none(),
+        "a historical commit has no worktree file to open in the editor"
+    );
+
+    click(vcx, "diff-find");
+    vcx.simulate_input("let x");
+    draw(vcx);
+    assert_eq!(
+        label_text(vcx, "diff-find-count"),
+        "1 of 1",
+        "the commit diff's find names the row its highlighter marks"
     );
 }

@@ -292,6 +292,7 @@ fn history_list_head_cue_follows_the_focus(cx: &mut TestAppContext) {
                 },
             ],
             body: None,
+            stats_truncated: false,
         }));
         store.open_detail_tab(warp_station::store::WorkspaceTab::History, cx);
         store

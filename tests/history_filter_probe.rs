@@ -109,6 +109,19 @@ fn seeded<'a>(
     async_channel::Receiver<NetCommand>,
     &'a mut gpui::VisualTestContext,
 ) {
+    seeded_with(cx, name, alpha_history())
+}
+
+/// The same window over a chosen commit list.
+fn seeded_with<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    commits: Vec<GitCommitInfo>,
+) -> (
+    gpui::Entity<Store>,
+    async_channel::Receiver<NetCommand>,
+    &'a mut gpui::VisualTestContext,
+) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
     let (net_tx, net_rx) = async_channel::unbounded();
@@ -125,7 +138,7 @@ fn seeded<'a>(
         store.on_net_event(
             warp_station::net::UiEvent::HistoryLoaded {
                 folder: "/probe/alpha".into(),
-                commits: alpha_history(),
+                commits,
                 unpushed: None,
             },
             cx,
@@ -342,5 +355,47 @@ fn a_repo_switch_clears_the_filter(cx: &mut TestAppContext) {
     assert!(
         !drawn(cx, "history-no-match"),
         "the old term cannot hide the new repository's commits"
+    );
+}
+
+/// Two filters can leave the same number of items while moving the day
+/// headers to different positions. The measured list caches one height per
+/// item, so the new layout needs a fresh list rather than the old heights.
+#[gpui::test]
+fn a_filter_change_rebuilds_the_measured_list_when_the_row_count_stays(cx: &mut TestAppContext) {
+    let commits = vec![
+        commit("aaaaaaa1111", "alpha one", "Ada Lovelace", 0),
+        commit("bbbbbbb2222", "alpha two", "Ada Lovelace", 0),
+        commit("ccccccc3333", "beta one", "Grace Hopper", 0),
+        commit("ddddddd4444", "beta two", "Grace Hopper", 1),
+        commit("eeeeeee5555", "beta three", "Grace Hopper", 1),
+        commit("fffffff6666", "alpha three", "Ada Lovelace", 1),
+    ];
+    let (_store, _net_rx, cx) = seeded_with(cx, "same-count", commits);
+    click(cx, "commit-aaaaaaa");
+    cx.simulate_keystrokes("/");
+    draw(cx);
+    cx.simulate_input("alpha");
+    draw(cx);
+    assert!(
+        drawn(cx, "commit-aaaaaaa") && drawn(cx, "commit-bbbbbbb") && drawn(cx, "commit-fffffff"),
+        "the alpha term keeps its three commits"
+    );
+    assert!(!drawn(cx, "commit-ccccccc"), "and hides the beta commits");
+    let before = warp_station::ui::changes::history_list_builds();
+
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("beta");
+    draw(cx);
+    assert!(
+        drawn(cx, "commit-ccccccc") && drawn(cx, "commit-ddddddd") && drawn(cx, "commit-eeeeeee"),
+        "the beta term keeps its three commits"
+    );
+    assert!(!drawn(cx, "commit-aaaaaaa"), "and hides the alpha commits");
+
+    let after = warp_station::ui::changes::history_list_builds();
+    assert!(
+        after > before,
+        "both filters show five rows, so the second layout needs a new measured list"
     );
 }

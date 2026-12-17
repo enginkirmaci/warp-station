@@ -443,3 +443,163 @@ fn the_find_works_in_the_wrapped_body_too(cx: &mut TestAppContext) {
         "the wrapped body stays up with the term gone"
     );
 }
+
+/// An idle repaint with the same document and term must reuse the find rows
+/// and matches and the patch's stored fingerprint: it rebuilds no row, runs no
+/// lowercase scan, takes no app-side patch fingerprint and parses nothing. A
+/// new term or a new document refreshes the answer instead of pinning the old
+/// one.
+#[gpui_kit::gpui::test]
+fn an_unchanged_find_rebuilds_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let store = seeded_store(cx);
+    let patch_store = store.clone();
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+    inject_patch(vcx, &patch_store);
+    find_term(vcx, "needle");
+    assert_eq!(counter(vcx), "1 of 3", "the term finds its three rows");
+
+    let parses = warp_station::ui::changes::diff_parses();
+    let builds = warp_station::ui::changes::diff_find_builds();
+    let fingerprints = warp_station::ui::changes::patch_fingerprints();
+    for _ in 0..3 {
+        draw(vcx);
+    }
+    assert_eq!(
+        warp_station::ui::changes::diff_parses(),
+        parses,
+        "an idle repaint parses no patch"
+    );
+    assert_eq!(
+        warp_station::ui::changes::diff_find_builds(),
+        builds,
+        "an idle repaint rebuilds no find rows or matches"
+    );
+    assert_eq!(
+        warp_station::ui::changes::patch_fingerprints(),
+        fingerprints,
+        "an idle repaint takes no app-side patch fingerprint"
+    );
+
+    // A new term rebuilds the match list over the cached rows, not the
+    // document or the stored fingerprint.
+    vcx.simulate_input("_two");
+    draw(vcx);
+    assert_eq!(
+        counter(vcx),
+        "1 of 1",
+        "a narrower term refreshes the count"
+    );
+    let after_query = warp_station::ui::changes::diff_find_builds();
+    assert!(after_query > builds, "a changed term rebuilds the matches");
+    assert_eq!(
+        warp_station::ui::changes::diff_parses(),
+        parses,
+        "typing a term does not reparse the document"
+    );
+    assert_eq!(
+        warp_station::ui::changes::patch_fingerprints(),
+        fingerprints,
+        "typing a term does not re-fingerprint the patch"
+    );
+
+    // A re-fetched patch is one new fingerprint at storage and one rebuild of
+    // the find over the new document.
+    let changed = PATCH.replace("needle_two", "needle_four");
+    vcx.update(|_, cx| {
+        patch_store.update(cx, |store, _| {
+            store.change_patch_result = Some((FILE_PATH.into(), false, changed));
+        });
+    });
+    draw(vcx);
+    assert_eq!(
+        counter(vcx),
+        "No matches",
+        "the new document's rows replace the old ones"
+    );
+    assert_eq!(
+        warp_station::ui::changes::patch_fingerprints(),
+        fingerprints + 1,
+        "the new patch is fingerprinted once when stored"
+    );
+    assert!(
+        warp_station::ui::changes::diff_parses() > parses,
+        "the new document is parsed once"
+    );
+    assert!(
+        warp_station::ui::changes::diff_find_builds() > after_query,
+        "the new document rebuilds the find rows"
+    );
+}
+
+/// The diff head's editor verb launches the file in the selected repository,
+/// not the repository-relative path the patch names.
+#[cfg(unix)]
+#[gpui_kit::gpui::test]
+fn the_diff_head_opens_the_repository_file_in_the_editor(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let store = seeded_store(cx);
+    let patch_store = store.clone();
+
+    // a stand-in editor that records the argv it was launched with
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "warp-station-probe-editor-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch editor dir");
+    let output = dir.join("argv.txt");
+    let script = dir.join("code-stub");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .expect("stub editor");
+    let mut perms = std::fs::metadata(&script)
+        .expect("stub metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("stub executable");
+    store.update(cx, |store, _| {
+        store.update_settings(|settings| {
+            settings.repos.vscode_executable = script.to_string_lossy().to_string();
+            settings.repos.vscode_profile = String::new();
+        });
+    });
+
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+    inject_patch(vcx, &patch_store);
+    click(vcx, "diff-open-editor");
+
+    // the editor is spawned detached; wait for its recorded argv
+    let mut args = String::new();
+    for _ in 0..400 {
+        if let Ok(text) = std::fs::read_to_string(&output)
+            && !text.is_empty()
+        {
+            args = text;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let expected = std::path::Path::new("/probe/alpha")
+        .join(FILE_PATH)
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        args.lines().any(|line| line == format!("{expected}:1")),
+        "the editor was launched with the absolute repository path, got {args:?}"
+    );
+}

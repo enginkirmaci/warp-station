@@ -618,6 +618,16 @@ fn pane_keys_walk_from_the_repo_list_into_the_files(cx: &mut TestAppContext) {
         Some("/probe/beta"),
         "Tab crossed into the file list, not the repo list"
     );
+
+    // Shift+Tab is the same move as ←: it hands the keys back to the repo list
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_keystrokes("up");
+    draw(cx);
+    assert_eq!(
+        selection(cx, &store).as_deref(),
+        Some("/probe/alpha"),
+        "Shift+Tab crossed back into the repo list"
+    );
 }
 
 #[gpui::test]
