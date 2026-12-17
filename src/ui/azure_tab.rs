@@ -16,18 +16,20 @@ use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::diff_controls;
 use crate::ui::pull_request::{plural, source_tag};
-use crate::ui::{A11y, icon, resize};
+use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Rgba, ScrollHandle,
     SharedString, Window, div, px,
 };
 use std::rc::Rc;
+use std::sync::Arc;
 use warp_station_core::activity::{
     ActivityRun, ActivitySource, RunDetail, RunJob, RunStage, duration_between,
 };
 use warp_station_core::azure::AzureSnapshot;
-use warpui_kit_core::{list_nav, motion, pane_nav, shell};
+use warp_station_core::github::GitHubSnapshot;
+use warpui_kit_core::{list_nav, pane_nav, shell};
 
 /// The pane width under which the runs column and the run's detail stop
 /// sharing the pane.
@@ -36,6 +38,10 @@ const STACKED_PANE: f32 = 900.;
 const BODY_WIDTH: f32 = 920.;
 /// The log rows one excerpt draws; the tail is where a failure is.
 const LOG_ROWS: usize = 120;
+/// The work-list width under which a run row drops its source tag so the
+/// branch label keeps a readable share of the meta line. The list head still
+/// names the sources that answered.
+const RUN_SOURCE_MIN_W: f32 = 360.;
 
 pub struct AzureView {
     pub store: Entity<Store>,
@@ -44,9 +50,35 @@ pub struct AzureView {
     list_focus: FocusHandle,
     list_scroll: ScrollHandle,
     runs: Vec<ActivityRun>,
+    /// The inputs `runs` was built from: a render reuses the merged, sorted
+    /// list while these match instead of rebuilding it every frame.
+    runs_key: Option<RunListKey>,
+    /// How many times the merged run list has been built; the probes pin the
+    /// per-render cache with it.
+    run_list_builds: u64,
     /// The panes on screen this frame: the run column registers itself while
     /// it is drawn, and the detail's rails register from their own views.
     pane_nav: Rc<pane_nav::PaneNav>,
+}
+
+#[derive(Clone)]
+struct RunListKey {
+    folder: Option<String>,
+    /// The run vectors' heap identity, not the snapshot allocation: keeping
+    /// the snapshot alive (strongly or weakly) would make the store's
+    /// runs-only `Arc::make_mut` clone the whole snapshot, and a runs update
+    /// must still invalidate this list.
+    azure_runs: Option<(usize, usize)>,
+    github_runs: Option<(usize, usize)>,
+    azure_available: bool,
+    github_available: bool,
+    branch: Option<String>,
+    github_shown: bool,
+    azure_shown: bool,
+}
+
+fn runs_identity<T>(runs: &[T]) -> (usize, usize) {
+    (runs.as_ptr() as usize, runs.len())
 }
 
 impl AzureView {
@@ -61,8 +93,62 @@ impl AzureView {
             list_focus: cx.focus_handle(),
             list_scroll: ScrollHandle::default(),
             runs: Vec::new(),
+            runs_key: None,
+            run_list_builds: 0,
             pane_nav,
         }
+    }
+
+    /// Rebuilds the merged run list only when one of its inputs changed: the
+    /// selected folder, either platform's run vector, its availability, the
+    /// branch focus, or which sources are shown.
+    fn refresh_runs(
+        &mut self,
+        folder: Option<&str>,
+        azure: Option<&Arc<AzureSnapshot>>,
+        github: Option<&Arc<GitHubSnapshot>>,
+        cx: &Context<Self>,
+    ) {
+        let store = self.store.read(cx);
+        let branch = store.pipeline_branch.as_deref();
+        let github_shown =
+            folder.is_some_and(|folder| store.source_shown(folder, ActivitySource::GitHub));
+        let azure_shown =
+            folder.is_some_and(|folder| store.source_shown(folder, ActivitySource::Azure));
+        let azure_runs = azure.map(|snapshot| runs_identity(&snapshot.pipelines));
+        let github_runs = github.map(|snapshot| runs_identity(&snapshot.runs));
+        let azure_available = azure.is_some_and(|snapshot| snapshot.available);
+        let github_available = github.is_some_and(|snapshot| snapshot.available);
+        let unchanged = self.runs_key.as_ref().is_some_and(|key| {
+            key.folder.as_deref() == folder
+                && key.branch.as_deref() == branch
+                && key.github_shown == github_shown
+                && key.azure_shown == azure_shown
+                && key.azure_runs == azure_runs
+                && key.github_runs == github_runs
+                && key.azure_available == azure_available
+                && key.github_available == github_available
+        });
+        if unchanged {
+            return;
+        }
+        self.runs = folder.map_or_else(Vec::new, |folder| store.focused_runs(folder));
+        self.runs_key = Some(RunListKey {
+            folder: folder.map(str::to_string),
+            azure_runs,
+            github_runs,
+            azure_available,
+            github_available,
+            branch: branch.map(str::to_string),
+            github_shown,
+            azure_shown,
+        });
+        self.run_list_builds += 1;
+    }
+
+    /// How many times the merged run list has been built, for the probes.
+    pub fn run_list_builds(&self) -> u64 {
+        self.run_list_builds
     }
 
     /// Whether the pane is too narrow for both columns.
@@ -90,32 +176,31 @@ impl Render for AzureView {
         let github = folder
             .as_ref()
             .and_then(|f| self.store.read(cx).github_by_folder.get(f).cloned());
-        let (azure_enabled, github_enabled) = {
-            let store = self.store.read(cx);
-            let settings = store.settings();
+        let (azure_enabled, github_enabled) = self.store.read(cx).settings_with(|settings| {
             (
                 settings.repos.enable_azure_devops,
                 settings.repos.enable_github,
             )
-        };
+        });
         // A probe that settles without an answer is not the same as a
         // repository without a remote: a bad PAT or a logged-out gh must be
         // named, so the empty state says which one to check.
         let (azure_remote, github_remote) = folder
             .as_deref()
             .map(|folder| {
-                let store = self.store.read(cx);
-                let settings = store.settings();
-                (
+                let azure_remote = self.store.read(cx).settings_with(|settings| {
                     warp_station_core::azure::remote_for(
                         std::path::Path::new(folder),
                         &settings.repos.azure_devops_url,
                     )
-                    .is_some(),
-                    store
-                        .selected_entry()
-                        .is_some_and(|repo| repo.github_web_url.is_some()),
-                )
+                    .is_some()
+                });
+                let github_remote = self
+                    .store
+                    .read(cx)
+                    .selected_entry()
+                    .is_some_and(|repo| repo.github_web_url.is_some());
+                (azure_remote, github_remote)
             })
             .unwrap_or((false, false));
         let azure_ok = azure.as_ref().is_some_and(|snapshot| snapshot.available);
@@ -140,13 +225,11 @@ impl Render for AzureView {
 
         // one list, both sources, newest first; a merged pull request's branch
         // focus narrows the same assembly rather than a second one
-        let runs = folder
-            .as_deref()
-            .map_or_else(Vec::new, |folder| self.store.read(cx).focused_runs(folder));
-
+        self.refresh_runs(folder.as_deref(), azure.as_ref(), github.as_ref(), cx);
+        let runs = &self.runs;
         let toolbar = self.render_toolbar(runs.first(), cx);
         let body = self.render_workbench(
-            &runs,
+            runs,
             azure.as_deref().filter(|snapshot| snapshot.available),
             github_ok,
             window,
@@ -237,7 +320,7 @@ impl AzureView {
                     .tooltip(crate::ui::tooltip_text(busy_label))
                     .flex()
                     .items_center()
-                    .child(motion::spinner(
+                    .child(status_spinner(
                         "azure-latest-spinner",
                         "icons/icon-spinner.svg",
                         px(theme::icon_small()),
@@ -308,7 +391,7 @@ impl AzureView {
     }
 
     fn render_workbench(
-        &mut self,
+        &self,
         runs: &[ActivityRun],
         azure: Option<&AzureSnapshot>,
         github_ok: bool,
@@ -323,11 +406,11 @@ impl AzureView {
         let waiting = self.store.read(cx).pipeline_watch_active();
         // the first run is the selection where both columns show; the pane
         // never opens on an empty detail
-        let open = self.store.read(cx).open_run.clone();
+        let has_open = self.store.read(cx).open_run.is_some();
         // a branch focus waiting for the merge-triggered run must not select an
         // older run on the same branch just because it is first
         let watching = self.store.read(cx).pipeline_watch_active();
-        if !stacked && open.is_none() && !runs.is_empty() && !watching {
+        if !stacked && !has_open && !runs.is_empty() && !watching {
             let first = runs[0].clone();
             self.store.update(cx, |store, cx| store.open_run(first, cx));
         }
@@ -337,18 +420,19 @@ impl AzureView {
             .open_run
             .as_ref()
             .map(|open| (open.run.source, open.run.id));
-        self.runs = runs.to_vec();
         let store = self.store.clone();
         let this = cx.entity();
 
         let mut rows = div().flex().flex_col();
         for (ix, run) in runs.iter().enumerate() {
+            let show_source = work_list >= shell::scaled(RUN_SOURCE_MIN_W);
             rows = rows.child(self.render_run_row(
                 ix,
                 run,
                 selected == Some((run.source, run.id)),
                 &store,
                 &this,
+                show_source,
             ));
         }
         if runs.is_empty() {
@@ -525,6 +609,7 @@ impl AzureView {
         selected: bool,
         store: &Entity<Store>,
         _this: &Entity<Self>,
+        show_source: bool,
     ) -> AnyElement {
         let (glyph, color) = run_glyph(run);
         let branch = run.display_branch();
@@ -600,14 +685,24 @@ impl AzureView {
                                     .text_size(px(theme::font_meta()))
                                     .text_color(theme::text_muted())
                                     .when_some(branch, |d, branch| {
-                                        d.child(icon(
+                                        d.child(div().flex_shrink_0().child(icon(
                                             "icons/icon-source-branch.svg",
                                             px(theme::icon_tiny()),
                                             theme::BRANCH,
-                                        ))
+                                        )))
                                         .child(
                                             div()
-                                                .min_w_0()
+                                                .id(SharedString::from(format!(
+                                                    "pipeline-branch-{ix}"
+                                                )))
+                                                .debug_selector({
+                                                    let selector = format!("pipeline-branch-{ix}");
+                                                    move || selector.clone()
+                                                })
+                                                // the branch keeps a readable floor and
+                                                // absorbs what the row has left, instead
+                                                // of being the one item that collapses
+                                                .min_w(px(48.))
                                                 .overflow_hidden()
                                                 .text_ellipsis()
                                                 .font_family(gpui::SharedString::from(
@@ -617,11 +712,13 @@ impl AzureView {
                                                 .text_color(theme::text_dim())
                                                 .child(branch),
                                         )
-                                        .child("·")
+                                        .child(div().flex_shrink_0().child("·"))
                                     })
-                                    .child(run.state_word())
-                                    .child("·")
-                                    .child(source_tag(run.source.label())),
+                                    .child(div().flex_shrink_0().child(run.state_word()))
+                                    .when(show_source, |d| {
+                                        d.child(div().flex_shrink_0().child("·"))
+                                            .child(source_tag(run.source.label()))
+                                    }),
                             ),
                     )
                     .children(age.map(|age| {
@@ -636,9 +733,9 @@ impl AzureView {
     }
 
     /// The selected run's detail, or the empty state that says how to pick one.
-    fn run_detail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn run_detail(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
-        let Some(open) = store.open_run.clone() else {
+        let Some(open) = store.open_run.as_ref() else {
             return diff_controls::state(if self.stacked(cx) {
                 "Select a run"
             } else {
@@ -905,7 +1002,7 @@ fn run_glyph_element(id: &str, name: &str, glyph: &'static str, color: Rgba) -> 
             .tooltip(crate::ui::tooltip_text(format!("Running {name}")))
             .flex()
             .items_center()
-            .child(motion::spinner(
+            .child(status_spinner(
                 SharedString::from(format!("{id}-spinner")),
                 "icons/icon-spinner.svg",
                 px(theme::icon_medium()),
@@ -941,7 +1038,7 @@ fn run_strip(run: &ActivityRun, following: bool) -> AnyElement {
                         .tooltip(crate::ui::tooltip_text("Run in progress"))
                         .flex()
                         .items_center()
-                        .child(motion::spinner(
+                        .child(status_spinner(
                             "run-strip-spinner",
                             "icons/icon-spinner.svg",
                             px(theme::icon_tiny()),
@@ -1078,7 +1175,7 @@ fn stage_card(ix: usize, stage: &RunStage) -> AnyElement {
                         )))
                         .flex()
                         .items_center()
-                        .child(motion::spinner(
+                        .child(status_spinner(
                             SharedString::from(format!("run-stage-spin-{ix}")),
                             "icons/icon-spinner.svg",
                             px(theme::icon_small()),
@@ -1163,7 +1260,7 @@ fn step_row(stage_ix: usize, job_ix: usize, step_ix: usize, step: &RunJob) -> An
                 )))
                 .flex()
                 .items_center()
-                .child(motion::spinner(
+                .child(status_spinner(
                     SharedString::from(spinner_id),
                     "icons/icon-spinner.svg",
                     px(theme::icon_tiny()),
@@ -1224,7 +1321,7 @@ fn job_row(stage_ix: usize, job_ix: usize, job: &RunJob) -> AnyElement {
         .text_size(px(theme::font_body()))
         .text_color(theme::text())
         .child(if glyph == "icons/icon-spinner.svg" {
-            motion::spinner(
+            status_spinner(
                 SharedString::from(spinner_id),
                 "icons/icon-spinner.svg",
                 px(theme::icon_small()),

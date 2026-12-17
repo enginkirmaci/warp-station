@@ -11,14 +11,14 @@
 use crate::store::{ReviewerCandidate, Store};
 use crate::theme;
 use crate::ui::pull_request::{plural, short_sha, source_tag, split_button};
-use crate::ui::{A11y, icon};
+use crate::ui::{A11y, icon, status_spinner};
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Window, div, px};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use warp_station_core::activity::ActivitySource;
 use warp_station_core::azure::{PULL_DESCRIPTION_MAX_CHARS, PULL_TITLE_MAX_CHARS};
 use warp_station_core::model::ComparePreview;
-use warpui_kit_core::{field, motion, shell};
+use warpui_kit_core::{field, shell};
 use warpui_kit_picker::{
     FilteredPicker, OverlayAnchor, PanelChrome, PickerBody, PickerData, PickerIcons, PickerItem,
     PickerRow, PickerSpec, PickerTarget, Selection, TriggerScale,
@@ -746,7 +746,7 @@ impl NewPullView {
                 .text_size(px(theme::font_control()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::on_accent())
-                .child(motion::spinner(
+                .child(status_spinner(
                     "new-pull-spinner",
                     "icons/icon-spinner.svg",
                     px(theme::icon_small()),
@@ -961,7 +961,7 @@ fn preview_body(
 }
 
 fn files_body(preview: &ComparePreview) -> AnyElement {
-    let (adds, dels) = preview.line_counts();
+    let totals = preview.line_counts();
     let mut list = div().flex().flex_col();
     for file in &preview.files {
         let (dir, name) = split_path(&file.path);
@@ -1004,22 +1004,31 @@ fn files_body(preview: &ComparePreview) -> AnyElement {
                         )
                         .child(div().flex_shrink_0().child(name)),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .gap_1p5()
-                        .font_family(theme::code_font())
-                        .child(
+                .when(
+                    file.additions.is_some() || file.deletions.is_some(),
+                    |row| {
+                        row.child(
                             div()
-                                .text_color(theme::SUCCESS_BRIGHT)
-                                .child(format!("+{}", file.additions.unwrap_or(0))),
+                                .flex_shrink_0()
+                                .flex()
+                                .gap_1p5()
+                                .font_family(theme::code_font())
+                                .when_some(file.additions, |row, added| {
+                                    row.child(
+                                        div()
+                                            .text_color(theme::SUCCESS_BRIGHT)
+                                            .child(format!("+{added}")),
+                                    )
+                                })
+                                .when_some(file.deletions, |row, deleted| {
+                                    row.child(
+                                        div()
+                                            .text_color(theme::DANGER)
+                                            .child(format!("−{deleted}")),
+                                    )
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_color(theme::DANGER)
-                                .child(format!("−{}", file.deletions.unwrap_or(0))),
-                        ),
+                    },
                 ),
         );
     }
@@ -1027,20 +1036,34 @@ fn files_body(preview: &ComparePreview) -> AnyElement {
         .flex()
         .flex_col()
         .child(list)
-        .child(
-            div()
-                .pt_2()
-                .flex()
-                .gap_2()
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_meta()))
-                .child(
-                    div()
-                        .text_color(theme::SUCCESS_BRIGHT)
-                        .child(format!("+{adds}")),
-                )
-                .child(div().text_color(theme::DANGER).child(format!("−{dels}"))),
-        )
+        .when_some(totals, |column, (adds, dels)| {
+            column.child(
+                div()
+                    .pt_2()
+                    .flex()
+                    .gap_2()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_meta()))
+                    .child(
+                        div()
+                            .text_color(theme::SUCCESS_BRIGHT)
+                            .child(format!("+{adds}")),
+                    )
+                    .child(div().text_color(theme::DANGER).child(format!("−{dels}"))),
+            )
+        })
+        .when(preview.stats_truncated, |column| {
+            column.child(
+                div()
+                    .pt_2()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(format!(
+                        "Line counts cover the first {} files.",
+                        warp_station_core::git::read::MAX_DIFF_LINE_STAT_FILES
+                    )),
+            )
+        })
         .into_any_element()
 }
 
@@ -1289,7 +1312,7 @@ fn branch_picker_data(
         footer: None,
         fonts: theme::active_tokens(),
         accent: theme::accent_ink(),
-        show_tooltips: store_read.settings().general.show_tooltips,
+        show_tooltips: store_read.settings_with(|settings| settings.general.show_tooltips),
         refreshing: false,
     }
 }

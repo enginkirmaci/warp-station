@@ -9,12 +9,12 @@
 //! is one `gh pr` subcommand, so the view never guesses what the platform will
 //! allow — the policy card says what it knows and the merge says the rest.
 
-use crate::store::{OpenPull, Pane, Store};
+use crate::store::{OpenPull, Pane, PullPatchFiles, Store};
 use crate::theme;
 use crate::ui::diff_controls;
 use crate::ui::file_tree;
 use crate::ui::markdown as md;
-use crate::ui::{A11y, icon, resize};
+use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Entity, FocusHandle, FontWeight, MouseButton, Rgba, ScrollHandle,
@@ -24,11 +24,12 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::TextareaState;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use warp_station_core::github::{
     CheckState, GitHubCheck, GitHubCommit, GitHubFilePatch, GitHubPull, PullAction,
 };
 use warp_station_core::settings::DiffViewMode;
-use warpui_kit_core::{field, list_nav, motion, pane_nav, shell};
+use warpui_kit_core::{field, list_nav, pane_nav, shell};
 use warpui_kit_diff::{DiffScrollHandles, render_diff_with_scroll};
 
 /// The status strip's height, as the design's 44.
@@ -40,8 +41,9 @@ const STACKED_COLUMN: f32 = 900.;
 /// The reading column the description and the comments keep inside the tab.
 const READING: f32 = 760.;
 /// The one state glyph that turns. A running check and a running policy draw
-/// it through [`state_glyph`], which swaps it for `motion::spinner` instead of
-/// painting the path, so a caller never has to know how the turn is built.
+/// it through [`state_glyph`], which swaps it for the capped status spinner
+/// instead of painting the path, so a caller never has to know how the turn is
+/// built.
 const RUNNING_GLYPH: &str = "icons/icon-spinner.svg";
 
 /// Whether a caller asked for the running state. One literal, so the check
@@ -134,6 +136,17 @@ pub struct PullRequestView {
     /// The panes on screen this frame: the rail registers itself while its
     /// inner tab is the one drawn.
     pane_nav: Rc<pane_nav::PaneNav>,
+    /// The description body's `SharedString`, reused while the pull still
+    /// carries the same text: markdown gets a refcount instead of a fresh copy
+    /// of the body every frame. No snapshot reference is kept: any strong or
+    /// weak `Arc<OpenPull>` here would make the store's `Arc::make_mut` copy
+    /// the whole pull, files included, on every merge-state flip.
+    description: Option<SharedString>,
+    /// The patch allocations the last render drew from, for the probes. They
+    /// are replaced whole in the store (never `Arc::make_mut`), so holding
+    /// them does not defeat copy-on-write.
+    rendered_diff: Option<Arc<PullPatchFiles>>,
+    rendered_commit_files: Option<Arc<PullPatchFiles>>,
 }
 
 impl PullRequestView {
@@ -183,6 +196,9 @@ impl PullRequestView {
             commit_count: 0,
             commit_file_count: 0,
             pane_nav,
+            description: None,
+            rendered_diff: None,
+            rendered_commit_files: None,
         }
     }
 
@@ -219,6 +235,14 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Tab and Shift+Tab are pane moves before any modifier guard: Shift
+        // is the whole of the backward move, so a `modified()` check first
+        // would swallow it.
+        if event.keystroke.key == "tab"
+            && let Some(dir) = pane_nav::direction(event)
+        {
+            return self.pane_nav.move_from(&self.files_focus, dir, window, cx);
+        }
         if event.keystroke.modifiers.modified() {
             return false;
         }
@@ -434,6 +458,35 @@ impl PullRequestView {
         self.checks_open = false;
         self.primary_menu = false;
         self.review_menu = false;
+        self.description = None;
+    }
+
+    /// The description markdown gets the cached `SharedString` while the pull
+    /// body is unchanged; a changed body re-reads once.
+    fn description_text(&mut self, open: &OpenPull) -> SharedString {
+        let body = open
+            .pull
+            .as_ref()
+            .map(|pull| pull.body.as_str())
+            .unwrap_or_default();
+        if let Some(cached) = &self.description
+            && cached.as_ref() == body
+        {
+            return cached.clone();
+        }
+        let text = SharedString::from(body);
+        self.description = Some(text.clone());
+        text
+    }
+
+    /// The patch cache allocation the last render shared, for the probes.
+    pub fn rendered_diff(&self) -> Option<Arc<PullPatchFiles>> {
+        self.rendered_diff.clone()
+    }
+
+    /// The commit-file cache allocation the last render shared, for the probes.
+    pub fn rendered_commit_files(&self) -> Option<Arc<PullPatchFiles>> {
+        self.rendered_commit_files.clone()
     }
 }
 
@@ -442,6 +495,9 @@ impl Render for PullRequestView {
         let this = cx.entity();
         self.tree_view = self.store.read(cx).tree_view();
         let Some(open) = self.store.read(cx).open_pull.clone() else {
+            self.description = None;
+            self.rendered_diff = None;
+            self.rendered_commit_files = None;
             return div().into_any_element();
         };
         let number = open.item.number;
@@ -473,22 +529,19 @@ impl Render for PullRequestView {
         // both caches are keyed by (folder, number)/(folder, sha): the rows
         // this view draws belong to the repository of the open pull request,
         // never to another repository's request with the same number
-        let diff = store
-            .pull_diff
-            .get(&(open.folder.clone(), number))
-            .cloned()
-            .flatten();
-        let commit_files = commit_sha
-            .as_ref()
-            .and_then(|sha| {
-                store
-                    .pull_commit_files
-                    .get(&(open.folder.clone(), sha.clone()))
-                    .cloned()
-            })
-            .flatten();
+        let diff = store.pull_diff.get(&(open.folder.clone(), number)).cloned();
+        let commit_files = commit_sha.as_ref().and_then(|sha| {
+            store
+                .pull_commit_files
+                .get(&(open.folder.clone(), sha.clone()))
+                .cloned()
+        });
+        self.rendered_diff = diff.clone();
+        self.rendered_commit_files = commit_files.clone();
+        let diff_files = diff.as_deref().and_then(|files| files.as_deref());
+        let commit_files = commit_files.as_deref().and_then(|files| files.as_deref());
         let acting = store.pull_acting;
-        let show_tooltips = store.settings().general.show_tooltips;
+        let show_tooltips = store.settings_with(|settings| settings.general.show_tooltips);
         let repo_name = store
             .selected_entry()
             .map(|repo| repo.name.clone())
@@ -497,20 +550,13 @@ impl Render for PullRequestView {
         let pull = open.pull.as_ref();
         let merging = open.merging;
         let merge_armed = open.merge_armed;
+        let description = self.description_text(&open);
         let body = match self.tab {
-            PullTab::Overview => self.overview(pull, &open, window, cx, &this),
-            PullTab::Files => {
-                self.files_tab(pull, diff.as_deref(), window, cx, &this, show_tooltips)
+            PullTab::Overview => self.overview(pull, &open, description, window, cx, &this),
+            PullTab::Files => self.files_tab(pull, diff_files, window, cx, &this, show_tooltips),
+            PullTab::Commits => {
+                self.commits_tab(pull, commit_files, &open, window, cx, &this, show_tooltips)
             }
-            PullTab::Commits => self.commits_tab(
-                pull,
-                commit_files.as_deref(),
-                &open,
-                window,
-                cx,
-                &this,
-                show_tooltips,
-            ),
         };
 
         let pane = div()
@@ -671,6 +717,7 @@ impl PullRequestView {
         &self,
         pull: Option<&GitHubPull>,
         open: &OpenPull,
+        description: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
         this: &Entity<Self>,
@@ -700,7 +747,7 @@ impl PullRequestView {
             .flex_col()
             .gap_4()
             .child(self.policy_card(pull, this))
-            .child(description_card(pull))
+            .child(description_card(pull, description))
             .child(self.comments_section(pull, window, cx));
         let side = div()
             .flex_grow(1.)
@@ -2540,7 +2587,7 @@ fn head_actions(
                     d.bg(theme::raised()).text_color(theme::text_muted())
                 })
                 .when(merging, |d| {
-                    d.child(motion::spinner(
+                    d.child(status_spinner(
                         "pull-merge-spinner",
                         "icons/icon-spinner.svg",
                         px(theme::icon_small()),
@@ -2703,7 +2750,7 @@ pub(crate) fn split_button(
         .into_any_element()
 }
 
-fn description_card(pull: &GitHubPull) -> AnyElement {
+fn description_card(pull: &GitHubPull, description: SharedString) -> AnyElement {
     let body = if pull.body.trim().is_empty() {
         div()
             .p_4()
@@ -2718,7 +2765,7 @@ fn description_card(pull: &GitHubPull) -> AnyElement {
             .text_color(theme::text())
             .child(md::text_view_markdown(
                 gpui::ElementId::Name("pull-description".into()),
-                SharedString::from(pull.body.clone()),
+                description,
             ))
             .into_any_element()
     };
@@ -2997,7 +3044,7 @@ fn check_row(ix: usize, check: &GitHubCheck) -> AnyElement {
             theme::DANGER,
         )
         .into_any_element(),
-        CheckState::Running => motion::spinner(
+        CheckState::Running => status_spinner(
             SharedString::from(format!("pull-check-spinner-{ix}")),
             "icons/icon-spinner.svg",
             px(theme::icon_small()),
@@ -3137,7 +3184,7 @@ pub(crate) fn state_glyph(
             .tooltip(crate::ui::tooltip_text(format!("Running {name}")))
             .flex()
             .items_center()
-            .child(motion::spinner(
+            .child(status_spinner(
                 SharedString::from(format!("{id}-{name}-spinner")),
                 "icons/icon-spinner.svg",
                 size,

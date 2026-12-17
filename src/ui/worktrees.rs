@@ -5,11 +5,11 @@
 
 use crate::store::Store;
 use crate::theme;
-use crate::ui::{danger_button, neutral_button, primary_button};
+use crate::ui::{danger_button, neutral_button, primary_button, status_spinner};
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 use warp_station_core::model::WorktreeRow;
-use warpui_kit_core::{motion, shell};
+use warpui_kit_core::shell;
 
 pub struct WorktreesView {
     store: Entity<Store>,
@@ -116,7 +116,7 @@ impl Render for WorktreesView {
                     .gap_2()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_muted())
-                    .child(motion::spinner(
+                    .child(status_spinner(
                         "worktrees-loading",
                         "icons/icon-spinner.svg",
                         px(theme::icon_small()),

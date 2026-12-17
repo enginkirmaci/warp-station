@@ -3,14 +3,18 @@
 //! #7 in repo B are different requests, and before this the second one read the
 //! first one's patch — repo A's rows rendered under repo B's header.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use gpui::prelude::*;
+use gpui::{AppContext, Entity, Render, TestAppContext, VisualTestContext, Window, div};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use warp_station::net::{NetCommand, UiEvent};
 use warp_station::store::{OpenPull, Store};
-use warp_station_core::github::{GitHubFilePatch, GitHubItem, GitHubPull};
+use warp_station::ui::pull_request::PullRequestView;
+use warp_station_core::github::{GitHubCommit, GitHubFilePatch, GitHubItem, GitHubPull};
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::SettingsService;
+use warpui_kit_core::pane_nav;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -79,7 +83,7 @@ fn store_on(
     });
     store.update(cx, |store, _| {
         store.selected_repo = Some(owner.clone());
-        store.open_pull = Some(OpenPull {
+        store.open_pull = Some(Arc::new(OpenPull {
             folder: owner,
             item: GitHubItem {
                 number: 7,
@@ -94,7 +98,7 @@ fn store_on(
             failed: false,
             merging: false,
             merge_armed: false,
-        });
+        }));
     });
     (store, net_rx)
 }
@@ -121,8 +125,7 @@ fn the_same_number_in_two_repositories_does_not_collide(cx: &mut TestAppContext)
         let files = store
             .pull_diff
             .get(&("/probe/alpha".to_string(), 7))
-            .cloned()
-            .flatten()
+            .and_then(|files| files.as_ref().as_ref())
             .expect("repo A's patch is cached under its own folder");
         assert_eq!(files[0].path, "alpha/only.rs");
         assert!(
@@ -169,8 +172,7 @@ fn the_same_number_in_two_repositories_does_not_collide(cx: &mut TestAppContext)
         let files = store
             .pull_diff
             .get(&("/probe/beta".to_string(), 7))
-            .cloned()
-            .flatten()
+            .and_then(|files| files.as_ref().as_ref())
             .expect("repo B's own patch lands under B");
         assert_eq!(files[0].path, "beta/only.rs");
     });
@@ -240,5 +242,178 @@ fn reopening_the_same_number_asks_again(cx: &mut TestAppContext) {
     assert!(
         answered || asked.iter().any(|ask| ask == "/probe/beta#7"),
         "beta's Files tab asked for its own patch (asked: {asked:?}, answered: {answered})"
+    );
+}
+
+struct Host {
+    view: Entity<PullRequestView>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        div().size_full().flex().flex_col().child(self.view.clone())
+    }
+}
+
+fn draw(vcx: &mut VisualTestContext) {
+    vcx.run_until_parked();
+    vcx.update(|window, cx| drop(window.draw(cx)));
+}
+
+fn click(vcx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    draw(vcx);
+}
+
+/// A render hands the view the store's `Arc`s: the open snapshot, the patch
+/// rows and the commit's files are shared allocations, never deep copies made
+/// per frame.
+#[gpui_kit::gpui::test]
+fn render_shares_the_open_pull_and_patch_caches(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (store, _rx) = store_on(cx, "shared-pointers", "/probe/alpha", "Alpha seven");
+    let files = vec![GitHubFilePatch {
+        path: "src/a.rs".into(),
+        status: "M".into(),
+        additions: 1,
+        deletions: 0,
+        patch: "x".repeat(8192),
+    }];
+    let commit = GitHubCommit {
+        oid: "cafe1234".into(),
+        headline: "Share the snapshot".into(),
+        author: None,
+        committed_at: None,
+    };
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        let open = Arc::make_mut(store.open_pull.as_mut().expect("open pull"));
+        open.pull = Some(GitHubPull {
+            number: 7,
+            body: "A description the markdown card draws".into(),
+            files: files.clone(),
+            commits: vec![commit.clone()],
+            ..Default::default()
+        });
+        store
+            .pull_diff
+            .insert(("/probe/alpha".into(), 7), Some(files.clone()));
+        store.pull_commit_files.insert(
+            ("/probe/alpha".into(), commit.oid.clone()),
+            Some(files.clone()),
+        );
+        cx.notify();
+    });
+
+    let store_pull_ptr = cx.read_entity(&store, |s, _| {
+        Arc::as_ptr(s.open_pull.as_ref().expect("open pull")) as usize
+    });
+    let store_diff = cx.read_entity(&store, |s, _| {
+        s.pull_diff
+            .get(&("/probe/alpha".into(), 7))
+            .cloned()
+            .expect("patch cached")
+    });
+    let store_commit_files = cx.read_entity(&store, |s, _| {
+        s.pull_commit_files
+            .get(&("/probe/alpha".into(), commit.oid.clone()))
+            .cloned()
+            .expect("commit files cached")
+    });
+
+    let handle = store.clone();
+    let (host, vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx
+            .new(|cx| PullRequestView::new(handle, Rc::new(pane_nav::PaneNav::new()), window, cx));
+        Host { view }
+    });
+    let view = vcx.read_entity(&host, |host, _| host.view.clone());
+    draw(vcx);
+
+    let (after_render_pull, open_strong) = vcx.read_entity(&store, |s, _| {
+        let open = s.open_pull.as_ref().expect("open pull");
+        (Arc::as_ptr(open) as usize, Arc::strong_count(open))
+    });
+    assert_eq!(
+        after_render_pull, store_pull_ptr,
+        "the render keeps the store's OpenPull allocation instead of cloning it"
+    );
+    assert_eq!(
+        open_strong, 1,
+        "the rendered view retains no reference to the open pull"
+    );
+    let rendered_diff = vcx
+        .read_entity(&view, |view, _| view.rendered_diff())
+        .expect("the render drew the cached patch");
+    assert!(
+        Arc::ptr_eq(&rendered_diff, &store_diff),
+        "the render shares the cached patch allocation instead of cloning its rows"
+    );
+
+    click(vcx, "pull-tab-commits");
+    let rendered_commit_files = vcx
+        .read_entity(&view, |view, _| view.rendered_commit_files())
+        .expect("the Commits tab drew the cached commit files");
+    assert!(
+        Arc::ptr_eq(&rendered_commit_files, &store_commit_files),
+        "the render shares the cached commit-file allocation"
+    );
+    assert_eq!(
+        store_pull_ptr,
+        vcx.read_entity(
+            &store,
+            |s, _| Arc::as_ptr(s.open_pull.as_ref().expect("open pull")) as usize
+        ),
+        "the rendered snapshot is still the store's live allocation"
+    );
+}
+
+/// The view caches the description text but never holds any reference to the
+/// store's `Arc<OpenPull>`: otherwise arming or merging a pull request would
+/// make the store's `Arc::make_mut` deep-copy the whole pull, files included,
+/// on every state flip.
+#[gpui_kit::gpui::test]
+fn a_rendered_pull_view_does_not_keep_the_open_pull_alive(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (store, _rx) = store_on(cx, "weak-open", "/probe/alpha", "Weakly held");
+    let handle = store.clone();
+    let (_host, mut vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx
+            .new(|cx| PullRequestView::new(handle, Rc::new(pane_nav::PaneNav::new()), window, cx));
+        Host { view }
+    });
+    draw(&mut vcx);
+
+    let (strong, before) = vcx.read_entity(&store, |s, _| {
+        let open = s.open_pull.as_ref().expect("open pull");
+        (Arc::strong_count(open), Arc::as_ptr(open) as usize)
+    });
+    assert_eq!(
+        strong, 1,
+        "the rendered view keeps the open pull only weakly"
+    );
+
+    vcx.update_entity(&store, |s: &mut Store, cx| {
+        assert_eq!(
+            Arc::strong_count(s.open_pull.as_ref().expect("open pull")),
+            1,
+            "nothing holds the open pull strongly while it is mutated"
+        );
+        Arc::make_mut(s.open_pull.as_mut().expect("open pull")).merging = true;
+        cx.notify();
+    });
+    draw(&mut vcx);
+    let after = vcx.read_entity(&store, |s, _| {
+        Arc::as_ptr(s.open_pull.as_ref().expect("open pull")) as usize
+    });
+    assert_eq!(
+        before, after,
+        "a merge-state flip mutates the open pull in place instead of cloning it"
     );
 }

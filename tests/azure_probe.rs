@@ -9,8 +9,10 @@
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use warp_station::net::{NetCommand, UiEvent};
-use warp_station::store::Store;
+use warp_station::store::{Pane, Store, WorkspaceTab};
+use warp_station::ui::azure_tab::AzureView;
 use warp_station::ui::window::MainWindow;
 use warp_station_core::activity::RunState;
 use warp_station_core::azure::{
@@ -19,6 +21,7 @@ use warp_station_core::azure::{
 };
 use warp_station_core::github::{GitHubRun, GitHubSnapshot};
 use warp_station_core::repo_store::RepoEntry;
+use warpui_kit_core::pane_nav;
 
 fn entry(name: &str, path: &str) -> RepoEntry {
     RepoEntry {
@@ -289,6 +292,22 @@ fn selecting_a_hidden_tab_reloads_it(cx: &mut TestAppContext) {
     draw(cx);
     // the setup's own passes are not what this probe is about
     while net_rx.try_recv().is_ok() {}
+    // Opening the window may have started the initial eager pass; settle it
+    // without stamping the freshness clock so the tab's own kick is exercised.
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::GitHubSettled {
+                items: vec![("/probe/alpha".into(), GitHubSnapshot::default())],
+            },
+            cx,
+        );
+        s.on_net_event(
+            UiEvent::AzureSettled {
+                items: vec![("/probe/alpha".into(), AzureSnapshot::default())],
+            },
+            cx,
+        );
+    });
 
     // a programmatic tab change asks for nothing
     cx.update_entity(&store, |s: &mut Store, cx| {
@@ -1523,4 +1542,332 @@ fn the_azure_new_pull_form_keeps_the_platform_caps_visible(cx: &mut TestAppConte
         .filter(|command| matches!(command, NetCommand::AzurePullCreate { .. }))
         .count();
     assert_eq!(creates, 0, "Create is dead while a field is over its cap");
+}
+
+/// The merged run list is a projection: a repaint with the same snapshot
+/// allocations, branch focus and shown sources reuses the built list, and only
+/// a changed input rebuilds and re-sorts it.
+#[gpui::test]
+fn the_run_list_is_rebuilt_only_when_its_inputs_change(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "run-list-cache");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.update_settings(|settings| {
+            settings.repos.enable_azure_devops = true;
+            settings.repos.azure_devops_pat = "pat".into();
+            settings.repos.enable_github = true;
+            settings.repos.github_executable = std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+        });
+        s.select_repo("/probe/alpha", cx);
+        s.azure_by_folder.insert(
+            "/probe/alpha".into(),
+            std::sync::Arc::new(AzureSnapshot {
+                available: true,
+                pipelines: vec![run(9, "20261102.4", false), run(7, "20261102.3", false)],
+                ..Default::default()
+            }),
+        );
+        s.github_by_folder.insert(
+            "/probe/alpha".into(),
+            std::sync::Arc::new(GitHubSnapshot {
+                url: Some("https://github.com/o/alpha".into()),
+                available: true,
+                runs: vec![github_run(31, "2026-11-02T09:30:00Z", Some("success"))],
+                ..Default::default()
+            }),
+        );
+        cx.notify();
+    });
+
+    let handle = store.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| {
+        AzureView::new(handle, Rc::new(pane_nav::PaneNav::new()), cx)
+    });
+    let builds = |vcx: &mut gpui::VisualTestContext, view: &gpui::Entity<AzureView>| {
+        vcx.read_entity(view, |view, _| view.run_list_builds())
+    };
+
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("azure-runs-column").is_some(),
+        "the list draws"
+    );
+    assert!(vcx.debug_bounds("pipeline-run-0").is_some());
+    assert!(vcx.debug_bounds("pipeline-run-1").is_some());
+    assert!(vcx.debug_bounds("pipeline-run-2").is_some());
+    assert_eq!(
+        builds(vcx, &view),
+        1,
+        "the first render builds the list once"
+    );
+
+    draw(vcx);
+    assert_eq!(
+        builds(vcx, &view),
+        1,
+        "a repaint with the same inputs reuses the built list"
+    );
+
+    // a new snapshot allocation is a new input
+    vcx.update_entity(&store, |s: &mut Store, cx| {
+        s.azure_by_folder.insert(
+            "/probe/alpha".into(),
+            std::sync::Arc::new(AzureSnapshot {
+                available: true,
+                pipelines: vec![run(9, "20261102.4", false), run(7, "20261102.3", false)],
+                ..Default::default()
+            }),
+        );
+        cx.notify();
+    });
+    draw(vcx);
+    assert_eq!(builds(vcx, &view), 2, "a new snapshot rebuilds the list");
+
+    // the branch focus narrows the same merged projection
+    vcx.update_entity(&store, |s: &mut Store, cx| {
+        s.pipeline_branch = Some("feat/x".into());
+        cx.notify();
+    });
+    draw(vcx);
+    assert_eq!(builds(vcx, &view), 3, "a branch focus rebuilds the list");
+    assert!(vcx.debug_bounds("pipeline-run-0").is_some());
+    assert!(
+        vcx.debug_bounds("pipeline-run-1").is_none(),
+        "only the branch's Actions run is on the list"
+    );
+
+    // hiding a source changes the same input set
+    vcx.update_entity(&store, |s: &mut Store, cx| {
+        s.update_settings(|settings| settings.repos.enable_github = false);
+        cx.notify();
+    });
+    draw(vcx);
+    assert_eq!(builds(vcx, &view), 4, "a hidden source rebuilds the list");
+    assert!(
+        vcx.debug_bounds("pipeline-run-0").is_none(),
+        "the branch's only run came from the hidden source"
+    );
+    assert!(vcx.debug_bounds("runs-empty-branch").is_some());
+
+    // A runs-only update mutates the snapshot in place: the view's cache must
+    // not retain the snapshot (strongly or weakly), and the new run vector
+    // must still invalidate the built list.
+    let (azure_ptr, azure_strong) = vcx.read_entity(&store, |s, _| {
+        let snapshot = s
+            .azure_by_folder
+            .get("/probe/alpha")
+            .expect("azure snapshot");
+        (
+            std::sync::Arc::as_ptr(snapshot) as usize,
+            std::sync::Arc::strong_count(snapshot),
+        )
+    });
+    assert_eq!(azure_strong, 1, "the run view holds no snapshot reference");
+    let mut fresh_run = run(10, "20261102.5", false);
+    fresh_run.branch = Some("refs/heads/feat/x".into());
+    vcx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::AzureRunsLoaded {
+                folder: "/probe/alpha".into(),
+                runs: Some(vec![fresh_run]),
+                budget: Default::default(),
+            },
+            cx,
+        );
+    });
+    draw(vcx);
+    assert_eq!(
+        vcx.read_entity(&store, |s, _| {
+            std::sync::Arc::as_ptr(s.azure_by_folder.get("/probe/alpha").expect("snapshot"))
+                as usize
+        }),
+        azure_ptr,
+        "a runs-only update mutates the snapshot in place"
+    );
+    assert_eq!(
+        builds(vcx, &view),
+        5,
+        "a changed run vector rebuilds the list"
+    );
+    assert!(vcx.debug_bounds("pipeline-run-0").is_some());
+}
+
+/// Shift+Tab is a pane move even though it carries a modifier: the Azure
+/// Files rail must hand the keys back to the pull request list.
+#[gpui::test]
+fn shift_tab_walks_back_from_the_azure_files_rail(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "azure-shift-tab");
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    seed_azure(
+        &store,
+        AzureSnapshot {
+            available: true,
+            pulls: vec![AzureItem {
+                number: 214,
+                title: "Sync the bridge".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        cx,
+    );
+    click(cx, "detail-tab-pulls");
+    click(cx, "PR-az-214");
+    seed_pull(&store, cx, Vec::new());
+    click(cx, "azure-pull-tab-files");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::AzurePullFilesLoaded {
+                folder: "/probe/alpha".into(),
+                number: 214,
+                files: Some(vec![AzureFile {
+                    path: "src/main.rs".into(),
+                    change: "edit".into(),
+                }]),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    click(cx, "azure-pull-file-0");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("pr-head-focused").is_none(),
+        "the files rail owns the keys before the backward move"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("pr-head-focused").is_some(),
+        "Shift+Tab walks back to the pull request list"
+    );
+}
+
+/// The same pull request number in another repository is another pull
+/// request: its tab, file cursor, folds and composer start clean.
+#[gpui::test]
+fn the_azure_pull_state_is_keyed_by_the_repository_too(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "azure-pull-folder-key");
+    cx.update_entity(&store, |s: &mut Store, _| {
+        s.replace_repos(vec![
+            entry("alpha", "/probe/alpha"),
+            entry("beta", "/probe/beta"),
+        ]);
+    });
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    for folder in ["/probe/alpha", "/probe/beta"] {
+        cx.update_entity(&store, |s: &mut Store, cx| {
+            s.azure_by_folder.insert(
+                folder.to_string(),
+                std::sync::Arc::new(AzureSnapshot {
+                    available: true,
+                    pulls: vec![AzureItem {
+                        number: 214,
+                        title: "Sync the bridge".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            );
+            cx.notify();
+        });
+    }
+    draw(cx);
+
+    let item = || AzureItem {
+        number: 214,
+        title: "Sync the bridge".into(),
+        ..Default::default()
+    };
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.select_repo("/probe/alpha", cx);
+        s.open_detail_tab(WorkspaceTab::PullRequests, cx);
+        s.open_azure_pull(item(), cx);
+    });
+    draw(cx);
+    click(cx, "azure-pull-tab-files");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::AzurePullFilesLoaded {
+                folder: "/probe/alpha".into(),
+                number: 214,
+                files: Some(vec![AzureFile {
+                    path: "src/main.rs".into(),
+                    change: "edit".into(),
+                }]),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("azure-pull-files").is_some());
+    click(cx, "azure-pull-folder-src");
+    assert!(
+        cx.debug_bounds("azure-pull-file-0").is_none(),
+        "the folder is folded before the repository switch"
+    );
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.select_repo("/probe/beta", cx);
+        s.open_detail_tab(WorkspaceTab::PullRequests, cx);
+        s.open_azure_pull(item(), cx);
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("azure-pull").is_some(),
+        "the same number opens in the new repository"
+    );
+    assert!(
+        cx.debug_bounds("azure-pull-overview").is_some(),
+        "the other repository's pull request starts on Overview"
+    );
+    assert!(
+        cx.debug_bounds("azure-pull-files").is_none(),
+        "the Files tab does not leak into the other repository's pull request"
+    );
+}
+
+/// At the narrowest work list the run row keeps the branch readable instead
+/// of letting it shrink to an ellipsis while the state and source keep theirs.
+#[gpui::test]
+fn the_run_row_keeps_the_branch_readable_at_the_narrow_list(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "run-branch-width");
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    let mut long = run(9, "20261102.4", false);
+    long.branch = Some("refs/heads/feature/reconcile-the-checkout-list".into());
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.set_pane_width(Pane::WorkList, 240., cx);
+    });
+    draw(cx);
+    seed_azure(
+        &store,
+        AzureSnapshot {
+            available: true,
+            pipelines: vec![long],
+            ..Default::default()
+        },
+        cx,
+    );
+    click(cx, "detail-tab-pipelines");
+    draw(cx);
+    let row = cx
+        .debug_bounds("pipeline-run-0")
+        .expect("the run row draws");
+    let branch = cx
+        .debug_bounds("pipeline-branch-0")
+        .expect("the branch label draws");
+    assert!(
+        branch.size.width >= gpui::px(40.),
+        "the branch label keeps a readable width: {:?}",
+        branch.size.width
+    );
+    assert!(
+        branch.origin.x >= row.origin.x,
+        "the branch stays inside its row"
+    );
 }

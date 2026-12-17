@@ -14,6 +14,7 @@ use crate::store::Store;
 use crate::theme;
 use crate::ui::A11y;
 use crate::ui::icon;
+use crate::ui::status_spinner;
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -263,7 +264,7 @@ fn ghost_busy(label: &'static str) -> gpui::AnyElement {
         .border_color(theme::ghost_border())
         .bg(theme::ghost_bg())
         .text_color(theme::text_dim())
-        .child(warpui_kit_core::motion::spinner(
+        .child(status_spinner(
             "dialog-scan-spinner",
             "icons/icon-spinner.svg",
             px(theme::icon_tiny()),
@@ -743,20 +744,20 @@ impl CloneDialog {
         // default destination: the PARENT of the first existing scan
         // root — roots are repo folders themselves, and cloning into one would
         // nest a repo inside another repo's working tree
-        let default_dest = store
-            .read(cx)
-            .settings()
-            .repos
-            .repo_scan_folders
-            .iter()
-            .flatten()
-            .find(|f| std::path::Path::new(f).is_dir())
-            .and_then(|f| {
-                std::path::Path::new(f)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-            })
-            .unwrap_or_default();
+        let default_dest = store.read(cx).settings_with(|settings| {
+            settings
+                .repos
+                .repo_scan_folders
+                .iter()
+                .flatten()
+                .find(|f| std::path::Path::new(f).is_dir())
+                .and_then(|f| {
+                    std::path::Path::new(f)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                })
+                .unwrap_or_default()
+        });
         let destination = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("path to clone into")

@@ -4,9 +4,11 @@
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::path::PathBuf;
-use warp_station::net::{GitAction, NetCommand, UiEvent};
+use warp_station::net::{GitAction, MergeActionKind, NetCommand, UiEvent};
 use warp_station::store::{Store, WorkspaceTab};
+use warp_station::ui::merge::MergePage;
 use warp_station::ui::window::MainWindow;
+use warp_station_core::git::merge::{MergeOperation, MergeSession};
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::RepoSortMode;
 
@@ -1866,7 +1868,7 @@ fn a_pull_request_opens_beside_the_list(cx: &mut TestAppContext) {
     );
 
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(ready_pull(1));
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(ready_pull(1));
         cx.notify();
     });
     draw(cx);
@@ -1961,7 +1963,7 @@ fn the_pull_request_tabs_swap_their_bodies(cx: &mut TestAppContext) {
         committed_at: None,
     }];
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(pull);
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(pull);
         cx.notify();
     });
     draw(cx);
@@ -1996,7 +1998,7 @@ fn the_pull_request_verbs_send_one_command(cx: &mut TestAppContext) {
     draw(cx);
     click(cx, "detail-tab-pulls");
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(ready_pull(0));
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(ready_pull(0));
         cx.notify();
     });
     draw(cx);
@@ -2041,7 +2043,7 @@ fn the_pull_request_menu_hangs_under_its_trigger_and_closes(cx: &mut TestAppCont
     draw(cx);
     click(cx, "detail-tab-pulls");
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(ready_pull(0));
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(ready_pull(0));
         cx.notify();
     });
     draw(cx);
@@ -2342,6 +2344,7 @@ fn the_form_previews_the_branches(cx: &mut TestAppContext) {
             committed_at: None,
             files: 1,
         }],
+        stats_truncated: false,
     };
     cx.update_entity(&store, |s: &mut Store, cx| {
         if let Some(form) = s.new_pull.as_mut() {
@@ -2735,7 +2738,7 @@ fn the_files_rail_stacks_under_900(cx: &mut TestAppContext) {
         committed_at: None,
     }];
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(pull);
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(pull);
         cx.notify();
     });
     draw(cx);
@@ -2795,7 +2798,7 @@ fn the_comment_composer_posts_its_words(cx: &mut TestAppContext) {
     draw(cx);
     click(cx, "detail-tab-pulls");
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(ready_pull(0));
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(ready_pull(0));
         cx.notify();
     });
     draw(cx);
@@ -2843,7 +2846,7 @@ fn the_merge_takes_two_presses_and_passing_checks(cx: &mut TestAppContext) {
         url: None,
     });
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(blocked);
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(blocked);
         cx.notify();
     });
     draw(cx);
@@ -2857,7 +2860,7 @@ fn the_merge_takes_two_presses_and_passing_checks(cx: &mut TestAppContext) {
     assert!(sent_merges(&net_rx).is_empty(), "a failed check blocks it");
 
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(ready_pull(0));
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(ready_pull(0));
         cx.notify();
     });
     draw(cx);
@@ -4350,7 +4353,7 @@ fn the_pane_keys_walk_into_the_pull_request_files_rail(cx: &mut TestAppContext) 
         },
     ];
     cx.update_entity(&store, |s: &mut Store, cx| {
-        s.open_pull.as_mut().unwrap().pull = Some(pull);
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(pull);
         cx.notify();
     });
     draw(cx);
@@ -4390,6 +4393,19 @@ fn the_pane_keys_walk_into_the_pull_request_files_rail(cx: &mut TestAppContext) 
     assert!(
         cx.debug_bounds("pull-diff-src/b.rs").is_some(),
         "→ at the rail never wraps back into the pull request list"
+    );
+
+    // Shift+Tab is the backward pane move: the modifier guard must not
+    // swallow it before the pane order can see it.
+    assert!(
+        cx.debug_bounds("pr-head-focused").is_none(),
+        "the files rail owns the keys before the backward move"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("pr-head-focused").is_some(),
+        "Shift+Tab walks the keys back to the pull request list"
     );
 }
 
@@ -4564,7 +4580,6 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
                 snapshot: None,
                 branches: Vec::new(),
                 recent: Vec::new(),
-                unpushed: None,
                 stashes: Vec::new(),
             },
             cx,
@@ -4592,4 +4607,338 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
         cx.debug_bounds("detail-refresh-busy").is_none(),
         "both reads settled, so the icon is back"
     );
+}
+
+/// An idle repaint of the work list shares its converted rows and its visible
+/// vector: a filter or sort change rebuilds only the visible vector, and only
+/// a new snapshot rebuilds the converted rows.
+#[gpui::test]
+fn the_work_list_reuses_its_items_until_the_source_or_query_moves(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "list-cache", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 0, 2, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-issues");
+    draw(cx);
+
+    let items = warp_station::ui::pr_issues::activity_item_builds();
+    let visible = warp_station::ui::pr_issues::visible_item_builds();
+    for _ in 0..3 {
+        draw(cx);
+    }
+    assert_eq!(
+        warp_station::ui::pr_issues::activity_item_builds(),
+        items,
+        "an idle repaint reuses the converted ActivityItems"
+    );
+    assert_eq!(
+        warp_station::ui::pr_issues::visible_item_builds(),
+        visible,
+        "an idle repaint reuses the filtered/sorted visible vector"
+    );
+
+    click(cx, "issue-filter");
+    cx.simulate_keystrokes("1 0 1");
+    draw(cx);
+    let after_query = warp_station::ui::pr_issues::visible_item_builds();
+    assert!(
+        after_query > visible,
+        "a new term rebuilds the visible vector"
+    );
+    assert_eq!(
+        warp_station::ui::pr_issues::activity_item_builds(),
+        items,
+        "a new term does not reconvert the snapshot rows"
+    );
+
+    click(cx, "issue-sort");
+    click(cx, "issue-sort-comments");
+    draw(cx);
+    let after_sort = warp_station::ui::pr_issues::visible_item_builds();
+    assert!(
+        after_sort > after_query,
+        "a new sort rebuilds the visible vector"
+    );
+    assert_eq!(
+        warp_station::ui::pr_issues::activity_item_builds(),
+        items,
+        "a new sort does not reconvert the snapshot rows"
+    );
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        let mut snapshot = s
+            .github_by_folder
+            .get("/probe/alpha")
+            .unwrap()
+            .as_ref()
+            .clone();
+        snapshot.issues.push(github_item(999, false));
+        s.github_by_folder
+            .insert("/probe/alpha".into(), std::sync::Arc::new(snapshot));
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        warp_station::ui::pr_issues::activity_item_builds() > items,
+        "a new snapshot reconverts its rows"
+    );
+    assert!(
+        warp_station::ui::pr_issues::visible_item_builds() > after_sort,
+        "a new snapshot rebuilds the visible vector"
+    );
+}
+
+/// A runs-only snapshot update mutates the store's snapshot in place: the
+/// view's cache must not hold a strong reference that would force
+/// `Arc::make_mut` to copy every issue/work item, and the unchanged issue
+/// rows must not be reconverted.
+#[gpui::test]
+fn a_runs_only_update_does_not_clone_the_issue_snapshot(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "list-weak", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 0, 2, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-issues");
+    draw(cx);
+
+    let before = cx.read_entity(&store, |s, _| {
+        let snapshot = s.github_by_folder.get("/probe/alpha").expect("snapshot");
+        (
+            std::sync::Arc::as_ptr(snapshot) as usize,
+            std::sync::Arc::strong_count(snapshot),
+        )
+    });
+    assert_eq!(
+        before.1, 1,
+        "the rendered work list holds the snapshot only weakly"
+    );
+    let items = warp_station::ui::pr_issues::activity_item_builds();
+    let visible = warp_station::ui::pr_issues::visible_item_builds();
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        let snapshot = s
+            .github_by_folder
+            .get_mut("/probe/alpha")
+            .expect("snapshot");
+        std::sync::Arc::make_mut(snapshot).runs = Vec::new();
+        cx.notify();
+    });
+    draw(cx);
+
+    let after = cx.read_entity(&store, |s, _| {
+        std::sync::Arc::as_ptr(s.github_by_folder.get("/probe/alpha").expect("snapshot")) as usize
+    });
+    assert_eq!(
+        before.0, after,
+        "a runs-only update mutates the snapshot in place"
+    );
+    assert_eq!(
+        warp_station::ui::pr_issues::activity_item_builds(),
+        items,
+        "an unchanged issue list is not reconverted for a runs update"
+    );
+    assert_eq!(
+        warp_station::ui::pr_issues::visible_item_builds(),
+        visible,
+        "an unchanged visible list is not rebuilt for a runs update"
+    );
+}
+
+/// A large work list is virtualized: only the rows in the viewport are built,
+/// and scrolling builds the next viewport instead of the whole list.
+#[gpui::test]
+fn a_large_work_list_builds_only_the_visible_rows(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "list-virtual", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 0, 240, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-issues");
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("Issue-gh-100").is_some(),
+        "the first row draws"
+    );
+    assert!(
+        cx.debug_bounds("Issue-gh-339").is_none(),
+        "a row far below the viewport is not built"
+    );
+    let initial = warp_station::ui::pr_issues::activity_row_builds();
+    assert!(
+        initial < 80,
+        "only the viewport rows are built, not all 240: built {initial}"
+    );
+    click(cx, "Issue-gh-100");
+    let built = warp_station::ui::pr_issues::activity_row_builds();
+
+    let row = cx.debug_bounds("Issue-gh-100").expect("the first row");
+    let at = row.center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-2400.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("Issue-gh-100").is_none(),
+        "the wheel scrolled the first row out of the viewport"
+    );
+    let after_scroll = warp_station::ui::pr_issues::activity_row_builds();
+    let scrolled_builds = after_scroll.saturating_sub(built);
+    assert!(
+        scrolled_builds > 0,
+        "scrolling builds the newly visible rows"
+    );
+    assert!(
+        scrolled_builds < 240,
+        "scrolling builds only the viewport, not the whole list: built {scrolled_builds}"
+    );
+
+    // End walks the keyboard cursor to the last row and brings it into view.
+    cx.simulate_keystrokes("end");
+    draw(cx);
+    assert_eq!(
+        store.read_with(cx, |s: &Store, _| {
+            s.open_activity(false).map(|open| open.number)
+        }),
+        Some(339),
+        "End selects the last issue in the virtualized list"
+    );
+    assert!(
+        cx.debug_bounds("Issue-gh-339").is_some(),
+        "the cursor's row is built after the list scrolls to it"
+    );
+}
+
+/// A virtualized work-list row is laid out as its own root, so it has to
+/// stretch to the column: otherwise its fill and its press target stop at its
+/// content (the same defect the Changes lists fixed).
+#[gpui::test]
+fn the_work_list_rows_span_the_column_and_take_a_press_anywhere(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "list-width", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 0, 2, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-issues");
+
+    let list = cx.debug_bounds("issue-list").expect("the list draws");
+    for selector in ["Issue-gh-100", "Issue-gh-101"] {
+        let row = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} draws"));
+        assert_eq!(
+            row.origin.x, list.origin.x,
+            "{selector} starts at the list's edge"
+        );
+        assert_eq!(
+            row.size.width, list.size.width,
+            "{selector} spans the list, not its own content"
+        );
+    }
+
+    // the first row is the automatic selection; a press on the second row's
+    // empty right side still opens it
+    let row = cx.debug_bounds("Issue-gh-101").expect("the second row");
+    cx.simulate_click(
+        gpui::point(
+            list.origin.x + list.size.width - gpui::px(24.),
+            row.center().y,
+        ),
+        gpui::Modifiers::default(),
+    );
+    draw(cx);
+    assert_eq!(
+        store.read_with(cx, |s: &Store, _| s
+            .open_issue
+            .as_ref()
+            .map(|o| o.item.number)),
+        Some(101),
+        "a press on the row's right side opens it"
+    );
+}
+
+/// Abort confirms only the repository it was armed on: switching the target
+/// chip (or moving the session's generation) disarms it.
+#[gpui::test]
+fn the_merge_abort_confirm_does_not_follow_a_target_switch(cx: &mut TestAppContext) {
+    let (store, net_rx) = scratch_store(
+        cx,
+        "merge-abort-target",
+        vec![entry("alpha", "/probe/alpha"), entry("beta", "/probe/beta")],
+    );
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.merge_ops
+            .insert("/probe/alpha".into(), MergeOperation::Merge);
+        s.merge_ops
+            .insert("/probe/beta".into(), MergeOperation::Merge);
+        s.selected_repo = Some("/probe/alpha".into());
+        s.merge = Some(MergeSession {
+            operation: MergeOperation::Merge,
+            files: Vec::new(),
+        });
+        s.merge_loaded_for = Some("/probe/alpha".into());
+        s.merge_generation = 1;
+        cx.notify();
+    });
+    let (_window, cx) = cx.add_window_view(|_window, cx| MergePage::new(store.clone(), cx));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("merge-abort").is_some(),
+        "the stopped merge draws both verbs"
+    );
+
+    // arm Abort on alpha, then switch the chip to beta
+    click(cx, "merge-abort");
+    click(cx, "merge-repo-chip");
+    draw(cx);
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.merge_loading = false;
+        s.merge = Some(MergeSession {
+            operation: MergeOperation::Merge,
+            files: Vec::new(),
+        });
+        s.merge_loaded_for = Some("/probe/beta".into());
+        cx.notify();
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+
+    // one press is the arm, not the abort: the old target's arm must be gone
+    click(cx, "merge-abort");
+    let aborted = std::iter::from_fn(|| net_rx.try_recv().ok()).any(|command| {
+        matches!(
+            command,
+            NetCommand::MergeAction {
+                action: MergeActionKind::Abort,
+                ..
+            }
+        )
+    });
+    assert!(!aborted, "the target switch disarmed Abort");
+
+    // and a generation move disarms it on the same target too
+    click(cx, "merge-abort");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.merge_generation = s.merge_generation.wrapping_add(1);
+        s.merge = Some(MergeSession {
+            operation: MergeOperation::Merge,
+            files: Vec::new(),
+        });
+        cx.notify();
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+    click(cx, "merge-abort");
+    let aborted = std::iter::from_fn(|| net_rx.try_recv().ok()).any(|command| {
+        matches!(
+            command,
+            NetCommand::MergeAction {
+                action: MergeActionKind::Abort,
+                ..
+            }
+        )
+    });
+    assert!(!aborted, "a generation move disarmed Abort");
 }

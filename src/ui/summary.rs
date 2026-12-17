@@ -5,7 +5,7 @@
 
 use crate::store::{Pane, Store};
 use crate::theme;
-use crate::ui::{A11y, icon, resize};
+use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 use warpui_kit_markdown::LiveEditorState;
@@ -59,10 +59,13 @@ impl SummaryPage {
             return;
         }
         self.loading = true;
-        let settings = self.store.read(cx).settings();
-        let folder =
-            warp_station_core::notes::resolve_store_root(&settings.general.notes_store_path)
-                .join("Summaries");
+        let folder = self
+            .store
+            .read(cx)
+            .settings_with(|settings| {
+                warp_station_core::notes::resolve_store_root(&settings.general.notes_store_path)
+            })
+            .join("Summaries");
         let keep = self.selected.clone();
         cx.spawn(async move |this, cx| {
             let (files, selected, text) = cx
@@ -186,13 +189,12 @@ impl SummaryPage {
                 d.bg(theme::raised()).text_color(theme::text_muted())
             })
             .child(if busy {
-                warpui_kit_core::motion::spinner(
+                status_spinner(
                     "summary-spinner",
                     "icons/icon-spinner.svg",
                     px(theme::icon_small()),
                     theme::text_muted(),
                 )
-                .into_any_element()
             } else {
                 icon(
                     "icons/icon-agent-sparkle.svg",

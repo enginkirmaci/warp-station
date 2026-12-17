@@ -17,7 +17,7 @@ use crate::ui::pull_request::{
     Shape, avatar, comment_card, menu_divider, menu_item, menu_shell, plain_button,
     plain_button_in, plural, source_tag, split_button, state_glyph,
 };
-use crate::ui::{A11y, icon, resize};
+use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Rgba, ScrollHandle,
@@ -31,7 +31,7 @@ use warp_station_core::azure::{
     AzureFile, AzurePolicy, AzurePull, AzurePullAction, AzureThread, AzureUser,
 };
 use warp_station_core::settings::DiffViewMode;
-use warpui_kit_core::{field, list_nav, motion, pane_nav, shell};
+use warpui_kit_core::{field, list_nav, pane_nav, shell};
 use warpui_kit_diff::{DiffScrollHandles, render_diff_with_scroll};
 
 const STRIP_HEIGHT: f32 = 44.;
@@ -85,8 +85,10 @@ pub struct AzurePullView {
     reviewer_menu: bool,
     /// The "Add a comment" composer.
     comment: Entity<TextareaState>,
-    /// The pull request the view's own state belongs to.
-    showing: Option<u64>,
+    /// The pull request the view's own state belongs to: the repository and
+    /// number, so the same number in another repository is a different pull
+    /// request and starts on a clean tab, file cursor, folds and composer.
+    showing: Option<(String, u64)>,
     /// The view is the whole detail pane: the workbench's list is not beside it.
     pub stacked: bool,
     /// The detail column's width: the Files rail reads it.
@@ -174,6 +176,14 @@ impl AzurePullView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Tab and Shift+Tab are pane moves before any modifier guard: Shift
+        // is the whole of the backward move, so a `modified()` check first
+        // would swallow it.
+        if event.keystroke.key == "tab"
+            && let Some(dir) = pane_nav::direction(event)
+        {
+            return self.pane_nav.move_from(&self.files_focus, dir, window, cx);
+        }
         if event.keystroke.modifiers.modified() {
             return false;
         }
@@ -300,11 +310,21 @@ impl AzurePullView {
         }
     }
 
-    fn reset_for(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.showing == Some(number) {
+    fn reset_for(
+        &mut self,
+        folder: &str,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .showing
+            .as_ref()
+            .is_some_and(|(showing, showing_number)| showing == folder && *showing_number == number)
+        {
             return;
         }
-        self.showing = Some(number);
+        self.showing = Some((folder.to_string(), number));
         self.tab = AzureTab::Overview;
         self.file_ix = 0;
         self.files_folded.clear();
@@ -324,8 +344,7 @@ impl Render for AzurePullView {
         let Some(open) = self.store.read(cx).open_azure_pull.clone() else {
             return div().into_any_element();
         };
-        let number = open.item.number;
-        self.reset_for(number, window, cx);
+        self.reset_for(&open.folder, open.item.number, window, cx);
         // a comment that landed empties the composer it was written in
         if self
             .store
@@ -357,7 +376,7 @@ impl Render for AzurePullView {
         }
 
         let store = self.store.read(cx);
-        let show_tooltips = store.settings().general.show_tooltips;
+        let show_tooltips = store.settings_with(|settings| settings.general.show_tooltips);
         let repo_name = store
             .selected_entry()
             .map(|repo| repo.name.clone())
@@ -587,7 +606,7 @@ impl AzurePullView {
                         })
                     })
                     .when(acting, |d| {
-                        d.child(motion::spinner(
+                        d.child(status_spinner(
                             "azure-complete-spinner",
                             "icons/icon-spinner.svg",
                             px(theme::icon_small()),

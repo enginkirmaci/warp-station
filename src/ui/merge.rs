@@ -7,7 +7,7 @@
 
 use crate::store::{Pane, Store};
 use crate::theme;
-use crate::ui::{icon, neutral_button, primary_button, resize, tooltip_text};
+use crate::ui::{icon, neutral_button, primary_button, resize, status_spinner, tooltip_text};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Render, ScrollHandle,
@@ -22,7 +22,7 @@ use warp_station_core::git::merge::{
 };
 use warpui_kit_core::a11y::A11y;
 use warpui_kit_core::controls::icon_button;
-use warpui_kit_core::{motion, shell};
+use warpui_kit_core::shell;
 use warpui_kit_diff::{
     AlignedOptions, AlignedRow, AlignedSide, aligned_pane_head, aligned_pick_box, lang_from_path,
     render_aligned, row_height, visible_window,
@@ -146,9 +146,10 @@ pub struct MergePage {
     seed_reading: Option<String>,
     /// A stamp check is out; a second one does not start until it answers.
     checking_external: bool,
-    /// Abort took its first click; the second one throws the operation away.
-    /// Every other destructive verb in the app arms the same way.
-    abort_armed: bool,
+    /// The target whose Abort took its first click; the second one throws that
+    /// operation away. Keying it to the folder means a switch to another
+    /// stopped repository can never confirm the old one's abort.
+    abort_armed: Option<String>,
 }
 
 struct ShownFile {
@@ -206,7 +207,7 @@ impl MergePage {
             show_base: false,
             seed_reading: None,
             checking_external: false,
-            abort_armed: false,
+            abort_armed: None,
         }
     }
 
@@ -794,6 +795,7 @@ impl Render for MergePage {
             self.checking_external = false;
             self.switch_blocked = false;
             self.active_conflict = 0;
+            self.abort_armed = None;
         }
         let Some(target) = target else {
             return div().size_full().into_any_element();
@@ -959,6 +961,7 @@ impl MergePage {
                             this.selected = 0;
                             this.shown = None;
                             this.result = None;
+                            this.abort_armed = None;
                             this.store.update(cx, |store, cx| {
                                 store.select_merge_folder(picked.clone(), cx);
                             });
@@ -995,7 +998,7 @@ impl MergePage {
             move |_, _, cx| {
                 let folder = folder.clone();
                 entity.update(cx, |this, cx| {
-                    this.abort_armed = false;
+                    this.abort_armed = None;
                     this.store
                         .update(cx, |store, cx| store.continue_merge(folder, cx));
                 });
@@ -1011,7 +1014,7 @@ impl MergePage {
         session: &MergeSession,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let armed = self.abort_armed;
+        let armed = self.abort_armed.as_deref() == Some(target);
         let label = if armed {
             "Confirm abort"
         } else {
@@ -1040,13 +1043,13 @@ impl MergePage {
             .text_color(if armed { theme::DANGER } else { theme::text() })
             .hover(|s| s.bg(theme::raised()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.abort_armed {
-                    this.abort_armed = false;
+                if this.abort_armed.as_deref() == Some(folder.as_str()) {
+                    this.abort_armed = None;
                     let folder = folder.clone();
                     this.store
                         .update(cx, |store, cx| store.abort_merge(folder, cx));
                 } else {
-                    this.abort_armed = true;
+                    this.abort_armed = Some(folder.clone());
                     cx.notify();
                 }
             }))
@@ -1842,7 +1845,7 @@ fn loading(target: &str) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(motion::spinner(
+                .child(status_spinner(
                     "merge-loading",
                     "icons/icon-spinner.svg",
                     px(16.),
