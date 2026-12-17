@@ -185,7 +185,7 @@ const BRANCH_W: f32 = 260.;
 /// spans the branch selector exactly.
 const PICKER_PANEL_INSET: f32 = 8.;
 /// The commit box's height: the message over its row of verbs. It carries the
-/// commit button, the Amend arm and (with ahead commits) Commit & Push, so the
+/// commit button, its overflow and (with ahead commits) Commit & Push, so the
 /// row is wider than it used to be and the well above it keeps its room.
 const COMMIT_BOX_H: f32 = 210.;
 /// The Merge Changes rail's cap: five rows plus its head, so a long conflict
@@ -268,6 +268,8 @@ pub struct ChangesView {
     menu_focus: FocusHandle,
     /// The history row's pointer card: Copy SHA and Copy subject.
     commit_menu: Option<CommitMenu>,
+    /// The commit card's overflow card, anchored at the button that opened it.
+    commit_options: Option<gpui::Point<gpui::Pixels>>,
     commit_message: Entity<TextareaState>,
     history_open: bool,
     /// Hash of the drilled-in commit (None = the list view).
@@ -586,6 +588,7 @@ impl ChangesView {
             branch_ui,
             menu_focus,
             commit_menu: None,
+            commit_options: None,
             commit_message,
             history_open: false,
             drilled_commit: None,
@@ -687,6 +690,7 @@ impl ChangesView {
         self.history_open = false;
         self.drilled_commit = None;
         self.commit_menu = None;
+        self.commit_options = None;
         self.detail_armed = None;
         self.detail_patches.clear();
         self.detail_requests.clear();
@@ -722,6 +726,11 @@ impl ChangesView {
             open = true;
             cx.notify();
         }
+        if self.commit_options.take().is_some() {
+            self.amend_armed = false;
+            open = true;
+            cx.notify();
+        }
         open
     }
 
@@ -729,6 +738,28 @@ impl ChangesView {
         if self.commit_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn close_commit_options(&mut self, cx: &mut Context<Self>) {
+        let had_menu = self.commit_options.take().is_some();
+        let was_armed = std::mem::take(&mut self.amend_armed);
+        if had_menu || was_armed {
+            cx.notify();
+        }
+    }
+
+    fn open_commit_options(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_branch_menu(cx);
+        self.commit_menu = None;
+        self.amend_armed = false;
+        self.commit_options = Some(at);
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
     }
 
     /// A right press on a history row: the row becomes the list's selection
@@ -850,6 +881,95 @@ impl ChangesView {
                     .child(card),
             );
         // deferred, after the list and the drill-down it hangs over
+        Some(gpui::deferred(catcher).with_priority(1).into_any_element())
+    }
+
+    /// The commit card's overflow card: the destructive tip rewrite lives
+    /// behind the kebab instead of competing with Commit for the primary row.
+    /// The first press arms the amend, the second confirms it with the box's
+    /// text; the card stays up for the two-step confirmation.
+    fn render_commit_options(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let at = self.commit_options?;
+        let Some(head) = self.store.read(cx).head_commit_message() else {
+            self.commit_options = None;
+            self.amend_armed = false;
+            return None;
+        };
+        let subject = head.lines().next().unwrap_or("").to_string();
+        let armed = self.amend_armed;
+        let mut card = crate::ui::pull_request::menu_shell("commit-options-menu");
+        card = card.child(
+            div()
+                .px_2()
+                .py_1()
+                .truncate()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(if armed {
+                    format!("Rewrites: {subject}")
+                } else {
+                    "Commit options".to_string()
+                }),
+        );
+        let store = self.store.clone();
+        let message = self.commit_message.clone();
+        let view = cx.entity();
+        card = card.child(crate::ui::pull_request::menu_item(
+            "commit-options-amend",
+            "icons/icon-undo.svg",
+            if armed {
+                "Confirm amend"
+            } else {
+                "Amend last commit"
+            },
+            true,
+            move |_, _, cx| {
+                if armed {
+                    let text = message.read(cx).value().to_string();
+                    if !text.trim().is_empty() {
+                        store.update(cx, |s, cx| s.run_git(GitAction::Amend(text.clone()), cx));
+                    }
+                    view.update(cx, |this, cx| {
+                        this.amend_armed = false;
+                        this.close_commit_options(cx);
+                    });
+                } else {
+                    view.update(cx, |this, cx| {
+                        this.amend_armed = true;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+        let close = {
+            let this = cx.entity();
+            move |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                this.update(cx, |view, cx| view.close_commit_options(cx));
+            }
+        };
+        let catcher = div()
+            .id("commit-options-catcher")
+            .debug_selector(|| "commit-options-catcher".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_commit_options(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, close.clone())
+            .on_mouse_down(MouseButton::Right, close)
+            .child(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::BottomRight)
+                    .position(at)
+                    .offset(gpui::point(px(0.), px(-6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            );
         Some(gpui::deferred(catcher).with_priority(1).into_any_element())
     }
 
@@ -1426,6 +1546,9 @@ impl Render for ChangesView {
         let want_history =
             self.store.read(cx).active_detail_tab() == crate::store::WorkspaceTab::History;
         if want_history != self.history_open {
+            // the commit card (and its overflow) belongs to the Changes body
+            self.commit_options = None;
+            self.amend_armed = false;
             if want_history {
                 self.open_history(cx);
             } else {
@@ -1709,6 +1832,7 @@ impl Render for ChangesView {
             // the row menus paint last: they are the tab's topmost layer
             // while they are up
             .children(self.render_branch_menu(cx))
+            .children(self.render_commit_options(cx))
     }
 }
 
@@ -4566,91 +4690,9 @@ impl ChangesView {
         // generation chip ("working… Cancel") painted past the card edge and
         // the Cancel control was unreachable.
         let mut button_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
-        // Amend is an arm, not a click: taking the tip back is a rewrite, so
-        // the first press only arms it and says what it will rewrite. A
-        // repository with no commits has nothing to amend, and the arm is
-        // hidden then rather than failing on the press.
-        let head = self.store.read(cx).head_commit_message();
-        let amend_armed = self.amend_armed;
-        if let Some(head) = head {
-            let arm_subject = head.lines().next().unwrap_or("").to_string();
-            let store = self.store.clone();
-            let message = self.commit_message.clone();
-            let view = cx.entity();
-            button_row = button_row.child(
-                div()
-                    .id("commit-amend")
-                    .debug_selector(|| "commit-amend".into())
-                    .a11y_toggle(
-                        if amend_armed {
-                            "Amend the last commit (armed)"
-                        } else {
-                            "Amend the last commit"
-                        },
-                        amend_armed,
-                    )
-                    .tooltip(crate::ui::tooltip_text(if amend_armed {
-                        format!("Rewrites: {arm_subject}")
-                    } else {
-                        "Amend the last commit".to_string()
-                    }))
-                    .flex_shrink_0()
-                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
-                    .px_3()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if amend_armed {
-                        theme::accent()
-                    } else {
-                        theme::line_strong()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(theme::font_control()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if amend_armed {
-                        theme::accent_ink()
-                    } else {
-                        theme::text()
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .on_click(move |_, _, cx| {
-                        if amend_armed {
-                            let text = message.read(cx).value().to_string();
-                            // an empty box hands the amend back to git's
-                            // own message rule (`--amend` keeps the subject),
-                            // so the button never rewrites a blank body over
-                            // a real one
-                            if !text.trim().is_empty() {
-                                store.update(cx, |s, cx| {
-                                    s.run_git(GitAction::Amend(text.clone()), cx)
-                                });
-                            }
-                            view.update(cx, |this, cx| {
-                                this.amend_armed = false;
-                                cx.notify();
-                            });
-                        } else {
-                            view.update(cx, |this, cx| {
-                                this.amend_armed = true;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .child(icon(
-                        "icons/icon-undo.svg",
-                        px(theme::icon_small()),
-                        if amend_armed {
-                            theme::accent_ink()
-                        } else {
-                            theme::text_dim()
-                        },
-                    ))
-                    .child(if amend_armed { "Confirm" } else { "Amend" }),
-            );
-        }
+        // A repository with no commits has nothing to amend, so the overflow
+        // that carries the rewrite is hidden then rather than failing on use.
+        let has_head = self.store.read(cx).head_commit_message().is_some();
 
         button_row = button_row.child({
             let store = self.store.clone();
@@ -4895,6 +4937,37 @@ impl ChangesView {
                             })
                             .child("Cancel"),
                     ),
+            );
+        }
+        if has_head {
+            let view = cx.entity();
+            button_row = button_row.child(
+                div()
+                    .id("commit-options")
+                    .debug_selector(|| "commit-options".into())
+                    .a11y_button("More commit actions")
+                    .tooltip(crate::ui::tooltip_text("More commit actions".to_string()))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .w(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme::text_dim())
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    .on_click(move |event, window, cx| {
+                        let at = event.position();
+                        view.update(cx, |this, cx| {
+                            this.open_commit_options(at, window, cx);
+                        });
+                    })
+                    .child(icon(
+                        "icons/icon-ellipsis-vertical.svg",
+                        px(theme::icon_small()),
+                        theme::text_dim(),
+                    )),
             );
         }
         card = card.child(button_row);

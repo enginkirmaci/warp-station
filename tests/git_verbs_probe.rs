@@ -124,28 +124,42 @@ fn drain(net_rx: &async_channel::Receiver<NetCommand>) -> Vec<GitAction> {
     actions
 }
 
-/// Amend is an arm: the first press only arms the button, the second rewrites
-/// the tip with the box's text. A repository with no commits offers neither.
+/// Amend lives in the commit card's overflow, away from the primary row. It is
+/// still an arm: the first press only arms the item, the second rewrites the
+/// tip with the box's text.
 #[gpui::test]
 fn amend_arms_before_it_rewrites(cx: &mut TestAppContext) {
     let (_store, net_rx, cx) = open(cx, "amend-arm", 0, Vec::new());
     click(cx, "commit-message");
     cx.simulate_input("a better subject");
     draw(cx);
-
-    click(cx, "commit-amend");
     assert!(
-        drain(&net_rx).is_empty(),
-        "the first press only arms the rewrite"
+        cx.debug_bounds("commit-amend").is_none(),
+        "Amend no longer competes with Commit in the primary row"
     );
 
-    click(cx, "commit-amend");
+    click(cx, "commit-options");
+    click(cx, "commit-options-amend");
+    assert!(
+        drain(&net_rx).is_empty(),
+        "the first press only arms the rewrite in the overflow card"
+    );
+    assert!(
+        cx.debug_bounds("commit-options-amend").is_some(),
+        "the overflow stays open for the confirmation"
+    );
+
+    click(cx, "commit-options-amend");
     assert!(
         matches!(
             drain(&net_rx).as_slice(),
             [GitAction::Amend(message)] if message == "a better subject"
         ),
         "the second press amends with the box's text"
+    );
+    assert!(
+        cx.debug_bounds("commit-options-menu").is_none(),
+        "the overflow closes once the rewrite is sent"
     );
 }
 
