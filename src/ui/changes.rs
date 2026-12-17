@@ -4562,7 +4562,10 @@ impl ChangesView {
                     }),
             );
 
-        let mut button_row = div().flex().flex_row().items_center().gap_2();
+        // The row can wrap on a narrow file column: without it the active
+        // generation chip ("working… Cancel") painted past the card edge and
+        // the Cancel control was unreachable.
+        let mut button_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
         // Amend is an arm, not a click: taking the tip back is a rewrite, so
         // the first press only arms it and says what it will rewrite. A
         // repository with no commits has nothing to amend, and the arm is
@@ -4683,6 +4686,7 @@ impl ChangesView {
                 .tooltip(crate::ui::tooltip_text(label))
                 .cursor_pointer()
                 .flex_1()
+                .min_w_0()
                 .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
                 .rounded(px(6.))
                 .flex()
@@ -4748,6 +4752,10 @@ impl ChangesView {
                 })
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(theme::font_control()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
@@ -4818,33 +4826,31 @@ impl ChangesView {
             let store = self.store.clone();
             button_row = button_row.child(
                 div()
+                    .id("wand-cancel")
+                    .debug_selector(|| "wand-cancel".into())
+                    .a11y_button("Cancel generation")
+                    .tooltip(crate::ui::tooltip_text("Cancel generation".to_string()))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .px_2p5()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::line_strong())
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::accent_ink())
+                    .gap_1p5()
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.cancel_wand(cx)))
                     .child(icon(
-                        "icons/icon-wand.svg",
+                        "icons/icon-close.svg",
                         px(theme::icon_small()),
-                        theme::accent_ink(),
+                        theme::text_dim(),
                     ))
-                    .child("working…")
-                    // the one run can hang on a dead harness; never leave the
-                    // box without a way out
-                    .child(
-                        div()
-                            .id("wand-cancel")
-                            .debug_selector(|| "wand-cancel".into())
-                            .a11y_button("Cancel generation")
-                            .cursor_pointer()
-                            .ml_2()
-                            .px_1p5()
-                            .rounded(px(4.))
-                            .text_color(theme::text_dim())
-                            .hover(|s| s.bg(theme::hover_bg()).text_color(theme::text()))
-                            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.cancel_wand(cx)))
-                            .child("Cancel"),
-                    ),
+                    .child("Cancel"),
             );
         }
         if wand_queued_here {
@@ -4857,6 +4863,7 @@ impl ChangesView {
                 .unwrap_or_default();
             button_row = button_row.child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_1()

@@ -949,6 +949,21 @@ fn a_failed_generation_disarms_generate_and_commit(cx: &mut TestAppContext) {
         cx.debug_bounds("wand-cancel").is_some(),
         "the working chip carries a Cancel"
     );
+    // The commit row on a narrow file column must keep every control inside
+    // the card: the old "working…" chip pushed the Cancel past the right edge.
+    let message_box = cx
+        .debug_bounds("commit-message")
+        .expect("the message box draws");
+    for selector in ["commit-button", "wand-cancel"] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} draws while generating"));
+        assert!(
+            bounds.left() >= message_box.left() - px(1.)
+                && bounds.right() <= message_box.right() + px(1.),
+            "{selector} stays inside the commit card: {bounds:?} vs {message_box:?}"
+        );
+    }
     assert!(
         cx.debug_bounds("activity-cancel").is_some(),
         "the title bar offers Cancel while a wand runs"
@@ -2045,6 +2060,15 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("wand-dequeue").is_some(),
         "the queued chip renders on the waiting repo"
+    );
+    let message_box = cx
+        .debug_bounds("commit-message")
+        .expect("the message box draws");
+    let dequeue = cx.debug_bounds("wand-dequeue").expect("the dequeue draws");
+    assert!(
+        dequeue.left() >= message_box.left() - px(1.)
+            && dequeue.right() <= message_box.right() + px(1.),
+        "the queued Cancel stays inside the commit card"
     );
     assert!(
         cx.debug_bounds("wand-queue-toggle").is_some(),
