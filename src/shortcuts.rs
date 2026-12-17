@@ -6,9 +6,12 @@
 //! shows and the one the sheet prints can never disagree; the fixed rows are
 //! pinned by the tests against the keys the handlers match.
 
+use crate::ui::changes::{ChangesTarget, ChangesVerb};
 use crate::ui::launchers;
+use crate::ui::overview::RepoVerb;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::AppSettings;
+use warpui_kit_core::actions::ActionSpec;
 use warpui_kit_core::shortcuts::Group;
 
 fn row(
@@ -16,6 +19,18 @@ fn row(
     label: impl Into<gpui::SharedString>,
 ) -> (gpui::SharedString, gpui::SharedString) {
     (keys.into(), label.into())
+}
+
+/// The sheet rows a verb table contributes: each `ActionSpec` that names a
+/// chord prints that chord with the verb's label. A verb with no chord has no
+/// sheet row, so the sheet can never print a key the handlers do not bind.
+fn spec_rows(
+    specs: impl IntoIterator<Item = ActionSpec>,
+) -> Vec<(gpui::SharedString, gpui::SharedString)> {
+    specs
+        .into_iter()
+        .filter_map(|spec| spec.shortcut_row())
+        .collect()
 }
 
 /// What the sheet describes before a repository is selected: the launchers
@@ -100,12 +115,14 @@ pub fn groups(settings: &AppSettings, repo: Option<&RepoEntry>) -> Vec<Group> {
             ),
         ],
     );
-    let mut repository_rows = vec![
-        row("Enter", "Open the selected repository in a tab"),
-        row("Alt F", "Favorite or unfavorite the selected repository"),
-        row("Alt A", "Archive or restore the selected repository"),
-        row("Alt C", "Open the Changes tab"),
-    ];
+    // The rail's verbs are the source: their chords and labels are the same
+    // ActionSpec rows the row menus and the palette read.
+    let mut repository_rows = spec_rows([
+        RepoVerb::OpenInTab.spec(),
+        RepoVerb::Favorite(false).spec(),
+        RepoVerb::Archive(false).spec(),
+        RepoVerb::OpenChanges.spec(),
+    ]);
     // The launcher rows are the same list the menu draws. Before a repository
     // is picked the sheet still describes the chords, using a placeholder with
     // no solution (Visual Studio needs one, so it stays out).
@@ -117,23 +134,24 @@ pub fn groups(settings: &AppSettings, repo: Option<&RepoEntry>) -> Vec<Group> {
         ));
     }
     let repositories = Group::new("Repositories", repository_rows);
-    let changes = Group::new(
-        "Changes",
-        vec![
-            row(
-                "Ctrl Enter",
-                "Commit the staged changes, from the message box",
-            ),
-            row("Space", "Stage or unstage the row under the cursor"),
-            row("O", "Open the selected file in the editor"),
-            // the diff's find has no chord: a magnifier in its head bar is the
-            // only way in, so the sheet is where it is discoverable at all
-            row(
-                "Find in diff",
-                "The magnifier in the diff head bar · Enter next, Shift Enter previous",
-            ),
-        ],
-    );
+    // The row verbs come from the Changes table (Space and O); the commit
+    // chord and the chordless diff find are added around them.
+    let sheet_file = ChangesTarget::file("", false);
+    let mut change_rows = vec![row(
+        "Ctrl Enter",
+        "Commit the staged changes, from the message box",
+    )];
+    change_rows.extend(spec_rows([
+        ChangesVerb::ToggleStage.spec(&sheet_file),
+        ChangesVerb::OpenInEditor.spec(&sheet_file),
+    ]));
+    // the diff's find has no chord: a magnifier in its head bar is the only
+    // way in, so the sheet is where it is discoverable at all
+    change_rows.push(row(
+        "Find in diff",
+        "The magnifier in the diff head bar · Enter next, Shift Enter previous",
+    ));
+    let changes = Group::new("Changes", change_rows);
     // The History tab's own keys: the list is a different workspace from the
     // file list above it, and its filter is the one verb the tab adds.
     let history = Group::new(
@@ -232,6 +250,39 @@ mod tests {
         let merge = keys(&groups(&all_enabled(), Some(&repo())), "Merge editor");
         for key in ["Alt ↑ / Alt ↓", "Alt B", "Stage", "Complete / Abort"] {
             assert!(merge.iter().any(|row| row == key), "{key}");
+        }
+    }
+
+    /// Every verb table row that names a chord is on the sheet with that
+    /// chord and label: the sheet is generated from the same `ActionSpec`
+    /// rows the menus read, so a chord cannot exist in a menu and be missing
+    /// here. The object tables today bind no chords, so these are complete.
+    #[test]
+    fn every_chord_bearing_table_row_appears_on_the_sheet() {
+        let groups = groups(&all_enabled(), Some(&repo()));
+        let file = ChangesTarget::file("src/lib.rs", false);
+        let specs = [
+            RepoVerb::OpenInTab.spec(),
+            RepoVerb::Favorite(false).spec(),
+            RepoVerb::Archive(false).spec(),
+            RepoVerb::OpenChanges.spec(),
+            ChangesVerb::ToggleStage.spec(&file),
+            ChangesVerb::OpenInEditor.spec(&file),
+        ];
+        for spec in specs {
+            let (keys, label) = spec.shortcut_row().expect("the table row names a chord");
+            let found = groups
+                .iter()
+                .flat_map(|group| group.rows.iter())
+                .any(|(k, l)| *k == keys && *l == label);
+            assert!(
+                found,
+                "{keys} ({label}) is on the sheet: {:?}",
+                groups
+                    .iter()
+                    .map(|g| (g.title.to_string(), g.rows.len()))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 

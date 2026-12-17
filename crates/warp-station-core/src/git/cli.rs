@@ -863,6 +863,194 @@ pub async fn stash_drop(folder: &Path, hash: &str) -> GitOutcome {
     .await
 }
 
+// ---- discard capture / undo ------------------------------------------------
+
+/// What a discard removed, captured before git touches the checkout so the
+/// toast's Undo can put the same content and index state back.
+#[derive(Clone, Debug, Default)]
+pub struct DiscardCapture {
+    /// One entry per path the discard acted on, in the order it was given.
+    pub files: Vec<CapturedFile>,
+}
+
+/// One path's state before a discard.
+#[derive(Clone, Debug)]
+pub struct CapturedFile {
+    /// The repository-relative path.
+    pub path: String,
+    /// The working-tree entry before the discard: regular-file bytes (with
+    /// the executable bit), a symlink's target, or `None` when absent.
+    pub worktree: Option<CapturedWorktree>,
+    /// The stage-0 index entry before the discard: (mode, blob sha). The
+    /// pre-discard blob stays in git's object database, so restoring the
+    /// index needs the sha rather than a second copy of the bytes.
+    pub index: Option<(String, String)>,
+}
+
+/// The working-tree half of a captured path.
+#[derive(Clone, Debug)]
+pub enum CapturedWorktree {
+    File { bytes: Vec<u8>, executable: bool },
+    Symlink(String),
+}
+
+/// Captures `paths` before a discard: the working-tree bytes and the index
+/// entries. `None` when the working tree or the index could not be read in
+/// full, so a caller only offers Undo for a complete capture.
+pub async fn capture_discard(folder: &Path, paths: &[String]) -> Option<DiscardCapture> {
+    if paths.is_empty() {
+        return Some(DiscardCapture { files: Vec::new() });
+    }
+    let mut args: Vec<String> = vec!["ls-files".into(), "-s".into(), "-z".into(), "--".into()];
+    args.extend(paths.iter().cloned());
+    let listing = run_git(folder, &args, PROCESS_TIMEOUT, None).await.ok()?;
+    if !listing.succeeded() {
+        return None;
+    }
+    let index = parse_index_entries(&listing.stdout);
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let full = folder.join(path);
+        let worktree = match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&full).ok()?;
+                Some(CapturedWorktree::Symlink(
+                    target.to_string_lossy().to_string(),
+                ))
+            }
+            Ok(meta) if meta.is_file() => {
+                let executable = executable_bit(&meta);
+                let bytes = std::fs::read(&full).ok()?;
+                Some(CapturedWorktree::File { bytes, executable })
+            }
+            // a path that does not exist has no worktree half; a captured
+            // index entry (a staged deletion) restores the absence
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        files.push(CapturedFile {
+            path: path.clone(),
+            worktree,
+            index: index.get(path).cloned(),
+        });
+    }
+    Some(DiscardCapture { files })
+}
+
+/// Restores a capture: the working-tree entries and every stage-0 index
+/// entry it held. Returns whether every write succeeded.
+pub async fn restore_discard(folder: &Path, capture: &DiscardCapture) -> bool {
+    let mut ok = true;
+    for file in &capture.files {
+        let full = folder.join(&file.path);
+        match &file.worktree {
+            Some(CapturedWorktree::File { bytes, executable }) => {
+                if let Some(parent) = full.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&full, bytes).is_err() {
+                    ok = false;
+                    continue;
+                }
+                set_executable(&full, *executable);
+            }
+            Some(CapturedWorktree::Symlink(target)) => {
+                let _ = std::fs::remove_file(&full);
+                #[cfg(unix)]
+                {
+                    if std::os::unix::fs::symlink(target, &full).is_err() {
+                        ok = false;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    ok = false;
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&full);
+            }
+        }
+        let outcome = match &file.index {
+            Some((mode, sha)) => {
+                let args = vec![
+                    "update-index".to_string(),
+                    "--add".to_string(),
+                    "--cacheinfo".to_string(),
+                    format!("{mode},{sha},{}", file.path),
+                ];
+                simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
+            }
+            None => {
+                let args = vec![
+                    "update-index".to_string(),
+                    "--force-remove".to_string(),
+                    "--".to_string(),
+                    file.path.clone(),
+                ];
+                simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
+            }
+        };
+        ok = ok && outcome.ok;
+    }
+    ok
+}
+
+/// The stage-0 entries of `git ls-files -s -z`, keyed by path as
+/// (mode, blob sha). Unmerged stages are skipped: a capture never discards
+/// inside a stopped merge.
+fn parse_index_entries(stdout: &str) -> std::collections::HashMap<String, (String, String)> {
+    let mut entries = std::collections::HashMap::new();
+    for record in stdout.split('\0') {
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(sha), Some(stage)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if stage == "0" {
+            entries.insert(path.to_string(), (mode.to_string(), sha.to_string()));
+        }
+    }
+    entries
+}
+
+fn executable_bit(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn set_executable(path: &Path, executable: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            let mode = if executable {
+                mode | 0o111
+            } else {
+                mode & !0o111
+            };
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,6 +1533,96 @@ mod tests {
             "a conflicted merge that exited normally is a stopped state"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A discard capture puts back every shape the undo promises: an
+    /// unstaged edit, an untracked file, and a partially staged file's
+    /// working tree and index.
+    #[tokio::test]
+    async fn discarding_captures_and_undoes_the_working_tree_and_index() {
+        let dir = repo("discard-undo");
+        std::fs::write(dir.join("a.txt"), "unstaged\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "base\n").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        run(&dir, &["commit", "-qm", "b base"]);
+        std::fs::write(dir.join("b.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        std::fs::write(dir.join("b.txt"), "worktree\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "untracked\n").unwrap();
+
+        let paths = vec![
+            "a.txt".to_string(),
+            "b.txt".to_string(),
+            "c.txt".to_string(),
+        ];
+        let capture = capture_discard(&dir, &paths).await.expect("capture");
+
+        // the unstaged discard clears a and c; b keeps its index
+        assert!(discard_paths(&dir, &paths, false).await);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert!(!dir.join("c.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "staged\n"
+        );
+
+        assert!(restore_discard(&dir, &capture).await);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "unstaged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("c.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "worktree\n"
+        );
+        let out = std::process::Command::new("git")
+            .args(["show", ":b.txt"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "staged\n",
+            "the index keeps the partially staged blob"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A staged discard returns the file to HEAD; undoing it restores both
+    /// the worktree text and the staged index blob.
+    #[tokio::test]
+    async fn undo_restores_a_staged_discard() {
+        let dir = repo("discard-staged");
+        std::fs::write(dir.join("b.txt"), "base\n").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        run(&dir, &["commit", "-qm", "b base"]);
+        std::fs::write(dir.join("b.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        std::fs::write(dir.join("b.txt"), "worktree\n").unwrap();
+
+        let paths = vec!["b.txt".to_string()];
+        let capture = capture_discard(&dir, &paths).await.expect("capture");
+        assert!(discard_file(&dir, "b.txt", true).await);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(restore_discard(&dir, &capture).await);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "worktree\n"
+        );
+        let out = std::process::Command::new("git")
+            .args(["show", ":b.txt"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "staged\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

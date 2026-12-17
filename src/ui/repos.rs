@@ -446,6 +446,12 @@ impl ReposPage {
             .changes
             .update(cx, crate::ui::changes::ChangesView::dismiss_menus);
         self.views
+            .worktrees
+            .update(cx, |view, cx| view.dismiss_row_menu(cx));
+        self.views
+            .pipelines
+            .update(cx, |view, cx| view.dismiss_row_menu(cx));
+        self.views
             .changes
             .update(cx, |view, cx| view.close_stash_sheet(cx));
     }
@@ -459,6 +465,10 @@ impl ReposPage {
             || self.sort_menu_open
             || self.tag_menu_open
             || self.launch_menu_open
+            || self.views.worktrees.read(cx).menu_open()
+            || self.views.pulls.read(cx).row_menu_open()
+            || self.views.issues.read(cx).row_menu_open()
+            || self.views.pipelines.read(cx).row_menu_open()
             || self.views.changes.read(cx).overlay_open()
     }
 
@@ -532,6 +542,14 @@ impl ReposPage {
             .views
             .changes
             .update(cx, |view, cx| view.dismiss_stash_overlay(cx))
+        {
+            return true;
+        }
+        // a worktree row's verb card sits under the sheet but above the page
+        if self
+            .views
+            .worktrees
+            .update(cx, |view, cx| view.dismiss_row_menu(cx))
         {
             return true;
         }

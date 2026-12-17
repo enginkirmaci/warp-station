@@ -1871,3 +1871,61 @@ fn the_run_row_keeps_the_branch_readable_at_the_narrow_list(cx: &mut TestAppCont
         "the branch stays inside its row"
     );
 }
+
+/// A pipeline run row's right press opens its verb card from the run table:
+/// Open, the external open and Copy link when the run has a URL. Running a
+/// row closes it, and Shift+F10 opens the selected run's card at its row.
+#[gpui::test]
+fn a_pipeline_row_opens_its_verb_card(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "run-row-menu");
+    let cx = open_window(&store, cx);
+    enable_azure(&store, cx);
+    seed_azure(
+        &store,
+        AzureSnapshot {
+            available: true,
+            pipelines: vec![run(9, "20261102.4", false)],
+            ..Default::default()
+        },
+        cx,
+    );
+    click(cx, "detail-tab-pipelines");
+
+    let row = cx
+        .debug_bounds("pipeline-run-0")
+        .expect("the run row draws");
+    let at = row.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    draw(cx);
+    for selector in [
+        "run-row-menu",
+        "run-menu-open",
+        "run-menu-open-external",
+        "run-menu-copy-link",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the run card carries {selector}"
+        );
+    }
+
+    click(cx, "run-menu-open");
+    assert!(
+        cx.debug_bounds("run-row-menu").is_none(),
+        "running a row closes the card"
+    );
+
+    cx.simulate_keystrokes("shift-f10");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("run-row-menu").is_some(),
+        "Shift+F10 opens the selected run's card"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("run-row-menu").is_none(),
+        "Escape closes the card"
+    );
+}

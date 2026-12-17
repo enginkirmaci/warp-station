@@ -19,9 +19,12 @@ use crate::ui::pull_request::{plural, source_tag};
 use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Rgba, ScrollHandle,
-    SharedString, Window, div, px,
+    AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, Rgba,
+    ScrollHandle, SharedString, Window, div, px,
 };
+use gpui_kit::base::ElementExt as _;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use warp_station_core::activity::{
@@ -29,6 +32,7 @@ use warp_station_core::activity::{
 };
 use warp_station_core::azure::AzureSnapshot;
 use warp_station_core::github::GitHubSnapshot;
+use warpui_kit_core::actions::ActionSpec;
 use warpui_kit_core::{list_nav, pane_nav, shell};
 
 /// The pane width under which the runs column and the run's detail stop
@@ -59,6 +63,94 @@ pub struct AzureView {
     /// The panes on screen this frame: the run column registers itself while
     /// it is drawn, and the detail's rails register from their own views.
     pane_nav: Rc<pane_nav::PaneNav>,
+    /// The run whose right-click card is up, and where the pointer opened it.
+    run_menu: Option<RunRowMenu>,
+    /// Each drawn run row's bounds from the last prepaint, keyed by source and
+    /// id, so a key-opened card hangs off its row.
+    run_bounds: Rc<RefCell<HashMap<RunRowKey, Bounds<Pixels>>>>,
+}
+
+/// The run's identity in the list: its platform and the platform's id.
+type RunRowKey = (u8, u64);
+
+fn run_key(run: &ActivityRun) -> RunRowKey {
+    (
+        match run.source {
+            ActivitySource::GitHub => 0,
+            ActivitySource::Azure => 1,
+        },
+        run.id,
+    )
+}
+
+/// One run's right-click card while it is open.
+#[derive(Clone)]
+struct RunRowMenu {
+    run: ActivityRun,
+    at: Point<Pixels>,
+}
+
+/// One run row's verbs, described once: the row, its right-click card and
+/// the shortcut sheet read the same specs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunVerb {
+    Open,
+    OpenExternal,
+    CopyLink,
+}
+
+impl RunVerb {
+    pub(crate) fn verbs(run: &ActivityRun) -> Vec<Self> {
+        let mut verbs = vec![Self::Open];
+        if run.url.as_deref().is_some_and(|url| !url.is_empty()) {
+            verbs.push(Self::OpenExternal);
+            verbs.push(Self::CopyLink);
+        }
+        verbs
+    }
+
+    pub(crate) fn spec(self, run: &ActivityRun) -> ActionSpec {
+        let title = format!("{} {}", run.name, run.label);
+        let platform = match run.source {
+            ActivitySource::GitHub => "GitHub",
+            ActivitySource::Azure => "Azure DevOps",
+        };
+        match self {
+            Self::Open => ActionSpec::new("run-menu-open", "Open run")
+                .effect(format!("Open {title} — its stages and log"))
+                .icon("icons/icon-play.svg"),
+            Self::OpenExternal => {
+                ActionSpec::new("run-menu-open-external", format!("Open on {platform}"))
+                    .effect(format!("Open {title} on {platform} in the browser"))
+                    .icon("icons/icon-open-in-new.svg")
+            }
+            Self::CopyLink => ActionSpec::new("run-menu-copy-link", "Copy link")
+                .effect(format!("Copy the link to {title}"))
+                .icon("icons/icon-copy.svg"),
+        }
+    }
+
+    pub(crate) fn run(self, store: &Entity<Store>, run: &ActivityRun, cx: &mut gpui::App) {
+        match self {
+            Self::Open => store.update(cx, |store, cx| store.open_run(run.clone(), cx)),
+            Self::OpenExternal => {
+                let Some(url) = run.url.as_deref().filter(|url| !url.is_empty()) else {
+                    return;
+                };
+                if let Err(err) = warp_station_core::terminal::open_url(url) {
+                    store.update(cx, |store, cx| {
+                        store.notify_error(format!("open failed: {err}"));
+                        cx.notify();
+                    });
+                }
+            }
+            Self::CopyLink => {
+                if let Some(url) = run.url.clone().filter(|url| !url.is_empty()) {
+                    crate::ui::overview::copy_with_toast(url, "Link copied", store, cx);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -96,6 +188,8 @@ impl AzureView {
             runs_key: None,
             run_list_builds: 0,
             pane_nav,
+            run_menu: None,
+            run_bounds: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -159,11 +253,143 @@ impl AzureView {
     /// Escape: the selected run on a narrow pane. Returns whether it took the
     /// key.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.run_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.stacked(cx) && self.store.read(cx).open_run.is_some() {
             self.store.update(cx, |store, cx| store.close_run(cx));
             return true;
         }
         false
+    }
+
+    /// Whether a run's verb card is up, so the page's row keymap stays out.
+    pub fn row_menu_open(&self) -> bool {
+        self.run_menu.is_some()
+    }
+
+    /// Closes the run's card; returns whether one was up.
+    pub fn dismiss_row_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.run_menu.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// A right press on a run row: where both columns show the run becomes
+    /// the selection (the detail follows, as a left press does); a stacked
+    /// pane stays on the list so the card it opens stays on screen.
+    fn open_run_menu(
+        &mut self,
+        run: ActivityRun,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.stacked(cx) {
+            self.store
+                .update(cx, |store, cx| store.open_run(run.clone(), cx));
+        }
+        self.run_menu = Some(RunRowMenu { run, at });
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// The Menu key / `Shift+F10` on the focused run list: the selected run's
+    /// card opens at its row.
+    fn open_cursor_run_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self
+            .store
+            .read(cx)
+            .open_run
+            .as_ref()
+            .map(|open| open.run.clone())
+        else {
+            return false;
+        };
+        let Some(run) = self
+            .runs
+            .iter()
+            .find(|run| run.source == open.source && run.id == open.id)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(at) = self
+            .run_bounds
+            .borrow()
+            .get(&run_key(&run))
+            .map(|bounds| bounds.origin)
+        else {
+            return false;
+        };
+        self.open_run_menu(run, at, window, cx);
+        true
+    }
+
+    /// The run's verb card over the list: a header names the run, then the
+    /// table's verbs. Running a row, a press outside or Escape closes it.
+    fn render_run_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.run_menu.clone()?;
+        let run = menu.run.clone();
+        let still_there = self
+            .runs
+            .iter()
+            .any(|row| row.source == run.source && row.id == run.id);
+        if !still_there {
+            self.run_menu = None;
+            return None;
+        }
+        let mut card = crate::ui::pull_request::menu_shell("run-row-menu");
+        card = card.child(
+            div()
+                .px_2()
+                .py_1()
+                .truncate()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(format!("{} {}", run.name, run.label)),
+        );
+        for verb in RunVerb::verbs(&run) {
+            let spec = verb.spec(&run);
+            let store = self.store.clone();
+            let view = cx.entity();
+            let run = run.clone();
+            let id = spec.id;
+            card = card.child(spec.menu_row(id, theme::font_control(), move |_, _, cx| {
+                verb.run(&store, &run, cx);
+                view.update(cx, |this, cx| {
+                    this.dismiss_row_menu(cx);
+                });
+            }));
+        }
+        let close = {
+            let view = cx.entity();
+            move |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    this.dismiss_row_menu(cx);
+                });
+            }
+        };
+        let catcher = div()
+            .id("run-row-menu-catcher")
+            .debug_selector(|| "run-row-menu-catcher".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close.clone())
+            .on_mouse_down(MouseButton::Right, close)
+            .child(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(menu.at)
+                    .offset(gpui::point(px(6.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            );
+        Some(gpui::deferred(catcher).with_priority(1).into_any_element())
     }
 }
 
@@ -235,14 +461,17 @@ impl Render for AzureView {
             window,
             cx,
         );
+        let menu = self.render_run_menu(cx);
         div()
             .debug_selector(|| "azure-tab".into())
+            .relative()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .child(toolbar)
             .child(body)
+            .children(menu)
             .into_any_element()
     }
 }
@@ -433,6 +662,7 @@ impl AzureView {
                 &store,
                 &this,
                 show_source,
+                cx,
             ));
         }
         if runs.is_empty() {
@@ -573,6 +803,22 @@ impl AzureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.run_menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.dismiss_row_menu(cx);
+                cx.stop_propagation();
+                return true;
+            }
+            return false;
+        }
+        // the ctx-menu key opens the selected run's card; Shift counts as a
+        // modified key below, so it is answered first
+        if list_nav::list_key(event) == Some(list_nav::ListKey::Menu)
+            && self.open_cursor_run_menu(window, cx)
+        {
+            cx.stop_propagation();
+            return true;
+        }
         if let Some(dir) = pane_nav::direction(event) {
             return self.pane_nav.move_from(&self.list_focus, dir, window, cx);
         }
@@ -602,6 +848,10 @@ impl AzureView {
 
     /// One run row: state glyph, workflow or pipeline name and run number,
     /// branch and state word, then its age and the source it came from.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the row needs its index, run, cursor, stacked state and context"
+    )]
     fn render_run_row(
         &self,
         ix: usize,
@@ -610,9 +860,13 @@ impl AzureView {
         store: &Entity<Store>,
         _this: &Entity<Self>,
         show_source: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let (glyph, color) = run_glyph(run);
         let branch = run.display_branch();
+        let menu_run = run.clone();
+        let row_key = run_key(run);
+        let row_bounds = self.run_bounds.clone();
         let age = run
             .at
             .as_deref()
@@ -649,6 +903,16 @@ impl AzureView {
                     .hover(|d| d.bg(theme::panel()))
                     .on_click(move |_, _, cx| {
                         target.update(cx, |s, cx| s.open_run(row_run.clone(), cx));
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_run_menu(menu_run.clone(), event.position, window, cx);
+                        }),
+                    )
+                    .on_prepaint(move |bounds: Bounds<Pixels>, _, _| {
+                        row_bounds.borrow_mut().insert(row_key, bounds);
                     })
                     .child(run_glyph_element(
                         &format!("pipeline-{ix}"),

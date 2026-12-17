@@ -7,21 +7,29 @@
 use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::A11y;
+use crate::ui::azure_tab::RunVerb;
+use crate::ui::changes::{BranchVerb, ChangesTarget, ChangesVerb};
 use crate::ui::clipboard_password::{ClipboardPasswordDrawer, copy_stored_password};
 use crate::ui::formatters::FormattersDrawer;
 use crate::ui::icon;
 use crate::ui::nuget::NugetDrawer;
+use crate::ui::overview::{self, RepoVerb};
 use crate::ui::pomodoro::PomodoroPage;
+use crate::ui::pr_issues::ActivityVerb;
 use crate::ui::resize;
 use crate::ui::status_spinner;
 use crate::ui::summary::SummaryPage;
 use crate::ui::windows_tools::{KeepAwakePage, SnapItPage};
+use crate::ui::worktrees::WorktreeVerb;
 use gpui::prelude::*;
 use gpui::{
     App, ClipboardItem, Context, Entity, Focusable as _, FontWeight, MouseButton, Render,
     SharedString, Window, WindowControlArea, div, px,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use warp_station_core::activity::{ActivityItem, ActivityRun};
+use warp_station_core::model::WorktreeRow;
+use warpui_kit_core::actions::{ActionSpec, Reversibility, Tone};
 use warpui_kit_core::text_menu::{self, TextMenuAnchor};
 use warpui_kit_core::{about, motion, shell};
 
@@ -92,179 +100,247 @@ enum PaletteAction {
     OpenNotes,
 }
 
-/// One palette row: what it says, the group heading it sits under, the action
-/// it runs, and the id the recent list remembers. The id is separate from the
-/// action because two rows may run one action (a tab row and a window row),
-/// while the history has to name the row a person picked.
+/// One of the window's own palette rows: what it says, the group heading it
+/// sits under, the action it runs, and the id the recent list remembers. The
+/// id is separate from the action because two rows may run one action (a tab
+/// row and a window row), while the history has to name the row a person
+/// picked. Object verbs are not here: they come from the loaded store state
+/// through [`palette_object_commands`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PaletteCommand {
+struct StaticCommand {
     label: &'static str,
     group: &'static str,
     id: &'static str,
     action: PaletteAction,
 }
 
+/// One row the palette draws: the text and group a search reads, the id the
+/// history remembers, and what running it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteCommand {
+    label: String,
+    group: &'static str,
+    id: String,
+    /// The chord the verb answers to when its table names one, printed at the
+    /// row's right edge like a menu row's keycap.
+    keys: Option<SharedString>,
+    run: PaletteRun,
+}
+
+/// What running a palette row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PaletteRun {
+    Command(PaletteAction),
+    Object(Box<PaletteObject>),
+}
+
+/// One object verb the palette can run, taken from the table the object's own
+/// row menu reads. Every arm only touches the store, so a palette row never
+/// needs a view that is not open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PaletteObject {
+    Repo {
+        verb: RepoVerb,
+        folder: String,
+    },
+    Branch {
+        verb: BranchVerb,
+        name: String,
+    },
+    Worktree {
+        verb: WorktreeVerb,
+        row: WorktreeRow,
+    },
+    Activity {
+        verb: ActivityVerb,
+        item: ActivityItem,
+    },
+    Run {
+        verb: RunVerb,
+        run: ActivityRun,
+    },
+    Change {
+        verb: ChangesVerb,
+        path: String,
+        staged: bool,
+    },
+}
+
+impl PaletteObject {
+    /// Runs the object's verb the same way its row menu does.
+    fn run(&self, store: &Entity<Store>, cx: &mut gpui::App) {
+        match self {
+            Self::Repo { verb, folder } => verb.run(store, folder, cx),
+            Self::Branch { verb, name } => verb.run(store, name, cx),
+            Self::Worktree { verb, row } => verb.run(store, &row.path, cx),
+            Self::Activity { verb, item } => verb.run(store, item, cx),
+            Self::Run { verb, run } => verb.run(store, run, cx),
+            Self::Change { verb, path, staged } => verb.run_file(store, path, *staged, cx),
+        }
+    }
+}
+
 /// Every command the palette offers, in group order. A row appears only when
 /// the store state allows it, so this is the whole vocabulary rather than the
 /// screen's: [`palette_commands`] narrows it.
-const PALETTE_COMMANDS: &[PaletteCommand] = &[
-    PaletteCommand {
+const PALETTE_COMMANDS: &[StaticCommand] = &[
+    StaticCommand {
         label: "Focus the search field",
         group: "Window",
         id: "focus_the_search_field",
         action: PaletteAction::FocusRepoSearch,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Toggle the repository list",
         group: "Window",
         id: "toggle_the_repository_list",
         action: PaletteAction::ToggleRepoList,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Refresh the selected repository",
         group: "Window",
         id: "refresh_the_selected_repository",
         action: PaletteAction::RefreshPanel,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Open Notes",
         group: "Window",
         id: "open_notes",
         action: PaletteAction::OpenNotes,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Open the selected repository in a tab",
         group: "Repository tabs",
         id: "open_the_selected_repository_in_a_tab",
         action: PaletteAction::NewRepoTab,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Close the active tab",
         group: "Repository tabs",
         id: "close_the_active_tab",
         action: PaletteAction::CloseTab,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Next tab",
         group: "Repository tabs",
         id: "next_tab",
         action: PaletteAction::NextTab,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Previous tab",
         group: "Repository tabs",
         id: "previous_tab",
         action: PaletteAction::PreviousTab,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Overview tab",
         group: "Detail",
         id: "show_the_overview_tab",
         action: PaletteAction::ShowOverview,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Changes tab",
         group: "Detail",
         id: "show_the_changes_tab",
         action: PaletteAction::ShowChanges,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the History tab",
         group: "Detail",
         id: "show_the_history_tab",
         action: PaletteAction::ShowHistory,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Worktrees tab",
         group: "Detail",
         id: "show_the_worktrees_tab",
         action: PaletteAction::ShowWorktrees,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Pull requests tab",
         group: "Detail",
         id: "show_the_pull_requests_tab",
         action: PaletteAction::ShowPullRequests,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Issues tab",
         group: "Detail",
         id: "show_the_issues_tab",
         action: PaletteAction::ShowIssues,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show the Pipelines tab",
         group: "Detail",
         id: "show_the_pipelines_tab",
         action: PaletteAction::ShowPipelines,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Fetch from the remote",
         group: "Git",
         id: "fetch_from_the_remote",
         action: PaletteAction::GitFetch,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Pull the remote changes",
         group: "Git",
         id: "pull_the_remote_changes",
         action: PaletteAction::GitPull,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Push the local commits",
         group: "Git",
         id: "push_the_local_commits",
         action: PaletteAction::GitPush,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Sync with the remote",
         group: "Git",
         id: "sync_with_the_remote",
         action: PaletteAction::GitSync,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Open stashes",
         group: "Git",
         id: "stash_the_working_changes",
         action: PaletteAction::GitStash,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Open the merge editor",
         group: "Merge",
         id: "open_the_merge_editor",
         action: PaletteAction::OpenMergeEditor,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Complete the stopped operation",
         group: "Merge",
         id: "complete_the_stopped_operation",
         action: PaletteAction::CompleteMerge,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Favorite or unfavorite the selected repository",
         group: "Repositories",
         id: "favorite_or_unfavorite_the_selected_repository",
         action: PaletteAction::ToggleFavorite,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Archive or restore the selected repository",
         group: "Repositories",
         id: "archive_or_restore_the_selected_repository",
         action: PaletteAction::ToggleArchived,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Show or hide the archived repositories",
         group: "Repositories",
         id: "show_or_hide_the_archived_repositories",
         action: PaletteAction::ShowArchived,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Only the repositories that need attention",
         group: "Repositories",
         id: "only_the_repositories_that_need_attention",
         action: PaletteAction::NeedsAttention,
     },
-    PaletteCommand {
+    StaticCommand {
         label: "Clear the filters",
         group: "Repositories",
         id: "clear_the_filters",
@@ -375,8 +451,16 @@ fn palette_commands(store: &Store, term: &str, recent: &[String]) -> Vec<Palette
         .iter()
         .copied()
         .filter(|command| palette_command_enabled(command.action, store))
-        .filter(|command| needle.is_empty() || command.label.to_lowercase().contains(&needle))
+        .map(|command| PaletteCommand {
+            label: command.label.to_string(),
+            group: command.group,
+            id: command.id.to_string(),
+            keys: None,
+            run: PaletteRun::Command(command.action),
+        })
+        .filter(|command| palette_matches(&command.label, &needle))
         .collect();
+    rows.extend(palette_object_commands(store, &needle));
     if needle.is_empty() {
         // the history's order is the newest use first; a row the context has
         // since ruled out is simply not in `rows` and keeps its place for when
@@ -384,11 +468,249 @@ fn palette_commands(store: &Store, term: &str, recent: &[String]) -> Vec<Palette
         rows.sort_by_key(|command| {
             recent
                 .iter()
-                .position(|id| id == command.id)
+                .position(|id| id == &command.id)
                 .unwrap_or(usize::MAX)
         });
     }
     rows
+}
+
+/// Whether a row's label answers the typed term: every whitespace-separated
+/// token appears in the label, in any order, so `stage src/ui/session.rs`
+/// finds "src/ui/session.rs · Stage file".
+fn palette_matches(label: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let label = label.to_lowercase();
+    needle.split_whitespace().all(|token| label.contains(token))
+}
+
+/// One object row, when its table entry says the palette may run it: enabled,
+/// and neither destructive nor irreversible — the palette has no way to arm a
+/// verb, so a verb that asks twice stays on its own surface.
+fn palette_object_row(
+    object: PaletteObject,
+    spec: &ActionSpec,
+    label: String,
+    group: &'static str,
+    id: String,
+    needle: &str,
+) -> Option<PaletteCommand> {
+    if !spec.enabled
+        || spec.tone == Tone::Destructive
+        || spec.reversibility == Reversibility::Irreversible
+        || !palette_matches(&label, needle)
+    {
+        return None;
+    }
+    Some(PaletteCommand {
+        label,
+        group,
+        id,
+        keys: spec.keys.clone(),
+        run: PaletteRun::Object(Box::new(object)),
+    })
+}
+
+/// The object verbs the loaded store state offers, narrowed by the term:
+/// repositories, the selected repo's branches, its settled worktree listing,
+/// its loaded pulls/issues/runs and its changed files. Only state already in
+/// the store is read — opening the palette never asks the net for anything.
+fn palette_object_commands(store: &Store, needle: &str) -> Vec<PaletteCommand> {
+    let mut rows = Vec::new();
+    for repo in store.repos.iter().filter(|repo| !repo.is_archived()) {
+        let folder = repo.folder_path.to_string_lossy().to_string();
+        let mut verbs = vec![
+            RepoVerb::OpenInTab,
+            RepoVerb::OpenChanges,
+            RepoVerb::Favorite(repo.is_favorite()),
+            RepoVerb::Archive(false),
+            RepoVerb::Refresh,
+            RepoVerb::CopyFolderPath,
+        ];
+        if let Some(url) = overview::repo_web_url(store, repo) {
+            verbs.push(RepoVerb::CopyGitHubUrl(url.clone()));
+            verbs.push(RepoVerb::OpenGitHub(url));
+        }
+        for verb in verbs {
+            let spec = verb.spec();
+            let label = format!("{} · {}", repo.name, spec.label);
+            let id = format!("{}|{}", verb.id(), folder);
+            let object = PaletteObject::Repo {
+                verb,
+                folder: folder.clone(),
+            };
+            if let Some(row) = palette_object_row(object, &spec, label, "Repositories", id, needle)
+            {
+                rows.push(row);
+            }
+        }
+    }
+    let Some(folder) = store.selected_repo.clone() else {
+        return rows;
+    };
+    let current_branch = store
+        .selected_entry()
+        .and_then(|entry| entry.git_branch_name.clone())
+        .unwrap_or_default();
+    let busy = store.git_busy();
+    for branch in &store.branches {
+        let is_remote = branch.kind == warp_station_core::model::GitBranchKind::Remote;
+        for verb in BranchVerb::ALL {
+            let spec = verb.spec(&branch.name, &current_branch, is_remote, busy);
+            let label = format!("{} · {}", branch.name, spec.label);
+            let id = format!("{}|{}", spec.id, branch.name);
+            let object = PaletteObject::Branch {
+                verb,
+                name: branch.name.clone(),
+            };
+            if let Some(row) = palette_object_row(object, &spec, label, "Branches", id, needle) {
+                rows.push(row);
+            }
+        }
+    }
+    if let Some(load) = store.worktree_load(&folder) {
+        for worktree in &load.rows {
+            for verb in WorktreeVerb::ALL {
+                let spec = verb.spec(worktree);
+                let label = format!("{} · {}", worktree.branch, spec.label);
+                let id = format!("{}|{}", spec.id, worktree.path);
+                let object = PaletteObject::Worktree {
+                    verb,
+                    row: worktree.clone(),
+                };
+                if let Some(row) = palette_object_row(object, &spec, label, "Worktrees", id, needle)
+                {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    if let Some(snapshot) = store.github_by_folder.get(&folder) {
+        for item in &snapshot.pulls {
+            push_activity_rows(
+                &mut rows,
+                ActivityItem::of_github(item),
+                "Pull requests",
+                "gh",
+                "pr",
+                needle,
+            );
+        }
+        for item in &snapshot.issues {
+            push_activity_rows(
+                &mut rows,
+                ActivityItem::of_github(item),
+                "Issues",
+                "gh",
+                "issue",
+                needle,
+            );
+        }
+        for run in &snapshot.runs {
+            push_run_rows(&mut rows, ActivityRun::of_github(run), "gh", needle);
+        }
+    }
+    if let Some(snapshot) = store.azure_by_folder.get(&folder) {
+        for item in &snapshot.pulls {
+            push_activity_rows(
+                &mut rows,
+                ActivityItem::of_azure(
+                    item,
+                    warp_station_core::activity::ActivityKind::PullRequest,
+                ),
+                "Pull requests",
+                "az",
+                "pr",
+                needle,
+            );
+        }
+        for item in &snapshot.work_items {
+            push_activity_rows(
+                &mut rows,
+                ActivityItem::of_azure(item, warp_station_core::activity::ActivityKind::Issue),
+                "Issues",
+                "az",
+                "issue",
+                needle,
+            );
+        }
+        for run in &snapshot.pipelines {
+            push_run_rows(&mut rows, ActivityRun::of_azure(run), "az", needle);
+        }
+    }
+    if let Some(snapshot) = store.changes() {
+        for (files, staged) in [
+            (&snapshot.unstaged_files, false),
+            (&snapshot.staged_files, true),
+        ] {
+            for file in files {
+                let verb = ChangesVerb::ToggleStage;
+                let spec = verb.spec(&ChangesTarget::file(&file.path, staged));
+                let label = format!("{} · {}", file.path, spec.label);
+                let id = format!(
+                    "{}|{}|{}",
+                    spec.id,
+                    if staged { "s" } else { "u" },
+                    file.path
+                );
+                let object = PaletteObject::Change {
+                    verb,
+                    path: file.path.clone(),
+                    staged,
+                };
+                if let Some(row) =
+                    palette_object_row(object, &spec, label, "Changed files", id, needle)
+                {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn push_activity_rows(
+    rows: &mut Vec<PaletteCommand>,
+    item: ActivityItem,
+    group: &'static str,
+    source: &'static str,
+    kind: &'static str,
+    needle: &str,
+) {
+    for verb in ActivityVerb::verbs(&item) {
+        let spec = verb.spec(&item);
+        let label = format!("{} {} · {}", item.reference(), item.title, spec.label);
+        let id = format!("{}|{}|{}|{}", spec.id, source, kind, item.number);
+        let object = PaletteObject::Activity {
+            verb,
+            item: item.clone(),
+        };
+        if let Some(row) = palette_object_row(object, &spec, label, group, id, needle) {
+            rows.push(row);
+        }
+    }
+}
+
+fn push_run_rows(
+    rows: &mut Vec<PaletteCommand>,
+    run: ActivityRun,
+    source: &'static str,
+    needle: &str,
+) {
+    for verb in RunVerb::verbs(&run) {
+        let spec = verb.spec(&run);
+        let label = format!("{} {} · {}", run.name, run.label, spec.label);
+        let id = format!("{}|{}|{}", spec.id, source, run.id);
+        let object = PaletteObject::Run {
+            verb,
+            run: run.clone(),
+        };
+        if let Some(row) = palette_object_row(object, &spec, label, "Pipelines", id, needle) {
+            rows.push(row);
+        }
+    }
 }
 
 /// The About screen's Legal card reads this out in the app: the license text
@@ -478,7 +800,7 @@ pub struct MainWindow {
     /// The ids of the rows the last frame drew, in draw order. The card is the
     /// only reader besides the probes: a row's order is what the history
     /// decides, and nothing else can name it without the list.
-    pub palette_row_ids: Vec<&'static str>,
+    pub palette_row_ids: Vec<String>,
     /// The rows the last frame drew, in draw order, so `Enter` runs exactly the
     /// row the cursor sits on.
     palette_rows: Vec<PaletteCommand>,
@@ -1551,11 +1873,19 @@ impl MainWindow {
                 );
             if let Some(action) = notice.action.clone() {
                 let action_store = self.store.clone();
+                let (action_id, action_selector, action_label) = match &action {
+                    crate::notices::NoticeAction::OpenRun { .. } => {
+                        ("toast-open", format!("toast-open-{id}"), "Open run")
+                    }
+                    crate::notices::NoticeAction::UndoDiscard { .. } => {
+                        ("toast-undo", format!("toast-undo-{id}"), "Undo")
+                    }
+                };
                 card = card.child(
                     div()
-                        .id(("toast-open", id))
-                        .debug_selector(move || format!("toast-open-{id}"))
-                        .a11y_button("Open run")
+                        .id((action_id, id))
+                        .debug_selector(move || action_selector.clone())
+                        .a11y_button(action_label)
                         .cursor_pointer()
                         .flex_shrink_0()
                         .rounded_md()
@@ -1572,7 +1902,7 @@ impl MainWindow {
                                 s.dismiss_notice(id, cx);
                             });
                         })
-                        .child("Open run"),
+                        .child(action_label),
                 );
             }
             card = card.child(
@@ -1745,7 +2075,7 @@ impl MainWindow {
         // at zero so the next term starts at the top again
         let cursor = self.palette_cursor.min(rows.len().saturating_sub(1));
         self.palette_cursor = cursor;
-        self.palette_row_ids = rows.iter().map(|command| command.id).collect();
+        self.palette_row_ids = rows.iter().map(|command| command.id.clone()).collect();
         self.palette_rows = rows.clone();
         // the cursor scrolls into view on every move, including one a new term
         // pulled back: a row the card cannot show is a row Enter cannot name
@@ -1925,7 +2255,7 @@ impl MainWindow {
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let action = command.action;
+        let run = command.run.clone();
         div()
             .id(("palette-row", index as u64))
             // the cursor's own selector rides the active row, so a probe can
@@ -1937,7 +2267,7 @@ impl MainWindow {
                     format!("palette-row-{index}")
                 }
             })
-            .a11y_option(command.label, active)
+            .a11y_option(command.label.clone(), active)
             .cursor_pointer()
             .rounded(px(6.))
             .px_2()
@@ -1954,16 +2284,27 @@ impl MainWindow {
                 // a press is the same move Enter makes, in the same order
                 this.palette_cursor = index;
                 this.close_palette(window, cx);
-                this.run_palette_command(action, window, cx);
+                this.run_palette_run(run.clone(), window, cx);
             }))
-            .child(command.label)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(command.label.clone()),
+            )
+            .children(command.keys.clone().map(|keys| {
+                div()
+                    .flex_shrink_0()
+                    .child(warpui_kit_core::field::kbd(keys))
+            }))
             .into_any_element()
     }
 
     /// Runs the row the cursor sits on and closes the card. Every arm names an
     /// existing store or page method; the palette invents no behaviour.
     fn run_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(command) = self.palette_rows.get(self.palette_cursor).copied() else {
+        let Some(command) = self.palette_rows.get(self.palette_cursor).cloned() else {
             return;
         };
         // the card leaves first: a row that wants the keyboard itself (the
@@ -1973,8 +2314,17 @@ impl MainWindow {
         // the history is written before the verb runs, so a command that
         // opens another surface is still the first row next time
         self.store
-            .update(cx, |store, cx| store.note_palette_command(command.id, cx));
-        self.run_palette_command(command.action, window, cx);
+            .update(cx, |store, cx| store.note_palette_command(&command.id, cx));
+        self.run_palette_run(command.run, window, cx);
+    }
+
+    /// Runs one palette row: a window command keeps its old path, an object
+    /// verb runs through the table its row menu reads.
+    fn run_palette_run(&mut self, run: PaletteRun, window: &mut Window, cx: &mut Context<Self>) {
+        match run {
+            PaletteRun::Command(action) => self.run_palette_command(action, window, cx),
+            PaletteRun::Object(object) => object.run(&self.store, cx),
+        }
     }
 
     fn run_palette_command(

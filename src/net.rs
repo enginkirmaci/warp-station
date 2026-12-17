@@ -92,6 +92,12 @@ pub enum NetCommand {
         folder: PathBuf,
         action: GitAction,
     },
+    /// Puts a captured discard back: the toast's Undo. It rides the same
+    /// per-repository lane as git verbs, so it queues behind them.
+    RestoreDiscard {
+        folder: PathBuf,
+        capture: warp_station_core::git::cli::DiscardCapture,
+    },
     /// One change row's expandable patch.
     GetChangePatch {
         folder: PathBuf,
@@ -718,6 +724,12 @@ pub enum UiEvent {
         /// The action's branch/commit target, for toast texts.
         detail: Option<String>,
     },
+    /// The pre-discard capture a successful discard sends ahead of its
+    /// `GitDone`, so the success toast can carry an Undo.
+    DiscardCaptured {
+        folder: String,
+        capture: warp_station_core::git::cli::DiscardCapture,
+    },
     ChangePatchLoaded {
         folder: String,
         path: String,
@@ -1040,7 +1052,8 @@ impl UiEvent {
             | UiEvent::StashSummariesLoaded { .. }
             | UiEvent::StashDetailsLoaded { .. }
             | UiEvent::StashFilePatchLoaded { .. }
-            | UiEvent::GitDone { .. } => UiEventGroup::Changes,
+            | UiEvent::GitDone { .. }
+            | UiEvent::DiscardCaptured { .. } => UiEventGroup::Changes,
             UiEvent::MergeLoaded { .. } | UiEvent::MergeActionDone { .. } => UiEventGroup::Merge,
             UiEvent::AzureSettled { .. } | UiEvent::GitHubSettled { .. } | UiEvent::Nuget(..) => {
                 UiEventGroup::Activity
@@ -1944,9 +1957,27 @@ async fn repo_action_loop(
     repo_locks: RepoLocks,
 ) {
     while let Ok(cmd) = rx.recv().await {
-        if let NetCommand::Git { folder, action } = cmd {
-            let _repo = repo_locks.lock(&folder).lock_owned().await;
-            settle_git_action(folder, action, &evt_tx, &workspace_reads).await;
+        match cmd {
+            NetCommand::Git { folder, action } => {
+                let _repo = repo_locks.lock(&folder).lock_owned().await;
+                settle_git_action(folder, action, &evt_tx, &workspace_reads).await;
+            }
+            NetCommand::RestoreDiscard { folder, capture } => {
+                let _repo = repo_locks.lock(&folder).lock_owned().await;
+                let ok = warp_station_core::git::cli::restore_discard(&folder, &capture).await;
+                let _ = evt_tx.send_blocking(UiEvent::GitDone {
+                    folder: folder.to_string_lossy().to_string(),
+                    label: "undo discard",
+                    error: (!ok).then(|| "could not restore the discarded changes".to_string()),
+                    commit_hash: None,
+                    detail: None,
+                });
+                workspace_reads.begin(&folder);
+                for event in workspace_loaded(folder.clone()).await {
+                    let _ = evt_tx.send_blocking(event);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2016,7 +2047,9 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
 
     while let Ok(cmd) = cmd_rx.recv().await {
         let git_folder = match &cmd {
-            NetCommand::Git { folder, .. } => Some(folder.clone()),
+            NetCommand::Git { folder, .. } | NetCommand::RestoreDiscard { folder, .. } => {
+                Some(folder.clone())
+            }
             _ => None,
         };
         if let Some(folder) = git_folder {
@@ -2037,7 +2070,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             | NetCommand::GitHubPass { .. }
             | NetCommand::AzurePass { .. } => {}
             // dispatched to its own per-repository lane above
-            NetCommand::Git { .. } => {}
+            NetCommand::Git { .. } | NetCommand::RestoreDiscard { .. } => {}
             // peeled by the read intake: cheap worktree listings coalesce
             // there, like the workspace reads
             NetCommand::WorktreesList { .. } => {}
@@ -3017,7 +3050,27 @@ async fn settle_git_action(
     evt_tx: &Sender<UiEvent>,
     workspace_reads: &WorkspaceReads,
 ) {
+    // a discard takes its pre-state before git touches the checkout, so the
+    // success toast can offer Undo; a capture that could not be read in full
+    // still lets the discard run, just without the Undo
+    let captured_paths = match &action {
+        GitAction::DiscardFile { path, .. } => Some(vec![path.clone()]),
+        GitAction::DiscardUnstaged(paths) | GitAction::DiscardStaged(paths) => Some(paths.clone()),
+        _ => None,
+    };
+    let capture = match &captured_paths {
+        Some(paths) => warp_station_core::git::cli::capture_discard(&folder, paths).await,
+        None => None,
+    };
     let run = run_git_action(&folder, &action).await;
+    if run.ok
+        && let Some(capture) = capture
+    {
+        let _ = evt_tx.send_blocking(UiEvent::DiscardCaptured {
+            folder: folder.to_string_lossy().to_string(),
+            capture,
+        });
+    }
     // a remote pick lands on its local tracking branch; name that in the toast
     // instead of the remote-tracking ref the user clicked
     let detail = match &action {

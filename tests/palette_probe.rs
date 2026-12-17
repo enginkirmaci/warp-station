@@ -92,12 +92,13 @@ fn open_with_window<'a>(
 ) -> (
     gpui::Entity<Store>,
     gpui::Entity<MainWindow>,
+    async_channel::Receiver<NetCommand>,
     &'a mut gpui::VisualTestContext,
 ) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let (net_tx, _net_rx) = async_channel::unbounded();
+    let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|cx| {
         let mut store = Store::with_settings(net_tx, scratch_service(name));
         store.group_by_root = false;
@@ -108,7 +109,7 @@ fn open_with_window<'a>(
     let handle = store.clone();
     let (window, vcx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
     draw(vcx);
-    (store, window, vcx)
+    (store, window, net_rx, vcx)
 }
 
 /// The ids of the rows the card last drew, in draw order.
@@ -116,13 +117,7 @@ fn drawn_row_ids(
     cx: &mut gpui::VisualTestContext,
     window: &gpui::Entity<MainWindow>,
 ) -> Vec<String> {
-    cx.read_entity(window, |window, _| {
-        window
-            .palette_row_ids
-            .iter()
-            .map(|id| (*id).to_string())
-            .collect()
-    })
+    cx.read_entity(window, |window, _| window.palette_row_ids.clone())
 }
 
 fn drain(net_rx: &async_channel::Receiver<NetCommand>) -> Vec<GitAction> {
@@ -409,7 +404,7 @@ fn the_search_row_leaves_the_field_focused(cx: &mut TestAppContext) {
 /// first next time, and the order is the settings' own list, newest first.
 #[gpui::test]
 fn a_command_that_ran_leads_the_next_open(cx: &mut TestAppContext) {
-    let (store, window, cx) = open_with_window(cx, "recent");
+    let (store, window, _net_rx, cx) = open_with_window(cx, "recent");
 
     // the card's first open, through the same helper the other probes use: the
     // field takes the keys and the term narrows the list to one row
@@ -443,7 +438,7 @@ fn a_command_that_ran_leads_the_next_open(cx: &mut TestAppContext) {
 /// ranking, until something has actually run.
 #[gpui::test]
 fn an_empty_history_keeps_the_source_order(cx: &mut TestAppContext) {
-    let (_store, window, cx) = open_with_window(cx, "recent-empty");
+    let (_store, window, _net_rx, cx) = open_with_window(cx, "recent-empty");
     type_term(cx, "");
     assert_eq!(
         drawn_row_ids(cx, &window).first().map(String::as_str),
@@ -456,7 +451,7 @@ fn an_empty_history_keeps_the_source_order(cx: &mut TestAppContext) {
 /// view and never hides a row from a search.
 #[gpui::test]
 fn a_search_ignores_the_history_order(cx: &mut TestAppContext) {
-    let (store, window, cx) = open_with_window(cx, "recent-search");
+    let (store, window, _net_rx, cx) = open_with_window(cx, "recent-search");
     store.update(cx, |store, _| {
         store.update_settings(|settings| {
             settings.palette.recent = vec!["only_the_repositories_that_need_attention".into()];
@@ -475,7 +470,7 @@ fn a_search_ignores_the_history_order(cx: &mut TestAppContext) {
 /// The tail falls off: the history is a shortcut, not a log.
 #[gpui::test]
 fn the_history_keeps_only_the_last_ten(cx: &mut TestAppContext) {
-    let (store, _window, cx) = open_with_window(cx, "recent-limit");
+    let (store, _window, _net_rx, cx) = open_with_window(cx, "recent-limit");
     for n in 0..14 {
         store.update(cx, |store, cx| {
             store.note_palette_command(&format!("command_{n}"), cx)
@@ -487,5 +482,167 @@ fn the_history_keeps_only_the_last_ten(cx: &mut TestAppContext) {
     assert_eq!(
         kept[9], "command_4",
         "the oldest kept is the tenth from the end"
+    );
+}
+
+/// The palette knows the loaded objects and their verbs through the same
+/// tables their row menus read: a changed file offers Stage, a branch offers
+/// Checkout, a settled worktree offers Chat here, and loaded pulls and runs
+/// carry their Open rows. Opening the palette and its object rows sends no
+/// net command; only running a row does.
+#[gpui::test]
+fn the_palette_knows_loaded_objects_and_their_verbs(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use warp_station::net::UiEvent;
+    use warp_station_core::azure::PipelineRun;
+    use warp_station_core::github::{GitHubItem, GitHubRun, GitHubSnapshot};
+    use warp_station_core::model::{GitBranchKind, GitBranchRef, GitChangedFile, WorktreeRow};
+
+    let (store, window, net_rx, cx) = open_with_window(cx, "objects");
+    let file = GitChangedFile {
+        path: "src/lib.rs".into(),
+        status_code: "M".into(),
+        additions: Some(1),
+        deletions: None,
+    };
+    store.update(cx, |store, cx| {
+        store.branches = vec![GitBranchRef {
+            name: "feature/x".into(),
+            kind: GitBranchKind::Local,
+        }];
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/alpha".into(),
+                result: Ok(vec![WorktreeRow {
+                    path: "/probe/alpha/.worktrees/agent-one".into(),
+                    branch: "agent/one".into(),
+                    dirty: 0,
+                    ahead: 0,
+                    behind: 0,
+                }]),
+            },
+            cx,
+        );
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: vec![file.clone()],
+            staged_files: Vec::new(),
+            unstaged_files: vec![file],
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        store.github_by_folder.insert(
+            "/probe/alpha".into(),
+            Arc::new(GitHubSnapshot {
+                url: Some("https://github.com/probe/alpha".into()),
+                pulls: vec![GitHubItem {
+                    number: 7,
+                    title: "Tree the rail".into(),
+                    url: "https://example.test/pr/7".into(),
+                    is_pull_request: true,
+                    state: Some("OPEN".into()),
+                    ..Default::default()
+                }],
+                issues: Vec::new(),
+                runs: vec![GitHubRun {
+                    id: 31,
+                    number: 1,
+                    name: "CI".into(),
+                    title: "CI run".into(),
+                    branch: Some("main".into()),
+                    status: Some("completed".into()),
+                    conclusion: Some("success".into()),
+                    url: Some("https://example.test/run/31".into()),
+                    created_at: None,
+                }],
+                available: true,
+            }),
+        );
+        store.azure_by_folder.insert(
+            "/probe/alpha".into(),
+            Arc::new(warp_station_core::azure::AzureSnapshot {
+                available: true,
+                pipelines: vec![PipelineRun {
+                    id: 9,
+                    build_number: "20261102.4".into(),
+                    definition_name: Some("Build".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        cx.notify();
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+
+    type_term(cx, "stage src/lib.rs");
+    let ids = drawn_row_ids(cx, &window);
+    assert!(
+        ids.iter()
+            .any(|id| id.starts_with("changes-menu-stage|u|src/lib.rs")),
+        "the changed file's Stage row is offered: {ids:?}"
+    );
+    assert!(
+        cx.debug_bounds("palette").is_some(),
+        "the card stays up for the typed term"
+    );
+    assert!(
+        net_rx.try_recv().is_err(),
+        "reading the loaded state asks the net for nothing"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    for (term, id) in [
+        ("checkout feature/x", "branch-menu-checkout|feature/x"),
+        (
+            "agent/one chat here",
+            "worktree-menu-chat|/probe/alpha/.worktrees/agent-one",
+        ),
+    ] {
+        type_term(cx, term);
+        let ids = drawn_row_ids(cx, &window);
+        assert!(
+            ids.iter().any(|row| row == id),
+            "{term} offers {id}: {ids:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+    }
+
+    type_term(cx, "tree the rail");
+    let ids = drawn_row_ids(cx, &window);
+    assert!(
+        ids.iter()
+            .any(|id| id.starts_with("activity-menu-open|gh|pr|7")),
+        "the loaded pull request is offered: {ids:?}"
+    );
+    assert!(
+        ids.iter()
+            .all(|id| !id.starts_with("activity-menu-open-external|az")),
+        "only loaded objects are offered"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    type_term(cx, "build 20261102.4");
+    let ids = drawn_row_ids(cx, &window);
+    assert!(
+        ids.iter().any(|id| id.starts_with("run-menu-open|az|9")),
+        "the loaded pipeline run is offered: {ids:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    // the object's verb runs the same command its row menu would
+    type_term(cx, "stage src/lib.rs");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    let actions = drain(&net_rx);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, GitAction::Stage(path) if path == "src/lib.rs")),
+        "Enter ran the changed file's Stage row: {actions:?}"
     );
 }

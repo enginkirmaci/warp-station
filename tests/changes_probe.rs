@@ -539,13 +539,8 @@ fn git_verbs_and_commit_follow_the_repo_state(cx: &mut TestAppContext) {
         "a staged tree shows the commit box, not the stage footer"
     );
     assert!(
-        cx.debug_bounds("stage-all-clear").is_none(),
-        "the staged header's verb waits for hover"
-    );
-    hover(cx, "changes-section-staged");
-    assert!(
         cx.debug_bounds("stage-all-clear").is_some(),
-        "staged: the unstage-all verb is a named button"
+        "the staged header's verb is visible without hovering"
     );
     assert!(
         cx.debug_bounds("discard-all-s").is_none(),
@@ -582,22 +577,16 @@ fn git_verbs_and_commit_follow_the_repo_state(cx: &mut TestAppContext) {
         "staged first: staged header {staged_header:?}, unstaged header {unstaged_header:?}"
     );
 
-    cx.simulate_mouse_move(
-        gpui::point(gpui::px(5.), gpui::px(5.)),
-        None,
-        Modifiers::default(),
-    );
-    cx.run_until_parked();
-    cx.update(|window, cx| drop(window.draw(cx)));
     assert!(
-        cx.debug_bounds("stage-all").is_none() && cx.debug_bounds("discard-all-u").is_none(),
-        "the unstaged header's verbs wait for hover"
+        cx.debug_bounds("stage-all").is_some() && cx.debug_bounds("discard-all-u").is_some(),
+        "the unstaged header's verbs stay visible without hover"
     );
-    hover(cx, "changes-section-unstaged");
-    let stage = cx.debug_bounds("stage-all").expect("the stage icon draws");
+    let stage = cx
+        .debug_bounds("stage-all")
+        .expect("the stage button draws");
     let discard = cx
         .debug_bounds("discard-all-u")
-        .expect("the discard icon draws");
+        .expect("the discard button draws");
     assert!(
         discard.origin.x < stage.origin.x,
         "discard sits left of stage: discard {discard:?}, stage {stage:?}"
@@ -795,58 +784,31 @@ fn git_verbs_and_commit_follow_the_repo_state(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("commit-button").is_none());
     assert!(cx.debug_bounds("changes-stage-hint").is_some());
-    cx.simulate_mouse_move(
-        gpui::point(gpui::px(5.), gpui::px(5.)),
-        None,
-        Modifiers::default(),
-    );
-    cx.run_until_parked();
-    cx.update(|window, cx| drop(window.draw(cx)));
-    assert!(
-        cx.debug_bounds("discard-all-u").is_none(),
-        "the unstaged header's verbs wait for hover"
-    );
-    hover(cx, "changes-section-unstaged");
     assert!(
         cx.debug_bounds("discard-all-u").is_some(),
-        "unstaged still offers its discard-all"
+        "unstaged still offers its discard-all without hovering"
     );
     assert!(
         cx.debug_bounds("stage-all").is_some(),
         "the unstaged header names its stage-all action"
     );
-    // the trash arms first: one click must not throw the working tree away
-    click(cx, "discard-all-u");
-    assert!(
-        !drain_discard(&net_rx),
-        "one click only arms the discard-all"
-    );
-    assert!(
-        cx.debug_bounds("discard-all-u").is_some(),
-        "the armed button is still there to confirm"
-    );
+    // one press discards every unstaged file; the success toast carries the
+    // Undo for the captured pre-state
     click(cx, "discard-all-u");
     assert!(
         drain_discard(&net_rx),
-        "the second click discards every unstaged file"
+        "one click discards every unstaged file"
     );
-    // a fresh snapshot disarms it again: the tree the arm was given for is gone
-    click(cx, "discard-all-u");
+    // the same verb stays a single press on a fresh tree
     cx.update_entity(&store, |s: &mut Store, _| {
         s.set_changes(Some(snapshot(false, true)))
     });
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
-    hover(cx, "changes-section-unstaged");
-    click(cx, "discard-all-u");
-    assert!(
-        !drain_discard(&net_rx),
-        "a fresh snapshot disarms the discard-all"
-    );
     click(cx, "discard-all-u");
     assert!(
         drain_discard(&net_rx),
-        "the re-armed click still needs its confirmation"
+        "the fresh tree's discard-all runs in one press"
     );
     assert!(
         cx.debug_bounds("stage-all-footer").is_some(),
@@ -1270,8 +1232,8 @@ fn nested_changes_fold_into_folder_rows(cx: &mut TestAppContext) {
 }
 
 /// A folder row carries its section's verbs: stage sends one command for the
-/// subtree, discard keeps the click-twice arm, and a staged folder offers
-/// unstage only.
+/// subtree, discard runs in one press (the toast's Undo restores the captured
+/// subtree), and a staged folder offers unstage only.
 #[gpui_kit::gpui::test]
 fn folder_rows_carry_the_sections_verbs(cx: &mut TestAppContext) {
     use warp_station::net::{GitAction, NetCommand};
@@ -1375,13 +1337,7 @@ fn folder_rows_carry_the_sections_verbs(cx: &mut TestAppContext) {
         "one command stages the folder's subtree, and only its files"
     );
 
-    // discard arms on the first press and acts on the second
-    hover(cx, "u-folder-src/ui");
-    click(cx, "discard-folder-src/ui");
-    assert!(
-        net_rx.try_recv().is_err(),
-        "one press only arms the folder's discard"
-    );
+    // discard runs in one press; the success toast's Undo restores it
     hover(cx, "u-folder-src/ui");
     click(cx, "discard-folder-src/ui");
     let mut discarded = None;
@@ -1397,7 +1353,7 @@ fn folder_rows_carry_the_sections_verbs(cx: &mut TestAppContext) {
     assert_eq!(
         discarded.as_deref(),
         Some(["src/ui/a.rs".to_string(), "src/ui/b.rs".to_string()].as_slice()),
-        "the second press discards the folder's subtree"
+        "one press discards the folder's subtree"
     );
 
     // a staged folder offers unstage, never stage
@@ -2481,4 +2437,160 @@ fn the_history_row_menu_copies_the_sha_and_subject(cx: &mut TestAppContext) {
         Some("second commit"),
         "Copy subject writes the subject"
     );
+}
+
+/// A changed-file row's right press opens its verb card from the same table
+/// the row buttons read: stage, the editor and the armed discard. The Menu
+/// key opens the cursor row's card at the row; Escape closes it.
+#[gpui_kit::gpui::test]
+fn a_changes_file_row_opens_its_verb_menu(cx: &mut TestAppContext) {
+    use warp_station::net::GitAction;
+    use warp_station_core::model::{GitChangeSnapshot, GitChangedFile};
+    use warp_station_core::repo_store::RepoEntry;
+
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    fn file(path: &str) -> GitChangedFile {
+        GitChangedFile {
+            path: path.into(),
+            status_code: "M".into(),
+            additions: Some(1),
+            deletions: None,
+        }
+    }
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            scratch_service("changes-a_changes_file_row_opens_its_verb_menu"),
+        )
+        .without_flow_cache();
+        store.replace_repos(vec![RepoEntry {
+            name: "alpha".into(),
+            folder_path: std::path::PathBuf::from("/probe/alpha"),
+            solution_path: None,
+            tags: Vec::new(),
+            git_branch_name: Some("main".into()),
+            git_modified_count: 2,
+            git_to_push_count: 0,
+            git_to_pull_count: 0,
+            git_last_commit_at: None,
+            git_last_fetch_at: None,
+            git_has_remote: true,
+            git_branch_published: true,
+            git_status_loaded: true,
+            github_pr_count: 0,
+            github_issue_count: 0,
+            azure_pull_count: 0,
+            github_web_url: None,
+            azure_work_item_count: 0,
+        }]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        let files = vec![file("src/ui/a.rs"), file("src/ui/b.rs")];
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: files.clone(),
+            staged_files: Vec::new(),
+            unstaged_files: files,
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        store
+    });
+    let handle = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    while net_rx.try_recv().is_ok() {}
+
+    right_click(cx, "u-src/ui/a.rs");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    for selector in [
+        "file-row-menu",
+        "changes-menu-stage",
+        "changes-menu-editor",
+        "changes-menu-discard",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the file card carries {selector}"
+        );
+    }
+
+    click(cx, "changes-menu-stage");
+    let git = git_commands(&net_rx);
+    assert!(
+        git.iter().any(|command| matches!(
+            command,
+            warp_station::net::NetCommand::Git {
+                action: GitAction::Stage(path),
+                ..
+            } if path == "src/ui/a.rs"
+        )),
+        "Stage runs from the menu"
+    );
+    assert!(
+        cx.debug_bounds("file-row-menu").is_none(),
+        "running a row closes the card"
+    );
+
+    // the Menu key opens the cursor row's card at the row; Escape takes it down
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("file-row-menu").is_some(),
+        "Shift+F10 opens the cursor row's card"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("file-row-menu").is_none(),
+        "Escape closes the card"
+    );
+
+    // discard is undoable in the table: one press runs it, and the success
+    // toast carries the Undo for the captured pre-state
+    right_click(cx, "u-src/ui/a.rs");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    while net_rx.try_recv().is_ok() {}
+    click(cx, "changes-menu-discard");
+    let git = git_commands(&net_rx);
+    assert!(
+        git.iter().any(|command| matches!(
+            command,
+            warp_station::net::NetCommand::Git {
+                action: GitAction::DiscardFile { path, is_staged },
+                ..
+            } if path == "src/ui/a.rs" && !is_staged
+        )),
+        "one press discards the file"
+    );
+    assert!(cx.debug_bounds("file-row-menu").is_none());
+
+    // a folder row's card carries the whole-subtree verbs only
+    right_click(cx, "u-folder-src/ui");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("changes-menu-stage").is_some());
+    assert!(cx.debug_bounds("changes-menu-discard").is_some());
+    assert!(
+        cx.debug_bounds("changes-menu-editor").is_none(),
+        "a folder row has no editor verb"
+    );
+    click(cx, "changes-menu-discard");
+    assert!(
+        git_commands(&net_rx).iter().any(|command| matches!(
+            command,
+            warp_station::net::NetCommand::Git {
+                action: GitAction::DiscardUnstaged(paths),
+                ..
+            } if paths == &vec!["src/ui/a.rs".to_string(), "src/ui/b.rs".to_string()]
+        )),
+        "the folder's press discards the whole subtree in one command"
+    );
+    assert!(cx.debug_bounds("file-row-menu").is_none());
 }

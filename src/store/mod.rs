@@ -274,6 +274,9 @@ pub struct Store {
     /// Running git work by folder: [`GitAction::label`]. One job per repository;
     /// the others stay free.
     pub git_jobs: std::collections::HashMap<String, &'static str>,
+    /// The pre-state of the last successful discard, waiting for its `GitDone`
+    /// toast: that toast's Undo action takes it.
+    discard_capture: Option<(String, warp_station_core::git::cli::DiscardCapture)>,
     /// The job that just landed, for the moment its button says so.
     pub git_finished: Option<(String, &'static str)>,
     finished_generation: u64,
@@ -673,6 +676,7 @@ impl Store {
             recent_commits: Vec::new(),
             unpushed: None,
             git_jobs: std::collections::HashMap::new(),
+            discard_capture: None,
             git_finished: None,
             finished_generation: 0,
             cloning: Vec::new(),
@@ -1448,6 +1452,12 @@ impl Store {
                 }
                 cx.notify();
             }
+            UiEvent::DiscardCaptured { folder, capture } => {
+                // the capture rides just ahead of the discard's GitDone; the
+                // success toast takes it when it arrives
+                self.discard_capture = Some((folder, capture));
+                cx.notify();
+            }
             UiEvent::GitDone {
                 folder,
                 label,
@@ -1509,6 +1519,10 @@ impl Store {
                     .unwrap_or_else(|| folder.clone());
                 if let Some(err) = error {
                     tracing::warn!("git {label} failed in {folder}: {err}");
+                    if matches!(label, "discard" | "discard staged" | "discard unstaged") {
+                        self.discard_capture
+                            .take_if(|(captured, _)| captured.as_str() == folder.as_str());
+                    }
                     match blocked_by_local_changes(&capitalized_label(label), &name, &err) {
                         Some(message) => self.notify_error(message),
                         None => self.notify_error(format!(
@@ -1541,49 +1555,73 @@ impl Store {
                         self.arm_pull_advance(&folder);
                         self.note_flow_push(&folder);
                     }
-                    self.notify_success(match (label, commit_hash.as_deref()) {
-                        ("commit", Some(hash)) => format!("Committed {hash} to {name}"),
-                        ("amend", Some(hash)) => format!("Amended {hash} in {name}"),
-                        ("commit and push", Some(hash)) => {
-                            format!("Committed {hash} and pushed {name}")
-                        }
-                        ("undo commit", _) => {
-                            format!("Took the last commit back in {name} — its changes are staged")
-                        }
-                        ("stash", _) => format!("Stashed the changes in {name}"),
-                        ("stash pop", _) => format!(
-                            "Restored {} in {name}",
-                            detail.as_deref().unwrap_or("the stash")
-                        ),
-                        ("stash apply", _) => format!(
-                            "Applied {} in {name}",
-                            detail.as_deref().unwrap_or("the stash")
-                        ),
-                        ("stash drop", _) => format!(
-                            "Dropped {} in {name}",
-                            detail.as_deref().unwrap_or("the stash")
-                        ),
-                        ("fetch", _) => format!("Fetched {name}"),
-                        ("pull", _) => format!("Pulled {name}"),
-                        ("push", _) => format!("Pushed {name}"),
-                        ("sync", _) => format!("Synced {name}"),
-                        ("publish", _) => format!(
-                            "Published {} — it tracks the remote",
-                            detail.as_deref().unwrap_or(&name)
-                        ),
-                        ("checkout", _) => format!(
-                            "Checked out {} in {name}",
-                            detail.as_deref().unwrap_or(&name)
-                        ),
-                        ("create branch", _) => {
-                            format!("Created {} in {name}", detail.as_deref().unwrap_or(&name))
-                        }
-                        ("delete branch", _) => {
-                            format!("Deleted {} in {name}", detail.as_deref().unwrap_or(&name))
-                        }
-                        ("revert", _) => format!("Reverted in {name}"),
-                        _ => format!("{label} ok"),
-                    });
+                    let discard_undo =
+                        if matches!(label, "discard" | "discard staged" | "discard unstaged") {
+                            self.discard_capture
+                                .take_if(|(captured, _)| captured.as_str() == folder.as_str())
+                                .map(|(_, capture)| capture)
+                        } else {
+                            None
+                        };
+                    if let Some(capture) = discard_undo {
+                        self.notify_action(
+                            NoticeKind::Success,
+                            format!("Discarded the changes in {name}"),
+                            NoticeAction::UndoDiscard {
+                                folder: folder.clone(),
+                                capture: Box::new(capture),
+                            },
+                        );
+                    } else {
+                        self.notify_success(match (label, commit_hash.as_deref()) {
+                            ("commit", Some(hash)) => format!("Committed {hash} to {name}"),
+                            ("amend", Some(hash)) => format!("Amended {hash} in {name}"),
+                            ("commit and push", Some(hash)) => {
+                                format!("Committed {hash} and pushed {name}")
+                            }
+                            ("undo commit", _) => {
+                                format!(
+                                    "Took the last commit back in {name} — its changes are staged"
+                                )
+                            }
+                            ("stash", _) => format!("Stashed the changes in {name}"),
+                            ("stash pop", _) => format!(
+                                "Restored {} in {name}",
+                                detail.as_deref().unwrap_or("the stash")
+                            ),
+                            ("stash apply", _) => format!(
+                                "Applied {} in {name}",
+                                detail.as_deref().unwrap_or("the stash")
+                            ),
+                            ("stash drop", _) => format!(
+                                "Dropped {} in {name}",
+                                detail.as_deref().unwrap_or("the stash")
+                            ),
+                            ("fetch", _) => format!("Fetched {name}"),
+                            ("pull", _) => format!("Pulled {name}"),
+                            ("push", _) => format!("Pushed {name}"),
+                            ("sync", _) => format!("Synced {name}"),
+                            ("publish", _) => format!(
+                                "Published {} — it tracks the remote",
+                                detail.as_deref().unwrap_or(&name)
+                            ),
+                            ("checkout", _) => format!(
+                                "Checked out {} in {name}",
+                                detail.as_deref().unwrap_or(&name)
+                            ),
+                            ("create branch", _) => {
+                                format!("Created {} in {name}", detail.as_deref().unwrap_or(&name))
+                            }
+                            ("delete branch", _) => {
+                                format!("Deleted {} in {name}", detail.as_deref().unwrap_or(&name))
+                            }
+                            ("revert", _) => format!("Reverted in {name}"),
+                            ("undo discard", _) => {
+                                format!("Restored the discarded changes in {name}")
+                            }
+                            _ => format!("{label} ok"),
+                        });
+                    }
                     if let Some(hash) = commit_hash {
                         tracing::info!("committed {hash} in {folder}");
                     }
@@ -3869,6 +3907,23 @@ impl Store {
         self.notify(NoticeKind::Error, text);
     }
 
+    /// A confirmation with one in-app follow-up press (the discard's Undo).
+    pub fn notify_action(
+        &mut self,
+        kind: NoticeKind,
+        text: impl Into<String>,
+        action: NoticeAction,
+    ) {
+        let settings = self.settings().notifications;
+        let focused = self.window_focused;
+        if let Some(desktop) = self
+            .notices
+            .push_action(kind, text, action, focused, &settings)
+        {
+            notices::publish_desktop(desktop);
+        }
+    }
+
     /// A watched pipeline's end: the toast always lands, the desktop copy is
     /// gated by its own `notifications.pipelines` switch rather than by the
     /// action-confirmation row a success/error toast usually belongs to.
@@ -3923,7 +3978,7 @@ impl Store {
             text,
             Some(NoticeAction::OpenRun {
                 folder: folder.to_string(),
-                run: run.clone(),
+                run: Box::new(run.clone()),
             }),
         );
     }
@@ -5101,7 +5156,7 @@ impl Store {
             .or_else(|| runs.first())
             .map(|run| NoticeAction::OpenRun {
                 folder: gate.folder.clone(),
-                run: run.clone(),
+                run: Box::new(run.clone()),
             });
         let text = format!("Merge gate on {}: {}", gate.branch, flow.summary());
         self.notify_pipeline(kind, text, action);
@@ -5633,7 +5688,14 @@ impl Store {
     /// app's notification path, so this is the in-app half.
     pub fn open_notice_action(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
         match action {
-            NoticeAction::OpenRun { folder, run } => self.open_flow_run(folder, run, cx),
+            NoticeAction::OpenRun { folder, run } => self.open_flow_run(folder, *run, cx),
+            NoticeAction::UndoDiscard { folder, capture } => {
+                self.send_net(NetCommand::RestoreDiscard {
+                    folder: std::path::PathBuf::from(folder),
+                    capture: *capture,
+                });
+                self.notify_info("Putting the discarded changes back…");
+            }
         }
     }
 

@@ -28,16 +28,16 @@ use warpui_kit_core::{motion, pane_nav::PaneNav, shell};
 /// serves every repo and repo tab.
 pub struct DetailViews {
     pub changes: Entity<ChangesView>,
-    pulls: Entity<ItemListView>,
-    issues: Entity<ItemListView>,
-    pipelines: Entity<AzureView>,
+    pub pulls: Entity<ItemListView>,
+    pub issues: Entity<ItemListView>,
+    pub pipelines: Entity<AzureView>,
     /// The Overview's README card.
     readme: Entity<ReadmeView>,
     /// The merge editor, shown over the body while a stopped operation is
     /// being resolved.
     pub merge: Entity<MergePage>,
     /// The repository's linked checkouts.
-    worktrees: Entity<WorktreesView>,
+    pub worktrees: Entity<WorktreesView>,
 }
 
 impl DetailViews {

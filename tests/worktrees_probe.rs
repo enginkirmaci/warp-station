@@ -1079,3 +1079,110 @@ fn a_refused_removal_draws_its_force_confirm(cx: &mut gpui::TestAppContext) {
         "the confirm carries the force action"
     );
 }
+
+/// A worktree row's right press opens its verb card from the same table the
+/// card's buttons read: the three rows exist, Escape takes the card down, and
+/// running a row closes it after the store got the command.
+#[gpui_kit::gpui::test]
+fn a_worktree_row_opens_its_verbs_on_right_click(cx: &mut gpui::TestAppContext) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        store.replace_repos(vec![entry("repo", "/probe/repo")]);
+        store.select_repo("/probe/repo", cx);
+        store
+    });
+    let path = "/probe/repo/.worktrees/agent-one".to_string();
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(warp_station::store::WorkspaceTab::Worktrees, cx);
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(vec![warp_station_core::model::WorktreeRow {
+                    path: path.clone(),
+                    branch: "agent/one".into(),
+                    dirty: 0,
+                    ahead: 0,
+                    behind: 0,
+                }]),
+            },
+            cx,
+        );
+    });
+
+    let (_window, cx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let row = cx.debug_bounds("worktree-row").expect("the row draws");
+    let at = row.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    for selector in [
+        "worktree-row-menu",
+        "worktree-menu-chat",
+        "worktree-menu-folder",
+        "worktree-menu-remove",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the row menu carries {selector}"
+        );
+    }
+
+    // a menu row closes the card and asks the store for its verb
+    while net_rx.try_recv().is_ok() {}
+    let folder_row = cx
+        .debug_bounds("worktree-menu-folder")
+        .expect("the Open folder row draws");
+    cx.simulate_click(folder_row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    match net_rx.try_recv().expect("the row runs the verb") {
+        NetCommand::OpenFolder { path: opened } => assert_eq!(opened, path),
+        _ => panic!("Open folder sent another command"),
+    }
+    assert!(
+        cx.debug_bounds("worktree-row-menu").is_none(),
+        "running a row closes the card"
+    );
+
+    // Escape closes what right-click opened, before the page under it sees it
+    let row = cx.debug_bounds("worktree-row").expect("the row draws");
+    let at = row.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("worktree-row-menu").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("worktree-row-menu").is_none(),
+        "Escape takes the row card down"
+    );
+
+    // the keyboard door: arrows put a cursor on the row, Shift+F10 opens the
+    // same card for it
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("worktree-row-menu").is_some(),
+        "Shift+F10 opens the cursor row's card"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("worktree-row-menu").is_none());
+}

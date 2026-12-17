@@ -21,12 +21,14 @@ use gpui::{
     list, px, relative, uniform_list,
 };
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitStashDetails, StashEntry};
 use warp_station_core::settings::DiffViewMode;
+use warpui_kit_core::actions::{ActionSpec, Reversibility};
 use warpui_kit_core::controls::icon_button;
 use warpui_kit_core::{list_nav, pane_nav};
 use warpui_kit_diff::{DiffScrollHandles, render_diff_with_scroll};
@@ -106,7 +108,7 @@ struct FolderItem {
 
 /// Which row the list's cursor is on. The cursor is not the selection: a
 /// folder row can own it while the diff keeps the last file.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 struct RowKey {
     path: String,
     staged: bool,
@@ -118,6 +120,240 @@ struct CursorRow {
     item_ix: usize,
     key: RowKey,
     depth: usize,
+}
+
+/// The row a Changes-list verb acts on: one changed file, or one folder's
+/// subtree in its section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChangesTarget {
+    /// The file's path, or the folder's deepest path (the row's fold key).
+    path: String,
+    /// The compact folder label (`src/ui`); empty for a file row.
+    label: String,
+    /// Changed files at or below the row; 1 for a file row.
+    count: usize,
+    staged: bool,
+    folder: bool,
+}
+
+impl ChangesTarget {
+    pub(crate) fn file(path: &str, staged: bool) -> Self {
+        Self {
+            path: path.to_string(),
+            label: String::new(),
+            count: 1,
+            staged,
+            folder: false,
+        }
+    }
+
+    fn folder(folder: &FolderItem, staged: bool) -> Self {
+        Self {
+            path: folder.path.to_string(),
+            label: folder.label.to_string(),
+            count: folder.count,
+            staged,
+            folder: true,
+        }
+    }
+
+    /// The row's verbs, in menu order: staging first, then the editor for a
+    /// file, then the destructive discard. A staged folder offers no discard,
+    /// matching the folder's own verbs.
+    fn verbs(&self) -> Vec<ChangesVerb> {
+        if self.folder {
+            if self.staged {
+                vec![ChangesVerb::ToggleStage]
+            } else {
+                vec![ChangesVerb::ToggleStage, ChangesVerb::Discard]
+            }
+        } else {
+            vec![
+                ChangesVerb::ToggleStage,
+                ChangesVerb::OpenInEditor,
+                ChangesVerb::Discard,
+            ]
+        }
+    }
+
+    /// The count in an effect sentence: "1 file", "3 files".
+    fn files_word(&self) -> String {
+        format!(
+            "{} {}",
+            self.count,
+            if self.count == 1 { "file" } else { "files" }
+        )
+    }
+}
+
+/// The Changes list's row verbs, described once: the hover gutter, the
+/// section headers, the row's right-click menu and the shortcut sheet read
+/// the same specs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangesVerb {
+    ToggleStage,
+    OpenInEditor,
+    Discard,
+}
+
+impl ChangesVerb {
+    /// The verb's row in the shared action table. The label is short; the
+    /// effect is the sentence a tooltip prints, with this row's path and live
+    /// count.
+    pub(crate) fn spec(self, target: &ChangesTarget) -> ActionSpec {
+        let path = target.path.as_str();
+        match self {
+            Self::ToggleStage => {
+                let folder = target.folder;
+                let staged = target.staged;
+                let label = match (staged, folder) {
+                    (true, true) => "Unstage all",
+                    (true, false) => "Unstage file",
+                    (false, true) => "Stage all",
+                    (false, false) => "Stage file",
+                };
+                let effect = match (staged, folder) {
+                    (true, true) => format!("Unstage all {} in {path}/", target.files_word()),
+                    (true, false) => format!("Unstage {path}"),
+                    (false, true) => format!("Stage all {} in {path}/", target.files_word()),
+                    (false, false) => format!("Stage {path}"),
+                };
+                ActionSpec::new(
+                    if staged {
+                        "changes-menu-unstage"
+                    } else {
+                        "changes-menu-stage"
+                    },
+                    label,
+                )
+                .effect(effect)
+                .icon(if staged {
+                    "icons/icon-minus.svg"
+                } else {
+                    "icons/icon-plus.svg"
+                })
+                .keys("Space")
+            }
+            Self::OpenInEditor => ActionSpec::new("changes-menu-editor", "Open in editor")
+                .effect(format!("Open {path} in your configured editor"))
+                .icon("icons/icon-vscode.svg")
+                .keys("O"),
+            Self::Discard => {
+                let (label, effect) = if target.folder {
+                    (
+                        "Discard all changes",
+                        format!("Discard all {} in {path}/", target.files_word()),
+                    )
+                } else if target.staged {
+                    (
+                        "Discard staged changes",
+                        format!("Discard the staged changes in {path}; the file returns to HEAD"),
+                    )
+                } else {
+                    (
+                        "Discard changes",
+                        format!("Discard the uncommitted changes in {path}"),
+                    )
+                };
+                ActionSpec::new("changes-menu-discard", label)
+                    .effect(effect)
+                    .icon("icons/icon-undo.svg")
+                    .destructive()
+                    .reversibility(Reversibility::Undoable)
+            }
+        }
+    }
+
+    /// Runs a single file's verb without a view in hand: the palette's
+    /// changed-file rows only touch the store. Folder and editor verbs are a
+    /// view's job and do nothing here.
+    pub(crate) fn run_file(
+        self,
+        store: &Entity<Store>,
+        path: &str,
+        staged: bool,
+        cx: &mut gpui::App,
+    ) {
+        let action = match self {
+            Self::ToggleStage => {
+                if staged {
+                    GitAction::Unstage(path.to_string())
+                } else {
+                    GitAction::Stage(path.to_string())
+                }
+            }
+            Self::Discard => GitAction::DiscardFile {
+                path: path.to_string(),
+                is_staged: staged,
+            },
+            Self::OpenInEditor => return,
+        };
+        store.update(cx, |store, cx| store.run_git(action, cx));
+    }
+
+    /// Runs the verb on its row; the store owns every side effect and the
+    /// folder paths come from the view's settled tree.
+    fn run(
+        self,
+        store: &Entity<Store>,
+        view: &Entity<ChangesView>,
+        target: &ChangesTarget,
+        cx: &mut gpui::App,
+    ) {
+        let path = target.path.clone();
+        match self {
+            Self::ToggleStage => {
+                let action = if target.folder {
+                    let paths = view.read(cx).folder_paths(&target.path, target.staged);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    if target.staged {
+                        GitAction::UnstagePaths(paths)
+                    } else {
+                        GitAction::StagePaths(paths)
+                    }
+                } else if target.staged {
+                    GitAction::Unstage(path)
+                } else {
+                    GitAction::Stage(path)
+                };
+                store.update(cx, |store, cx| store.run_git(action, cx));
+            }
+            Self::OpenInEditor => {
+                view.update(cx, |view, cx| {
+                    view.open_file_in_editor(&path, cx);
+                });
+            }
+            Self::Discard => {
+                if target.folder {
+                    let paths = view.read(cx).folder_paths(&target.path, false);
+                    if !paths.is_empty() {
+                        store.update(cx, |store, cx| {
+                            store.run_git(GitAction::DiscardUnstaged(paths), cx)
+                        });
+                    }
+                } else {
+                    store.update(cx, |store, cx| {
+                        store.run_git(
+                            GitAction::DiscardFile {
+                                path: path.clone(),
+                                is_staged: target.staged,
+                            },
+                            cx,
+                        )
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One row's pointer card in the Changes list.
+#[derive(Clone)]
+struct FileMenu {
+    target: ChangesTarget,
+    at: gpui::Point<gpui::Pixels>,
 }
 
 /// One row of the History commit rail: the tree's folders and files, or the
@@ -287,11 +523,6 @@ pub struct ChangesView {
     /// and drained back when it returns; a settled commit removes the entry,
     /// because that message is now in git.
     commit_drafts: std::collections::HashMap<String, String>,
-    /// The row whose discard took its first click; the second one discards.
-    discard_armed: Option<(String, bool)>,
-    /// The unstaged header's discard-all has been clicked once: the second
-    /// click throws the whole working tree away.
-    discard_all_armed: bool,
     /// The Amend arm has been pressed once: the next press rewrites the tip.
     amend_armed: bool,
     /// The file list's two sections fold independently; their headers and
@@ -348,6 +579,8 @@ pub struct ChangesView {
     stash_newest_before_push: Option<String>,
     /// The history row's pointer card: Copy SHA and Copy subject.
     commit_menu: Option<CommitMenu>,
+    /// The file list's pointer card: the row it acts on and where it opened.
+    file_menu: Option<FileMenu>,
     /// The commit card's overflow card, anchored at the button that opened it.
     commit_options: Option<gpui::Point<gpui::Pixels>>,
     commit_message: Entity<TextareaState>,
@@ -380,6 +613,9 @@ pub struct ChangesView {
     folded: std::collections::HashSet<String>,
     /// The row the list's cursor sits on, separate from the diff selection.
     file_cursor: Option<RowKey>,
+    /// The cursor row's bounds from the last prepaint, so the keyboard-opened
+    /// row card hangs off its row instead of a pointer that is not there.
+    file_row_bounds: Rc<RefCell<std::collections::HashMap<RowKey, gpui::Bounds<gpui::Pixels>>>>,
     /// Bumped when the visible rows change (a fold, a section toggle), so the
     /// built item list knows to rebuild.
     list_revision: u64,
@@ -668,8 +904,6 @@ impl ChangesView {
             diff_find_reveal: std::cell::Cell::new(false),
             file_by_repo: std::collections::HashMap::new(),
             commit_drafts: std::collections::HashMap::new(),
-            discard_armed: None,
-            discard_all_armed: false,
             amend_armed: false,
             staged_collapsed: false,
             unstaged_collapsed: false,
@@ -696,6 +930,7 @@ impl ChangesView {
             stash_select_newest: false,
             stash_newest_before_push: None,
             commit_menu: None,
+            file_menu: None,
             commit_options: None,
             commit_message,
             history_open: false,
@@ -713,6 +948,7 @@ impl ChangesView {
             groups_cache: None,
             folded: std::collections::HashSet::new(),
             file_cursor: None,
+            file_row_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
             list_revision: 0,
             items_cache: None,
             history_rows: Vec::new(),
@@ -759,8 +995,6 @@ impl ChangesView {
         }
         self.loaded_for = repo;
         self.selected_file = None;
-        self.discard_armed = None;
-        self.discard_all_armed = false;
         self.amend_armed = false;
         self.staged_collapsed = false;
         self.unstaged_collapsed = false;
@@ -798,6 +1032,7 @@ impl ChangesView {
         self.history_open = false;
         self.drilled_commit = None;
         self.commit_menu = None;
+        self.file_menu = None;
         self.commit_options = None;
         self.detail_armed = None;
         self.detail_patches.clear();
@@ -806,6 +1041,7 @@ impl ChangesView {
         self.reset_commit_rail();
         self.folded.clear();
         self.file_cursor = None;
+        self.file_row_bounds.borrow_mut().clear();
         self.list_revision = self.list_revision.wrapping_add(1);
         self.items_cache = None;
         // the find term described the previous repository's diff: the new one
@@ -853,8 +1089,6 @@ impl ChangesView {
             ui.new_branch_open = false;
         }
         self.close_diff_find(window, cx);
-        self.discard_armed = None;
-        self.discard_all_armed = false;
         self.amend_armed = false;
         let first = self
             .store
@@ -1440,6 +1674,10 @@ impl ChangesView {
             open = true;
             cx.notify();
         }
+        if self.file_menu.take().is_some() {
+            open = true;
+            cx.notify();
+        }
         if self.commit_options.take().is_some() {
             self.amend_armed = false;
             open = true;
@@ -1452,6 +1690,195 @@ impl ChangesView {
         if self.commit_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn close_file_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A right press on a Changes row, or the Menu key on the cursor row: a
+    /// file row becomes the selection (the diff follows, as a left press
+    /// does), a folder row takes the cursor without folding, and then the
+    /// row's verb card opens at `at`. The other pointer cards close so only
+    /// one can be up.
+    fn open_file_menu(
+        &mut self,
+        target: ChangesTarget,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.folder {
+            self.file_cursor = Some(RowKey {
+                path: target.path.clone(),
+                staged: target.staged,
+                folder: true,
+            });
+            cx.notify();
+        } else {
+            self.select_file(&target.path, target.staged, cx);
+        }
+        self.dismiss_branch_menu(cx);
+        self.commit_menu = None;
+        self.commit_options = None;
+        self.amend_armed = false;
+        self.file_menu = Some(FileMenu { target, at });
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+
+    /// The Changes row's verb card over the list: a header names the row,
+    /// then the table's verbs in order. A verb the table marks irreversible
+    /// arms on the first press and runs on the second (its row then reads
+    /// "Confirm discard"); anything else runs at once. Running a row, a press
+    /// outside or Escape closes the card and gives the keys back to the list.
+    fn render_file_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.file_menu.clone()?;
+        let target = menu.target.clone();
+        // the row must still exist in its section: a snapshot that moved or
+        // removed it closes the card instead of acting on a row nobody sees
+        let still_there = match self.groups_cache.as_ref() {
+            None => false,
+            Some((_, files)) => {
+                if target.folder {
+                    self.items_cache.as_ref().is_some_and(|(_, _, items)| {
+                        items.iter().any(|item| match (target.staged, item) {
+                            (true, ChangeListItem::StagedFolder(folder)) => {
+                                folder.path.as_ref() == target.path.as_str()
+                            }
+                            (false, ChangeListItem::UnstagedFolder(folder)) => {
+                                folder.path.as_ref() == target.path.as_str()
+                            }
+                            _ => false,
+                        })
+                    })
+                } else if target.staged {
+                    files.groups.0.iter().any(|file| file.path == target.path)
+                } else {
+                    files.groups.1.iter().any(|file| file.path == target.path)
+                }
+            }
+        };
+        if !still_there {
+            self.file_menu = None;
+            return None;
+        }
+
+        let at = menu.at;
+        let header = if target.folder {
+            format!("{} ({})", target.label, target.files_word())
+        } else {
+            target.path.clone()
+        };
+        let mut card = crate::ui::pull_request::menu_shell("file-row-menu");
+        card = card.child(
+            div()
+                .px_2()
+                .py_1()
+                .truncate()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(header),
+        );
+        for verb in target.verbs() {
+            if verb == ChangesVerb::Discard {
+                card = card.child(crate::ui::pull_request::menu_divider());
+            }
+            let spec = verb.spec(&target);
+            let store = self.store.clone();
+            let view = cx.entity();
+            let target = target.clone();
+            let row = spec.id;
+            card = card.child(
+                spec.menu_row(row, theme::font_control(), move |_, window, cx| {
+                    verb.run(&store, &view, &target, cx);
+                    view.update(cx, |this, cx| {
+                        this.close_file_menu(cx);
+                        window.focus(&this.file_focus, cx);
+                    });
+                }),
+            );
+        }
+        let close = {
+            let view = cx.entity();
+            move |_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    this.close_file_menu(cx);
+                    window.focus(&this.file_focus, cx);
+                });
+            }
+        };
+        let catcher = div()
+            .id("file-row-menu-catcher")
+            .debug_selector(|| "file-row-menu-catcher".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_file_menu(cx);
+                    window.focus(&this.file_focus, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, close.clone())
+            .on_mouse_down(MouseButton::Right, close)
+            .child(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(at)
+                    .offset(gpui::point(px(6.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            );
+        // deferred, after the list and the diff it hangs over
+        Some(gpui::deferred(catcher).with_priority(1).into_any_element())
+    }
+
+    /// The Menu key / `Shift+F10` on the file list: the cursor row's card
+    /// opens at the row (not at a pointer that is not there).
+    fn open_cursor_row_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let rows = self.cursor_rows(cx);
+        let Some(ix) = self.cursor_row_index(&rows) else {
+            return false;
+        };
+        let row = rows[ix].key.clone();
+        let Some(at) = self
+            .file_row_bounds
+            .borrow()
+            .get(&row)
+            .map(|bounds| bounds.origin)
+        else {
+            return false;
+        };
+        let target = if row.folder {
+            let Some(folder) = self.folder_item(&row.path, row.staged) else {
+                return false;
+            };
+            ChangesTarget::folder(&folder, row.staged)
+        } else {
+            ChangesTarget::file(&row.path, row.staged)
+        };
+        self.open_file_menu(target, at, window, cx);
+        true
+    }
+
+    /// The folder row's display data from the built item list, when it is
+    /// visible in its section.
+    fn folder_item(&self, path: &str, staged: bool) -> Option<FolderItem> {
+        let (_, _, items) = self.items_cache.as_ref()?;
+        items.iter().find_map(|item| match (staged, item) {
+            (true, ChangeListItem::StagedFolder(folder)) if folder.path.as_ref() == path => {
+                Some(folder.clone())
+            }
+            (false, ChangeListItem::UnstagedFolder(folder)) if folder.path.as_ref() == path => {
+                Some(folder.clone())
+            }
+            _ => None,
+        })
     }
 
     fn close_commit_options(&mut self, cx: &mut Context<Self>) {
@@ -2271,6 +2698,7 @@ impl Render for ChangesView {
         if want_history != self.history_open {
             // the commit card (and its overflow) belongs to the Changes body
             self.commit_options = None;
+            self.file_menu = None;
             self.amend_armed = false;
             if want_history {
                 self.open_history(cx);
@@ -2381,8 +2809,6 @@ impl Render for ChangesView {
             self.reconcile_cursor();
             // a new snapshot can add or drop files under an armed discard-all,
             // so the arming never outlives the tree it was given for
-            self.discard_all_armed = false;
-            self.discard_armed = None;
             self.amend_armed = false;
             // a new snapshot means the fetched patches may be stale
             self.patches.clear();
@@ -2569,6 +2995,7 @@ impl Render for ChangesView {
             // the row menus paint last: they are the tab's topmost layer
             // while they are up
             .children(self.render_branch_menu(cx))
+            .children(self.render_file_menu(cx))
             .children(self.render_commit_options(cx))
             // the sheet is above every row menu and owns the scrim
             .children(self.render_stash_sheet(window, cx))
@@ -3522,6 +3949,15 @@ impl ChangesView {
         if self.history_open {
             return false;
         }
+        // the context-menu key (`Shift+F10`, or the Menu key) opens the
+        // cursor row's card; Shift is a modified key here, so this has to be
+        // answered before the pane-move early return
+        if list_nav::list_key(event) == Some(list_nav::ListKey::Menu)
+            && self.open_cursor_row_menu(window, cx)
+        {
+            cx.stop_propagation();
+            return true;
+        }
         if event.keystroke.modifiers.modified() {
             // `Shift+Tab` is the left pane move, not a row key: let it through
             // while shifted arrows still belong to the list.
@@ -3612,10 +4048,19 @@ impl ChangesView {
         let Some(key) = self.selected_file.clone() else {
             return false;
         };
+        self.open_file_in_editor(&key.0, cx)
+    }
+
+    /// Opens one changed file in the configured editor, at the file's path —
+    /// the same plan a code-search hit uses, so the profile and the
+    /// `code`/system-default fallback are one rule. Only the working tree has
+    /// a path on disk: the commit rail and History are views of another
+    /// commit, so their rows never offer it.
+    fn open_file_in_editor(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         let Some(folder) = self.store.read(cx).selected_repo.clone() else {
             return false;
         };
-        let file = diff_editor_target(&folder, &key.0);
+        let file = diff_editor_target(&folder, path);
         let plan = self.store.read(cx).settings_with(|settings| {
             warp_station_core::terminal::plan_code_open(
                 &file,
@@ -4056,6 +4501,10 @@ impl ChangesView {
             .store
             .read(cx)
             .settings_with(|settings| settings.general.show_tooltips);
+        // the section headers' verbs carry their words while the column is
+        // wide enough to hold them; narrower, the icons stay and the tooltip
+        // names the verb
+        let labeled = self.store.read(cx).pane_width(Pane::ChangesFiles) >= 300.;
         uniform_list(
             SharedString::from("changes-list"),
             items.len(),
@@ -4076,6 +4525,7 @@ impl ChangesView {
                                 GitAction::UnstageAll,
                                 this.store.clone(),
                                 show_tooltips,
+                                labeled,
                             )],
                         )
                         .into_any_element(),
@@ -4083,7 +4533,7 @@ impl ChangesView {
                             this.render_folder_row(&folder, true, show_tooltips, cx)
                         }
                         ChangeListItem::StagedFile { index, depth } => {
-                            this.render_row(&staged[index], true, depth, cx)
+                            this.render_row(&staged[index], true, depth, show_tooltips, cx)
                         }
                         ChangeListItem::UnstagedHeader => section_header(
                             FileSection::Unstaged,
@@ -4092,11 +4542,10 @@ impl ChangesView {
                             entity.clone(),
                             vec![
                                 discard_all_button(
-                                    this.discard_all_armed,
                                     files.unstaged_paths.clone(),
                                     this.store.clone(),
-                                    entity.clone(),
                                     show_tooltips,
+                                    labeled,
                                 ),
                                 staging_icon(
                                     "stage-all",
@@ -4105,6 +4554,7 @@ impl ChangesView {
                                     GitAction::StageAll,
                                     this.store.clone(),
                                     show_tooltips,
+                                    labeled,
                                 ),
                             ],
                         )
@@ -4113,7 +4563,7 @@ impl ChangesView {
                             this.render_folder_row(&folder, false, show_tooltips, cx)
                         }
                         ChangeListItem::UnstagedFile { index, depth } => {
-                            this.render_row(&unstaged[index], false, depth, cx)
+                            this.render_row(&unstaged[index], false, depth, show_tooltips, cx)
                         }
                     })
                     .collect()
@@ -4153,30 +4603,20 @@ impl ChangesView {
             if folder.count == 1 { "file" } else { "files" }
         )
         .into();
-        let armed =
-            !staged && self.discard_armed.as_ref() == Some(&(folder.path.to_string(), false));
+        let target = ChangesTarget::folder(folder, staged);
         let entity = cx.entity();
-        let staging = folder_staging_button(
-            staged,
-            folder.path.as_ref(),
-            folder.label.as_ref(),
-            folder.count,
-            entity.clone(),
-            self.store.clone(),
-            show_tooltips,
-        );
-        let discard = (!staged).then(|| {
-            folder_discard_button(
-                armed,
-                folder.path.as_ref(),
-                folder.label.as_ref(),
-                folder.count,
-                entity,
-                self.store.clone(),
-                show_tooltips,
-            )
-        });
+        let staging =
+            folder_staging_button(&target, entity.clone(), self.store.clone(), show_tooltips);
+        let discard = (!staged)
+            .then(|| folder_discard_button(&target, entity, self.store.clone(), show_tooltips));
         let click_folder = folder.clone();
+        let menu_target = target.clone();
+        let row_key = RowKey {
+            path: folder.path.to_string(),
+            staged,
+            folder: true,
+        };
+        let row_bounds = self.file_row_bounds.clone();
         div()
             .id(row_id)
             .debug_selector(move || row_selector.to_string())
@@ -4198,6 +4638,16 @@ impl ChangesView {
             .on_click(cx.listener(move |this, _, _window, cx| {
                 this.click_folder(&click_folder, staged, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_file_menu(menu_target.clone(), event.position, window, cx);
+                }),
+            )
+            .on_prepaint(move |bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+                row_bounds.borrow_mut().insert(row_key.clone(), bounds);
+            })
             .child(icon(
                 if folded {
                     "icons/icon-chevron-right.svg"
@@ -4238,9 +4688,8 @@ impl ChangesView {
                     .flex_row()
                     .items_center()
                     .gap_0p5()
-                    .when(!armed, |d| {
-                        d.invisible().group_hover("file-row", |s| s.visible())
-                    })
+                    .invisible()
+                    .group_hover("file-row", |s| s.visible())
                     .children(discard)
                     .child(staging),
             )
@@ -4252,11 +4701,12 @@ impl ChangesView {
         file: &GitChangedFile,
         staged: bool,
         depth: usize,
+        show_tooltips: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let key = (file.path.clone(), staged);
         let selected = self.selected_file.as_ref() == Some(&key);
-        let armed = self.discard_armed.as_ref() == Some(&key);
+        let target = ChangesTarget::file(&file.path, staged);
         let status_color = diff_controls::status_color(file.status_code.as_str());
         let row_id: SharedString =
             format!("{}-{}", if staged { "s" } else { "u" }, file.path).into();
@@ -4277,16 +4727,17 @@ impl ChangesView {
                 None => (String::new(), file.path.clone()),
             }
         };
+        let discard_spec = ChangesVerb::Discard.spec(&target);
+        let discard_hint = discard_spec.hint();
         let discard = {
             let store = self.store.clone();
             let this = cx.entity();
-            let path = file.path.clone();
-            let key = key.clone();
+            let target = target.clone();
             let selector = format!("discard-{staged}-{}", file.path);
-            div()
+            let button = div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector.clone())
-                .a11y_button(format!("Discard {}", file.path))
+                .a11y_button(discard_hint.clone())
                 .cursor_pointer()
                 .rounded(px(4.))
                 .h(px(24.))
@@ -4297,39 +4748,22 @@ impl ChangesView {
                 .hover(|s| s.bg(theme::tint(theme::DANGER)))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    if armed {
-                        this.update(cx, |this, _| this.discard_armed = None);
-                        store.update(cx, |s, cx| {
-                            s.run_git(
-                                GitAction::DiscardFile {
-                                    path: path.clone(),
-                                    is_staged: staged,
-                                },
-                                cx,
-                            )
-                        });
-                    } else {
-                        this.update(cx, |this, cx| {
-                            this.discard_armed = Some(key.clone());
-                            cx.notify();
-                        });
-                    }
+                    ChangesVerb::Discard.run(&store, &this, &target, cx);
                 })
-                .when(armed, |d| {
-                    d.px_1p5()
-                        .text_size(px(theme::font_meta()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::DANGER)
-                        .child("Confirm")
-                })
-                .when(!armed, |d| {
-                    d.child(icon(
-                        "icons/icon-undo.svg",
-                        px(theme::icon_tiny()),
-                        theme::text_dim(),
-                    ))
-                })
+                .child(icon(
+                    "icons/icon-undo.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_dim(),
+                ));
+            crate::ui::with_tooltip(button, show_tooltips, discard_hint.clone())
         };
+        let menu_target = target.clone();
+        let row_key = RowKey {
+            path: file.path.clone(),
+            staged,
+            folder: false,
+        };
+        let row_bounds = self.file_row_bounds.clone();
         div()
             .id(row_id)
             .debug_selector(move || row_selector.to_string())
@@ -4361,6 +4795,16 @@ impl ChangesView {
             .on_click({
                 let path = file.path.clone();
                 cx.listener(move |this, _, window, cx| this.click_file(&path, staged, window, cx))
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_file_menu(menu_target.clone(), event.position, window, cx);
+                }),
+            )
+            .on_prepaint(move |bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+                row_bounds.borrow_mut().insert(row_key.clone(), bounds);
             })
             .child(
                 div()
@@ -4402,7 +4846,7 @@ impl ChangesView {
                         )
                     }),
             )
-            .when(file.additions.is_some() && !armed, |row| {
+            .when(file.additions.is_some(), |row| {
                 row.child(
                     div()
                         .id(SharedString::from(format!(
@@ -4447,11 +4891,16 @@ impl ChangesView {
                     .flex_row()
                     .items_center()
                     .gap_0p5()
-                    .when(!armed, |d| {
-                        d.invisible().group_hover("file-row", |s| s.visible())
-                    })
+                    .invisible()
+                    .group_hover("file-row", |s| s.visible())
                     .child(discard)
-                    .child(row_action_button(file, staged, self.store.clone())),
+                    .child(row_action_button(
+                        file,
+                        staged,
+                        self.store.clone(),
+                        cx.entity(),
+                        show_tooltips,
+                    )),
             )
             .into_any_element()
     }
@@ -6998,14 +7447,6 @@ impl ChangesView {
             )
         };
         let branch = menu.branch.clone();
-        let is_current = !current.is_empty() && branch == current;
-        let this = cx.entity();
-        let close = {
-            let this = this.clone();
-            move |cx: &mut gpui::App| {
-                this.update(cx, |view, cx| view.close_branch_menu(cx));
-            }
-        };
         let mut card = crate::ui::pull_request::menu_shell("branch-row-menu");
         card = card.child(
             div()
@@ -7018,87 +7459,36 @@ impl ChangesView {
         );
 
         let store = self.store.clone();
-        let checkout_name = branch.clone();
-        let checkout_close = close.clone();
-        card = card.child(crate::ui::pull_request::menu_item(
-            "branch-menu-checkout",
-            "icons/icon-circle-dot.svg",
-            "Checkout",
-            !is_current && !busy,
-            move |_, _, cx| {
-                store.update(cx, |store, cx| {
-                    store.run_git(GitAction::Checkout(checkout_name.clone()), cx);
-                });
-                checkout_close(cx);
-            },
-        ));
-
-        // merging is the branch row's second verb: the selected branch into
-        // the checked-out one, which stops on conflicts and opens the editor
-        let merge_name = branch.clone();
-        let merge_close = close.clone();
-        let merge_store = self.store.clone();
-        card = card.child(crate::ui::pull_request::menu_item(
-            "branch-menu-merge",
-            "icons/icon-merge.svg",
-            "Merge into current",
-            !is_current && !busy,
-            move |_, _, cx| {
-                merge_store.update(cx, |store, cx| {
-                    store.run_git(GitAction::Merge(merge_name.clone()), cx);
-                });
-                merge_close(cx);
-            },
-        ));
-
-        let copy_name = branch.clone();
-        let copy_close = close.clone();
-        card = card.child(crate::ui::pull_request::menu_item(
-            "branch-menu-copy",
-            "icons/icon-copy.svg",
-            "Copy branch name",
-            true,
-            move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_name.clone()));
-                copy_close(cx);
-            },
-        ));
-
-        // Delete: a local, non-current branch, armed by the first press.
-        let delete_name = branch.clone();
-        let delete_close = close.clone();
+        let this = cx.entity();
         let delete_armed = menu.delete_armed;
-        let delete_store = self.store.clone();
-        let delete_this = this.clone();
-        card = card.child(crate::ui::pull_request::menu_divider()).child(
-            crate::ui::pull_request::menu_item(
-                "branch-menu-delete",
-                "icons/icon-trash.svg",
-                if delete_armed {
-                    "Confirm delete"
+        for verb in BranchVerb::ALL {
+            let mut spec = verb.spec(&branch, &current, menu.is_remote, busy);
+            if verb == BranchVerb::Delete && delete_armed {
+                spec.label = SharedString::from("Confirm delete");
+            }
+            if verb == BranchVerb::Delete {
+                card = card.child(crate::ui::pull_request::menu_divider());
+            }
+            let target = store.clone();
+            let name = branch.clone();
+            let view = this.clone();
+            let row = spec.id;
+            card = card.child(spec.menu_row(row, theme::font_control(), move |_, _, cx| {
+                if verb == BranchVerb::Delete && !delete_armed {
+                    // the table marks this verb irreversible: the first press
+                    // arms it, the row then reads "Confirm delete"
+                    view.update(cx, |view, cx| {
+                        if let Some(menu) = view.branch_ui.borrow_mut().menu.as_mut() {
+                            menu.delete_armed = true;
+                        }
+                        cx.notify();
+                    });
                 } else {
-                    "Delete branch"
-                },
-                !menu.is_remote && !is_current && !busy,
-                move |_, _, cx| {
-                    if delete_armed {
-                        delete_store.update(cx, |store, cx| {
-                            store.run_git(GitAction::DeleteBranch(delete_name.clone()), cx);
-                        });
-                        delete_close(cx);
-                    } else {
-                        // first press arms: the row turns into "Confirm
-                        // delete" in place, the menu stays up
-                        delete_this.update(cx, |view, cx| {
-                            if let Some(menu) = view.branch_ui.borrow_mut().menu.as_mut() {
-                                menu.delete_armed = true;
-                            }
-                            cx.notify();
-                        });
-                    }
-                },
-            ),
-        );
+                    verb.run(&target, &name, cx);
+                    view.update(cx, |view, cx| view.close_branch_menu(cx));
+                }
+            }));
+        }
 
         let catcher = div()
             .id("branch-menu-catcher")
@@ -7714,6 +8104,10 @@ fn section_header(
         ))
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
@@ -7721,21 +8115,21 @@ fn section_header(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(px(theme::font_body()))
                 .text_color(theme::text_faint())
                 .child(format!("({count})")),
         );
 
-    // the header's verbs are hover-revealed like the rows' actions: the
-    // container keeps their width, so the title does not jump when they show
+    // the header's verbs stay up: they are the section's whole-tree actions
+    // and the only place the person can see what applies to every row, so the
+    // header no longer hides them until the pointer crosses it
     let mut actions = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .flex_shrink_0()
-        .invisible()
-        .group_hover(selector, |s| s.visible());
+        .flex_shrink_0();
     for element in trailing {
         actions = actions.child(element);
     }
@@ -7755,60 +8149,48 @@ fn section_header(
         .child(actions)
 }
 
-/// The unstaged header's discard-all: the row discard's arrow glyph, so the
-/// whole-tree verb reads as the same action its rows offer. Its first click
-/// arms it (the glyph becomes "Confirm") and its second throws every unstaged
-/// change away — the row discards take their confirmation the same way.
+/// The unstaged header's discard-all: one press throws every unstaged change
+/// away, and the success toast's Undo puts the captured files back.
 fn discard_all_button(
-    armed: bool,
     files: Rc<Vec<String>>,
     store: Entity<Store>,
-    this: Entity<ChangesView>,
     show_tooltips: bool,
+    labeled: bool,
 ) -> gpui::AnyElement {
-    let label = if armed {
-        "Confirm discard"
-    } else {
-        "Discard all unstaged changes"
-    };
+    let label = "Discard all";
+    let hint = "Discard all unstaged changes";
     let button = div()
         .id("discard-all-u")
         .debug_selector(|| "discard-all-u".into())
-        .a11y_button(label)
+        .a11y_button(hint)
         .cursor_pointer()
         .rounded_md()
         .p_1()
         .flex()
         .items_center()
+        .gap_1p5()
         .hover(|s| s.bg(theme::tint(theme::DANGER)))
         .on_click(move |_, _, cx| {
-            if armed {
-                this.update(cx, |this, _| this.discard_all_armed = false);
-                store.update(cx, |s, cx| {
-                    s.run_git(GitAction::DiscardUnstaged((*files).clone()), cx)
-                });
-            } else {
-                this.update(cx, |this, cx| {
-                    this.discard_all_armed = true;
-                    cx.notify();
-                });
-            }
+            store.update(cx, |s, cx| {
+                s.run_git(GitAction::DiscardUnstaged((*files).clone()), cx)
+            });
         })
-        .when(armed, |d| {
-            d.px_1p5()
+        .child(icon(
+            "icons/icon-undo.svg",
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ));
+    let button = if labeled {
+        button.child(
+            div()
                 .text_size(px(theme::font_meta()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::DANGER)
-                .child("Confirm")
-        })
-        .when(!armed, |d| {
-            d.child(icon(
-                "icons/icon-undo.svg",
-                px(theme::icon_small()),
-                theme::text_muted(),
-            ))
-        });
-    crate::ui::with_tooltip(button, show_tooltips, label).into_any_element()
+                .text_color(theme::text_dim())
+                .child(label),
+        )
+    } else {
+        button
+    };
+    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
 }
 
 /// A whole-list staging verb as an icon button — the compact form both
@@ -7821,6 +8203,7 @@ fn staging_icon(
     action: GitAction,
     store: Entity<Store>,
     show_tooltips: bool,
+    labeled: bool,
 ) -> gpui::AnyElement {
     let selector = id.to_string();
     let button = div()
@@ -7832,6 +8215,7 @@ fn staging_icon(
         .p_1()
         .flex()
         .items_center()
+        .gap_1p5()
         .hover(|s| s.bg(theme::raised()))
         .on_click(move |_, _, cx| {
             store.update(cx, |s, cx| s.run_git(action.clone(), cx));
@@ -7840,7 +8224,15 @@ fn staging_icon(
             icon_path,
             px(theme::icon_small()),
             theme::text_muted(),
-        ));
+        ))
+        .when(labeled, |d| {
+            d.child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            )
+        });
     crate::ui::with_tooltip(button, show_tooltips, label).into_any_element()
 }
 
@@ -7943,26 +8335,22 @@ fn row_action_button(
     file: &GitChangedFile,
     staged: bool,
     store: Entity<Store>,
-) -> impl IntoElement + use<> {
-    let action = if staged {
-        GitAction::Unstage(file.path.clone())
-    } else {
-        GitAction::Stage(file.path.clone())
-    };
+    view: Entity<ChangesView>,
+    show_tooltips: bool,
+) -> gpui::AnyElement {
+    let target = ChangesTarget::file(&file.path, staged);
+    let spec = ChangesVerb::ToggleStage.spec(&target);
+    let hint = spec.hint();
     let glyph = if staged {
         "icons/icon-minus.svg"
     } else {
         "icons/icon-plus.svg"
     };
     let selector = format!("toggle-{staged}-{}", file.path);
-    div()
+    let button = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
-        .a11y_button(if staged {
-            format!("Unstage {}", file.path)
-        } else {
-            format!("Stage {}", file.path)
-        })
+        .a11y_button(hint.clone())
         .cursor_pointer()
         .rounded_md()
         // the same 24 px as the discard verb beside it: a 20 px toggle read
@@ -7975,30 +8363,32 @@ fn row_action_button(
         .hover(|s| s.bg(theme::tint(theme::accent())))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            store.update(cx, |s, cx| s.run_git(action.clone(), cx));
+            ChangesVerb::ToggleStage.run(&store, &view, &target, cx);
         })
-        .child(icon(glyph, px(theme::icon_tiny()), theme::accent_ink()))
+        .child(icon(glyph, px(theme::icon_tiny()), theme::accent_ink()));
+    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
 }
 
 /// A folder row's stage or unstage verb: one git process for the whole
 /// subtree, so a twenty-file folder costs one `git add`, not twenty.
 fn folder_staging_button(
-    staged: bool,
-    path: &str,
-    label: &str,
-    count: usize,
+    target: &ChangesTarget,
     this: Entity<ChangesView>,
     store: Entity<Store>,
     show_tooltips: bool,
 ) -> gpui::AnyElement {
-    let verb = if staged { "Unstage" } else { "Stage" };
-    let name = format!("{verb} {label} ({count} files)");
-    let selector = format!("{}-folder-{path}", if staged { "unstage" } else { "stage" });
-    let path = path.to_string();
+    let spec = ChangesVerb::ToggleStage.spec(target);
+    let hint = spec.hint();
+    let selector = format!(
+        "{}-folder-{}",
+        if target.staged { "unstage" } else { "stage" },
+        target.path
+    );
+    let target_click = target.clone();
     let button = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
-        .a11y_button(name.clone())
+        .a11y_button(hint.clone())
         .cursor_pointer()
         .rounded_md()
         .size(px(24.))
@@ -8009,19 +8399,10 @@ fn folder_staging_button(
         .hover(|s| s.bg(theme::tint(theme::accent())))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            let paths = this.update(cx, |this, _| this.folder_paths(&path, staged));
-            if paths.is_empty() {
-                return;
-            }
-            let action = if staged {
-                GitAction::UnstagePaths(paths)
-            } else {
-                GitAction::StagePaths(paths)
-            };
-            store.update(cx, |store, cx| store.run_git(action, cx));
+            ChangesVerb::ToggleStage.run(&store, &this, &target_click, cx);
         })
         .child(icon(
-            if staged {
+            if target.staged {
                 "icons/icon-minus.svg"
             } else {
                 "icons/icon-plus.svg"
@@ -8029,31 +8410,26 @@ fn folder_staging_button(
             px(theme::icon_tiny()),
             theme::accent_ink(),
         ));
-    crate::ui::with_tooltip(button, show_tooltips, name).into_any_element()
+    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
 }
 
-/// A folder row's discard verb: the same click-twice arm as a file row, and
-/// then one `git restore` for the subtree.
+/// A folder row's discard verb: one `git restore` for the subtree. The
+/// success toast carries the Undo, captured before the discard ran — no
+/// second press lives on this button.
 fn folder_discard_button(
-    armed: bool,
-    path: &str,
-    label: &str,
-    count: usize,
+    target: &ChangesTarget,
     this: Entity<ChangesView>,
     store: Entity<Store>,
     show_tooltips: bool,
 ) -> gpui::AnyElement {
-    let name = if armed {
-        "Confirm discard".to_string()
-    } else {
-        format!("Discard {label} ({count} files)")
-    };
-    let selector = format!("discard-folder-{path}");
-    let path = path.to_string();
+    let spec = ChangesVerb::Discard.spec(target);
+    let hint = spec.hint();
+    let selector = format!("discard-folder-{}", target.path);
+    let target_click = target.clone();
     let button = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
-        .a11y_button(name.clone())
+        .a11y_button(hint.clone())
         .cursor_pointer()
         .rounded_md()
         .h(px(24.))
@@ -8064,36 +8440,14 @@ fn folder_discard_button(
         .hover(|s| s.bg(theme::tint(theme::DANGER)))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            if armed {
-                this.update(cx, |this, _| this.discard_armed = None);
-                let paths = this.update(cx, |this, _| this.folder_paths(&path, false));
-                if !paths.is_empty() {
-                    store.update(cx, |store, cx| {
-                        store.run_git(GitAction::DiscardUnstaged(paths), cx)
-                    });
-                }
-            } else {
-                this.update(cx, |this, cx| {
-                    this.discard_armed = Some((path.clone(), false));
-                    cx.notify();
-                });
-            }
+            ChangesVerb::Discard.run(&store, &this, &target_click, cx);
         })
-        .when(armed, |d| {
-            d.px_1p5()
-                .text_size(px(theme::font_meta()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::DANGER)
-                .child("Confirm")
-        })
-        .when(!armed, |d| {
-            d.child(icon(
-                "icons/icon-undo.svg",
-                px(theme::icon_tiny()),
-                theme::text_dim(),
-            ))
-        });
-    crate::ui::with_tooltip(button, show_tooltips, name).into_any_element()
+        .child(icon(
+            "icons/icon-undo.svg",
+            px(theme::icon_tiny()),
+            theme::text_dim(),
+        ));
+    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
 }
 
 // ---- the branch picker ------------------------------------------------------
@@ -8105,6 +8459,75 @@ const PICKER_ICONS: PickerIcons = PickerIcons {
     trash: "icons/icon-trash.svg",
     refresh: "icons/icon-refresh.svg",
 };
+
+/// One branch row's verbs, described once: the picker row's menu, the
+/// palette and the shortcut sheet read the same table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchVerb {
+    Checkout,
+    MergeIntoCurrent,
+    CopyName,
+    Delete,
+}
+
+impl BranchVerb {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Checkout,
+        Self::MergeIntoCurrent,
+        Self::CopyName,
+        Self::Delete,
+    ];
+
+    /// The verb's row in the shared action table for `branch` on a
+    /// repository whose checked-out branch is `current`.
+    pub(crate) fn spec(
+        self,
+        branch: &str,
+        current: &str,
+        is_remote: bool,
+        busy: bool,
+    ) -> ActionSpec {
+        let is_current = !current.is_empty() && branch == current;
+        match self {
+            Self::Checkout => ActionSpec::new("branch-menu-checkout", "Checkout")
+                .effect(format!("Check out {branch}"))
+                .icon("icons/icon-circle-dot.svg")
+                .enabled(!is_current && !busy),
+            Self::MergeIntoCurrent => ActionSpec::new("branch-menu-merge", "Merge into current")
+                .effect(format!("Merge {branch} into the current branch"))
+                .icon("icons/icon-merge.svg")
+                .enabled(!is_current && !busy),
+            Self::CopyName => ActionSpec::new("branch-menu-copy", "Copy branch name")
+                .effect(format!("Copy {branch} to the clipboard"))
+                .icon("icons/icon-copy.svg"),
+            Self::Delete => ActionSpec::new("branch-menu-delete", "Delete branch")
+                .effect(format!("Delete the local branch {branch}"))
+                .icon("icons/icon-trash.svg")
+                .destructive()
+                .reversibility(Reversibility::Irreversible)
+                .enabled(!is_remote && !is_current && !busy),
+        }
+    }
+
+    /// Runs the verb on the named branch; the store owns every side effect.
+    pub(crate) fn run(self, store: &Entity<Store>, branch: &str, cx: &mut gpui::App) {
+        let branch = branch.to_string();
+        match self {
+            Self::Checkout => store.update(cx, |store, cx| {
+                store.run_git(GitAction::Checkout(branch), cx)
+            }),
+            Self::MergeIntoCurrent => {
+                store.update(cx, |store, cx| store.run_git(GitAction::Merge(branch), cx))
+            }
+            Self::CopyName => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(branch));
+            }
+            Self::Delete => store.update(cx, |store, cx| {
+                store.run_git(GitAction::DeleteBranch(branch), cx)
+            }),
+        }
+    }
+}
 
 /// The branch picker's ephemeral state: whether the new-branch form replaced
 /// the list, and the row's right-click menu (the branch list's other verbs).

@@ -74,7 +74,15 @@ pub struct Notice {
 /// A toast's one follow-up press.
 #[derive(Clone, Debug)]
 pub enum NoticeAction {
-    OpenRun { folder: String, run: ActivityRun },
+    OpenRun {
+        folder: String,
+        run: Box<ActivityRun>,
+    },
+    /// Puts a discarded change back, captured before the discard ran.
+    UndoDiscard {
+        folder: String,
+        capture: Box<warp_station_core::git::cli::DiscardCapture>,
+    },
 }
 
 /// A toast burst never stacks a wall of cards on top of each other; the same
@@ -109,6 +117,20 @@ impl Notices {
         settings: &NotificationsSettings,
     ) -> Option<DesktopNotice> {
         self.push_for(kind, kind.category(), text, None, focused, settings)
+    }
+
+    /// As [`Self::push`], for a toast with one in-app follow-up press (the
+    /// discard's Undo). The desktop copy has no callback, so only the toast
+    /// carries the action.
+    pub fn push_action(
+        &mut self,
+        kind: NoticeKind,
+        text: impl Into<String>,
+        action: NoticeAction,
+        focused: Option<bool>,
+        settings: &NotificationsSettings,
+    ) -> Option<DesktopNotice> {
+        self.push_for(kind, kind.category(), text, Some(action), focused, settings)
     }
 
     /// As [`Self::push`], for a notice whose desktop category is not the one

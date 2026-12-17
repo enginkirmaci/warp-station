@@ -16,15 +16,19 @@ use crate::ui::repos::{segment, segment_row};
 use crate::ui::resize;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, MouseButton, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    Bounds, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, div, px, uniform_list,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use warp_station_core::activity::{ActivityItem, ActivityKind, ActivitySource, IssueSort};
 use warp_station_core::azure::AzureSnapshot;
 use warp_station_core::github::GitHubSnapshot;
+use warpui_kit_core::actions::ActionSpec;
 use warpui_kit_core::shell;
 use warpui_kit_core::{list_nav, pane_nav};
 
@@ -223,6 +227,114 @@ fn visible_items(
     visible
 }
 
+/// The row's identity in the list: the platform and the item's number. The
+/// kind is implied by the tab the view belongs to.
+type ActivityRowKey = (u8, u64);
+
+fn activity_key(item: &ActivityItem) -> ActivityRowKey {
+    (
+        match item.source {
+            ActivitySource::GitHub => 0,
+            ActivitySource::Azure => 1,
+        },
+        item.number,
+    )
+}
+
+/// One row's right-click card while it is open.
+#[derive(Clone)]
+struct ActivityRowMenu {
+    item: ActivityItem,
+    at: Point<Pixels>,
+}
+
+/// One work-list row's verbs, described once: the row, its right-click menu
+/// and the shortcut sheet read the same specs. Only verbs the app already
+/// answers are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivityVerb {
+    Open,
+    OpenExternal,
+    CopyLink,
+}
+
+impl ActivityVerb {
+    /// The verbs this row offers, in card order. An Azure work item has no
+    /// pane of its own, so its Open is the browser open; a row without a URL
+    /// offers no link verbs.
+    pub(crate) fn verbs(item: &ActivityItem) -> Vec<Self> {
+        let work_item = item.source == ActivitySource::Azure && item.kind == ActivityKind::Issue;
+        let mut verbs = vec![Self::Open];
+        if !work_item {
+            verbs.push(Self::OpenExternal);
+        }
+        if !item.url.is_empty() {
+            verbs.push(Self::CopyLink);
+        }
+        verbs
+    }
+
+    pub(crate) fn spec(self, item: &ActivityItem) -> ActionSpec {
+        let reference = item.reference();
+        let platform = match item.source {
+            ActivitySource::GitHub => "GitHub",
+            ActivitySource::Azure => "Azure DevOps",
+        };
+        match self {
+            Self::Open => {
+                let work_item =
+                    item.source == ActivitySource::Azure && item.kind == ActivityKind::Issue;
+                let (icon, effect) = if work_item {
+                    (
+                        "icons/icon-open-in-new.svg",
+                        format!("Open {reference} on {platform} in the browser"),
+                    )
+                } else {
+                    (
+                        match item.kind {
+                            ActivityKind::PullRequest => "icons/icon-git-pull-request.svg",
+                            ActivityKind::Issue => "icons/icon-issue.svg",
+                        },
+                        format!("Open {reference}: {}", item.title),
+                    )
+                };
+                ActionSpec::new("activity-menu-open", "Open")
+                    .effect(effect)
+                    .icon(icon)
+            }
+            Self::OpenExternal => {
+                ActionSpec::new("activity-menu-open-external", format!("Open on {platform}"))
+                    .effect(format!("Open {reference} on {platform} in the browser"))
+                    .icon("icons/icon-open-in-new.svg")
+            }
+            Self::CopyLink => ActionSpec::new("activity-menu-copy-link", "Copy link")
+                .effect(format!("Copy the link to {reference}"))
+                .icon("icons/icon-copy.svg"),
+        }
+    }
+
+    /// Runs the verb on its row; the store owns every side effect.
+    pub(crate) fn run(self, store: &Entity<Store>, item: &ActivityItem, cx: &mut gpui::App) {
+        match self {
+            Self::Open => store.update(cx, |store, cx| store.open_activity_row(item.clone(), cx)),
+            Self::OpenExternal => {
+                if item.url.is_empty() {
+                    return;
+                }
+                if let Err(err) = warp_station_core::terminal::open_url(&item.url) {
+                    store.update(cx, |store, cx| {
+                        store.notify_error(format!("open failed: {err}"));
+                        cx.notify();
+                    });
+                }
+            }
+            Self::CopyLink => {
+                crate::ui::overview::copy_with_toast(item.url.clone(), "Link copied", store, cx);
+            }
+        }
+    }
+}
+
 pub struct ItemListView {
     store: Entity<Store>,
     pull_requests: bool,
@@ -253,6 +365,11 @@ pub struct ItemListView {
     /// The panes on screen this frame: the list column registers itself, and
     /// the detail's rails register from their own views.
     pane_nav: Rc<pane_nav::PaneNav>,
+    /// The row whose right-click card is up, and where the pointer opened it.
+    activity_menu: Option<ActivityRowMenu>,
+    /// Each drawn row's bounds from the last prepaint, keyed by platform and
+    /// number, so a key-opened card hangs off its row, not the pointer.
+    activity_row_bounds: Rc<RefCell<HashMap<ActivityRowKey, Bounds<Pixels>>>>,
 }
 
 impl ItemListView {
@@ -295,23 +412,162 @@ impl ItemListView {
             visible: Rc::new(Vec::new()),
             list_cache: None,
             pane_nav,
+            activity_menu: None,
+            activity_row_bounds: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
-    /// The open pull request's head menus, for an outside press: only those,
-    /// never the page or the filter behind them.
-    pub fn close_menus(&self, cx: &mut gpui::App) {
+    /// The open pull request's head menus and the row card, for an outside
+    /// press: only those, never the page or the filter behind them.
+    pub fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.pull.update(cx, |view, cx| {
             view.close_menus(cx);
         });
         self.azure_pull.update(cx, |view, cx| {
             view.close_menus(cx);
         });
+        if self.activity_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether a row's verb card is up, so the page's row keymap stays out.
+    pub fn row_menu_open(&self) -> bool {
+        self.activity_menu.is_some()
+    }
+
+    /// Closes the row's card; returns whether one was up.
+    pub fn dismiss_row_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.activity_menu.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// A right press on a row: where the row can become the selection and
+    /// both columns show, it does (the detail follows, as a left press does);
+    /// a stacked pane stays on the list so the card it opens stays on screen,
+    /// and an Azure work item has no pane to select.
+    fn open_activity_menu(
+        &mut self,
+        item: ActivityItem,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stacked = self.store.read(cx).pane_width < STACKED_PANE;
+        let work_item = item.source == ActivitySource::Azure && item.kind == ActivityKind::Issue;
+        if !stacked && !work_item {
+            self.store
+                .update(cx, |store, cx| store.open_activity_row(item.clone(), cx));
+        }
+        self.activity_menu = Some(ActivityRowMenu { item, at });
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// `Shift+F10` / the Menu key on the focused list: the selected row's
+    /// card opens at its own bounds.
+    fn open_cursor_activity_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(selected) = self.store.read(cx).open_activity(self.pull_requests) else {
+            return false;
+        };
+        let Some(item) = self
+            .visible
+            .iter()
+            .find(|row| {
+                row.source == selected.source
+                    && row.kind == selected.kind
+                    && row.number == selected.number
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(at) = self
+            .activity_row_bounds
+            .borrow()
+            .get(&activity_key(&item))
+            .map(|bounds| bounds.origin)
+        else {
+            return false;
+        };
+        self.open_activity_menu(item, at, window, cx);
+        true
+    }
+
+    /// The row's verb card over the list: a header names the row, then its
+    /// table's verbs. Only verbs the row's platform and kind really answer
+    /// are listed. Running a row, a press outside or Escape closes it.
+    fn render_activity_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.activity_menu.clone()?;
+        let item = menu.item.clone();
+        let still_there = self.visible.iter().any(|row| {
+            row.source == item.source && row.kind == item.kind && row.number == item.number
+        });
+        if !still_there {
+            self.activity_menu = None;
+            return None;
+        }
+
+        let mut card = crate::ui::pull_request::menu_shell("activity-row-menu");
+        card = card.child(
+            div()
+                .px_2()
+                .py_1()
+                .truncate()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(format!("{} · {}", item.reference(), item.title)),
+        );
+        for verb in ActivityVerb::verbs(&item) {
+            let spec = verb.spec(&item);
+            let store = self.store.clone();
+            let view = cx.entity();
+            let item = item.clone();
+            let id = spec.id;
+            card = card.child(spec.menu_row(id, theme::font_control(), move |_, _, cx| {
+                verb.run(&store, &item, cx);
+                view.update(cx, |this, cx| {
+                    this.dismiss_row_menu(cx);
+                });
+            }));
+        }
+        let close = {
+            let view = cx.entity();
+            move |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    this.dismiss_row_menu(cx);
+                });
+            }
+        };
+        let catcher = div()
+            .id("activity-row-menu-catcher")
+            .debug_selector(|| "activity-row-menu-catcher".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close.clone())
+            .on_mouse_down(MouseButton::Right, close)
+            .child(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(menu.at)
+                    .offset(gpui::point(px(6.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            );
+        Some(gpui::deferred(catcher).with_priority(1).into_any_element())
     }
 
     /// Escape: the workbench's form or pull request first, then the Sort menu,
     /// then the filter. Returns whether it took the key.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.activity_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
         // the workbench's pull request is the innermost surface on the tab
         if self.pull_requests {
             if self.new_pull.update(cx, |view, cx| view.dismiss(cx)) {
@@ -989,12 +1245,15 @@ impl ItemListView {
         let list_rows = uniform_list(
             SharedString::from(list_selector),
             items.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|index| {
                         let item = &rows_handle[index];
-                        this.render_activity_row(item, selected == Some((item.source, item.number)))
-                            .into_any_element()
+                        this.render_activity_row(
+                            item,
+                            selected == Some((item.source, item.number)),
+                            cx,
+                        )
                     })
                     .collect::<Vec<_>>()
             }),
@@ -1068,6 +1327,8 @@ impl ItemListView {
                     .children(single_source_of(items).map(source_tag)),
             )
             .child(list_rows)
+            // the row card paints over the list it was opened on
+            .children(self.render_activity_menu(cx))
             // the work list's edge: only where both columns show, because a
             // stacked pane has one column and nothing to drag against
             .children((!stacked).then(|| resize::handle(Pane::WorkList)));
@@ -1129,6 +1390,22 @@ impl ItemListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.activity_menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.dismiss_row_menu(cx);
+                cx.stop_propagation();
+                return true;
+            }
+            return false;
+        }
+        // the ctx-menu key opens the selected row's card; Shift is a modified
+        // key here, so it is answered before the pane-move early return
+        if list_nav::list_key(event) == Some(list_nav::ListKey::Menu)
+            && self.open_cursor_activity_menu(window, cx)
+        {
+            cx.stop_propagation();
+            return true;
+        }
         if let Some(dir) = pane_nav::direction(event) {
             return self.pane_nav.move_from(&self.list_focus, dir, window, cx);
         }
@@ -1166,11 +1443,19 @@ impl ItemListView {
     /// The press routes by platform and kind: a GitHub pull request or issue
     /// opens its own pane, an Azure pull request opens the Azure pane, and a
     /// work item — which has no pane of its own — opens on Azure.
-    fn render_activity_row(&self, item: &ActivityItem, selected: bool) -> impl IntoElement + use<> {
+    fn render_activity_row(
+        &self,
+        item: &ActivityItem,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         ACTIVITY_ROW_BUILDS.with(|count| count.set(count.get() + 1));
         let closed = self.closed;
         let target = item.clone();
         let store = self.store.clone();
+        let menu_item = item.clone();
+        let row_key = activity_key(item);
+        let menu_bounds = self.activity_row_bounds.clone();
         let age = item
             .updated_at
             .as_deref()
@@ -1321,6 +1606,16 @@ impl ItemListView {
                             }
                         });
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_activity_menu(menu_item.clone(), event.position, window, cx);
+                        }),
+                    )
+                    .on_prepaint(move |bounds: Bounds<Pixels>, _, _| {
+                        menu_bounds.borrow_mut().insert(row_key, bounds);
+                    })
                     .child(icon(glyph, px(theme::icon_medium()), ink))
                     .child(
                         div()
@@ -1354,6 +1649,7 @@ impl ItemListView {
                             .child(age)
                     })),
             )
+            .into_any_element()
     }
 }
 

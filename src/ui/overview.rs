@@ -24,6 +24,7 @@ use std::rc::Rc;
 use warp_station_core::rel_time;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::terminal;
+use warpui_kit_core::actions::ActionSpec;
 use warpui_kit_core::{motion, shell};
 
 /// The head's two menu triggers, captured at prepaint so each menu drops from
@@ -508,6 +509,16 @@ impl RepoVerb {
         }
     }
 
+    /// The verb's row in the shared action table: the label, glyph and chord
+    /// the rail's menu, the head's menu and the palette all read.
+    pub(crate) fn spec(&self) -> ActionSpec {
+        let mut spec = ActionSpec::new(self.id(), self.label()).icon(self.icon());
+        if let Some(keys) = self.keys() {
+            spec = spec.keys(keys);
+        }
+        spec
+    }
+
     /// Runs the verb on `folder`; the store owns every side effect.
     pub(crate) fn run(&self, entities: &Entity<Store>, folder: &str, cx: &mut gpui::App) {
         match self {
@@ -708,7 +719,12 @@ fn remove_row(armed: bool, entities: &Entity<Store>, page: &Entity<ReposPage>) -
 }
 
 /// Copies `text` and confirms it with a toast.
-fn copy_with_toast(text: String, toast: &'static str, store: &Entity<Store>, cx: &mut App) {
+pub(crate) fn copy_with_toast(
+    text: String,
+    toast: &'static str,
+    store: &Entity<Store>,
+    cx: &mut App,
+) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     store.update(cx, |s, cx| {
         s.notify_success(toast);
