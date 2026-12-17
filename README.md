@@ -21,8 +21,8 @@ cargo run            # debug build
 cargo test           # unit tests, live git parity checks and headless UI probes
 ```
 
-The first build fetches GPUI from the zed git repository and takes a while. It
-needs the usual Wayland/Vulkan development packages.
+The first build fetches GPUI and its dependencies and takes a while. It needs
+the usual Wayland/Vulkan development packages.
 
 ## What it does
 

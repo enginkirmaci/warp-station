@@ -145,7 +145,8 @@ fn main() {
             // how the window comes up: Settings › General › Start minimized
             let start_minimized = store.read(cx).settings().general.start_minimized;
             let bounds = Bounds::centered(None, size(px(1500.), px(960.)), cx);
-            let (window_handle, _) = gpui_kit::open_window(
+            let window_store = store.clone();
+            let opening = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // the rail, the list and a usable detail pane
@@ -161,25 +162,30 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
-                    let window_store = store.clone();
-                    cx.new(|cx| MainWindow::new(window_store, window, cx))
-                },
-            )
-            .unwrap();
-            // This gpui rev has no minimized `WindowBounds`, and `show: false`
-            // only reaches the Windows window: asking the compositor to
-            // minimize the new window is the one path both platforms honour.
-            // Wayland can only minimize a mapped toplevel, so the first frame
-            // asks again; a Windows or X11 window is already up at creation.
-            if start_minimized
-                && let Err(err) = cx.update_window(window_handle, |_, window, _| {
-                    window.minimize_window();
-                    window.on_next_frame(|window, _| window.minimize_window());
-                })
-            {
-                tracing::warn!("start minimized: {err}");
-            }
+                move |window, cx| cx.new(|cx| MainWindow::new(window_store, window, cx)),
+            );
+            // The window opens asynchronously; the task must stay alive until
+            // it resolves, because dropping it cancels the request.
+            cx.spawn(async move |cx| match opening.await {
+                Ok((window_handle, _)) => {
+                    // This gpui rev has no minimized `WindowBounds`, and
+                    // `show: false` only reaches the Windows window: asking
+                    // the compositor to minimize the new window is the one
+                    // path both platforms honour. Wayland can only minimize a
+                    // mapped toplevel, so the first frame asks again; a
+                    // Windows or X11 window is already up at creation.
+                    if start_minimized
+                        && let Err(err) = cx.update_window(window_handle, |_, window, _| {
+                            window.minimize_window();
+                            window.on_next_frame(|window, _| window.minimize_window());
+                        })
+                    {
+                        tracing::warn!("start minimized: {err}");
+                    }
+                }
+                Err(err) => tracing::error!("opening the main window failed: {err:#}"),
+            })
+            .detach();
 
             cx.on_window_closed(|cx, _window_id| {
                 // the notes window closing must not quit the app

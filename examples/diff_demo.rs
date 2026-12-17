@@ -148,7 +148,7 @@ fn main() {
             cx,
             |_window, cx| cx.new(|_cx| DiffDemo),
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
