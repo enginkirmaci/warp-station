@@ -162,7 +162,7 @@ fn filtered_picker_filters_and_dismisses(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -419,7 +419,7 @@ fn harness_model_and_variant_persist(cx: &mut TestAppContext) {
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(
         &scratch,
-        r#"{"OpenCode":{"DefaultModel":"zai/glm"},"WarpAgent":{"Harness":"opencode"}}"#,
+        r#"{"schema_version":1,"opencode":{"default_model":"zai/glm"},"warp_agent":{"harness":"opencode"}}"#,
     )
     .expect("scratch settings");
 
@@ -547,7 +547,7 @@ fn the_workflow_section_has_no_periodic_fetch_controls(cx: &mut TestAppContext) 
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -769,10 +769,11 @@ fn the_model_refresh_asks_the_door_for_a_fresh_catalog(cx: &mut TestAppContext) 
     std::fs::write(
         &scratch,
         serde_json::json!({
-            "WarpAgent": {
-                "EnableWarpAgent": true,
-                "Executable": exe,
-                "Harness": "opencode"
+            "schema_version": 1,
+            "warp_agent": {
+                "enable_warp_agent": true,
+                "executable": exe,
+                "harness": "opencode"
             }
         })
         .to_string(),
@@ -851,7 +852,7 @@ fn group_repos_switch_toggles_and_persists(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -935,7 +936,7 @@ fn auto_refresh_rows_toggle_and_persist(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1043,7 +1044,11 @@ fn group_depth_picker_renders_grouped_and_persists(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, r#"{"Repos": {"GroupReposByRoot": true}}"#).expect("scratch settings");
+    std::fs::write(
+        &scratch,
+        r#"{"schema_version":1,"repos":{"group_repos_by_root":true}}"#,
+    )
+    .expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1117,7 +1122,7 @@ fn code_search_rows_render_and_persist(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1230,7 +1235,7 @@ fn opencode_cli_and_warp_agent_switches_are_separate(cx: &mut TestAppContext) {
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(
         &scratch,
-        r#"{"OpenCode": {"EnableOpenCode": true}, "DeepSeek": {"EnableDeepSeek": true}, "WarpAgent": {"EnableWarpAgent": false, "Executable": "warp-agent"}}"#,
+        r#"{"schema_version":1,"opencode":{"enable_opencode":true},"deepseek":{"enable_deepseek":true},"warp_agent":{"enable_warp_agent":false,"executable":"warp-agent"}}"#,
     )
     .expect("scratch settings");
 
@@ -1644,7 +1649,7 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     }
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1887,7 +1892,7 @@ fn the_settings_filter_narrows_and_clears(cx: &mut TestAppContext) {
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     }
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -2036,7 +2041,7 @@ fn a_filtered_row_still_autosaves(cx: &mut TestAppContext) {
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     }
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -2111,7 +2116,7 @@ fn the_azure_pat_field_is_masked(cx: &mut TestAppContext) {
     }
 
     let scratch = home.join(".warp").join("settings.json");
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {

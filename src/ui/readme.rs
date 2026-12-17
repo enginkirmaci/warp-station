@@ -444,7 +444,7 @@ mod tests {
             "warp-station-unit-readme-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let (net_tx, _net_rx) = async_channel::unbounded();
         let store = cx.new(|_| {
             Store::with_settings(

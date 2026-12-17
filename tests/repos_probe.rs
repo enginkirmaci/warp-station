@@ -707,7 +707,7 @@ fn a_second_wand_waits_for_the_live_run(cx: &mut TestAppContext) {
     ));
     std::fs::write(
         &settings,
-        r#"{"WarpAgent":{"EnableWarpAgent":true,"Executable":"git"},"OpenCode":{"DefaultModel":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 
@@ -790,7 +790,7 @@ fn a_generate_and_commit_run_commits_its_repo(cx: &mut TestAppContext) {
     ));
     std::fs::write(
         &settings,
-        r#"{"WarpAgent":{"EnableWarpAgent":true,"Executable":"git"},"OpenCode":{"DefaultModel":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 
@@ -926,7 +926,7 @@ fn refresh_scans_without_a_git_fetch(cx: &mut TestAppContext) {
         "warp-station-refresh-sync-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1081,7 +1081,7 @@ fn a_refresh_during_a_scan_runs_when_it_settles(cx: &mut TestAppContext) {
         "warp-station-refresh-pending-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1171,7 +1171,7 @@ fn one_press_on_refresh_starts_the_scan(cx: &mut TestAppContext) {
         "warp-station-refresh-click-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1250,7 +1250,7 @@ fn auto_refresh_runs_only_while_focused(cx: &mut TestAppContext) {
         "warp-station-auto-refresh-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1351,7 +1351,7 @@ fn auto_refresh_reloads_the_active_tab(cx: &mut TestAppContext) {
 
     let scratch =
         std::env::temp_dir().join(format!("warp-station-auto-tab-{}.json", std::process::id()));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|cx| {
         let mut store = Store::with_settings(
@@ -1517,7 +1517,7 @@ fn auto_refresh_probes_only_repos_without_a_status(cx: &mut TestAppContext) {
         "warp-station-auto-probe-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(
@@ -1776,7 +1776,7 @@ fn activity_failures_keep_counts_and_the_eager_kick_retries(cx: &mut TestAppCont
     std::fs::write(
         &scratch,
         format!(
-            r#"{{"Repos": {{ "GitHubExecutable": "{}" }}, "Notifications": {{ "Enabled": false }}}}"#,
+            r#"{{"schema_version": 1, "repos": {{ "github_executable": "{}" }}, "notifications": {{ "enabled": false }}}}"#,
             gh.display()
         ),
     )
@@ -1956,7 +1956,7 @@ fn activity_passes_sweep_the_live_list_and_skip_archived(cx: &mut TestAppContext
     std::fs::write(
         &scratch,
         format!(
-            r#"{{"Repos": {{ "GitHubExecutable": "{}", "AzureDevOpsPat": "pat" }}, "Notifications": {{ "Enabled": false }}}}"#,
+            r#"{{"schema_version": 1, "repos": {{ "github_executable": "{}", "azure_devops_pat": "pat" }}, "notifications": {{ "enabled": false }}}}"#,
             gh.display()
         ),
     )
@@ -2115,7 +2115,7 @@ fn refresh_kicks_the_eager_github_and_azure_set_only(cx: &mut TestAppContext) {
     std::fs::write(
         &scratch,
         format!(
-            r#"{{"Repos": {{ "GitHubExecutable": "{}", "AzureDevOpsPat": "pat" }}, "Notifications": {{ "Enabled": false }}}}"#,
+            r#"{{"schema_version": 1, "repos": {{ "github_executable": "{}", "azure_devops_pat": "pat" }}, "notifications": {{ "enabled": false }}}}"#,
             gh.display()
         ),
     )
@@ -2787,7 +2787,7 @@ fn grouped_store(cx: &mut TestAppContext, probe: &str) -> gpui::Entity<Store> {
     ));
     std::fs::write(
         &scratch,
-        r#"{"Repos": {"RepoScanFolders": ["/roots/a", "/second/b"], "GroupReposByRoot": true}}"#,
+        r#"{"schema_version":1,"repos":{"repo_scan_folders":["/roots/a","/second/b"],"group_repos_by_root":true}}"#,
     )
     .expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -2880,7 +2880,7 @@ fn depth_one_headers_sit_on_the_repos_parent_and_climb(cx: &mut TestAppContext) 
     ));
     std::fs::write(
         &scratch,
-        r#"{"Repos": {"RepoScanFolders": ["/roots/a"], "GroupReposByRoot": true}}"#,
+        r#"{"schema_version":1,"repos":{"repo_scan_folders":["/roots/a"],"group_repos_by_root":true}}"#,
     )
     .expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
@@ -3000,7 +3000,7 @@ fn grouping_off_keeps_the_list_flat(cx: &mut TestAppContext) {
     ));
     std::fs::write(
         &scratch,
-        r#"{"Repos": {"RepoScanFolders": ["/roots/a", "/roots/b"]}}"#,
+        r#"{"schema_version":1,"repos":{"repo_scan_folders":["/roots/a","/roots/b"]}}"#,
     )
     .expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -3173,7 +3173,7 @@ fn selection_persists_once_after_the_debounce(cx: &mut TestAppContext) {
         "warp-station-selection-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(
@@ -3308,7 +3308,7 @@ fn add_dialog_commit_persists_the_checked_repo(cx: &mut TestAppContext) {
     let scratch =
         std::env::temp_dir().join(format!("warp-station-add-save-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&scratch);
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(

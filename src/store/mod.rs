@@ -775,40 +775,14 @@ impl Store {
             dropped_net_commands: std::sync::atomic::AtomicU64::new(0),
         };
 
-        // User tags moved from the repo cache into settings. Lift the old
-        // cache's tags once, then let settings be the source of truth; the
-        // cache write below drops the duplicated tag list.
-        let cached_tags: std::collections::BTreeMap<String, Vec<String>> = store
-            .repos
-            .iter()
-            .filter(|repo| !repo.tags.is_empty())
-            .map(|repo| {
-                (
-                    repo.folder_path.to_string_lossy().to_string(),
-                    user_tags(&repo.tags),
-                )
-            })
-            .filter(|(_, tags)| !tags.is_empty())
-            .collect();
+        // Settings own the repo tags; the cache only carries regenerable
+        // status.
         let settings_tags = store.settings.get().repos.repo_tags;
-        let mut lifted_cache_tags = false;
-        if settings_tags.is_empty() {
-            if !cached_tags.is_empty() {
-                let _ = store
-                    .settings
-                    .update(|settings| settings.repos.repo_tags = cached_tags);
-                lifted_cache_tags = true;
-            }
-        } else {
-            for repo in &mut store.repos {
-                repo.tags = settings_tags
-                    .get(&repo.folder_path.to_string_lossy().to_string())
-                    .cloned()
-                    .unwrap_or_default();
-            }
-        }
-        if lifted_cache_tags {
-            store.save_cache_now();
+        for repo in &mut store.repos {
+            repo.tags = settings_tags
+                .get(&repo.folder_path.to_string_lossy().to_string())
+                .cloned()
+                .unwrap_or_default();
         }
         store.pending_tabs = store.settings().repos.repo_tabs.unwrap_or_default();
         // the rest of the last run's arrangement waits for its repos to land:
@@ -8690,7 +8664,7 @@ mod tests {
             "warp-station-detail-tabs-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
 
         let tabs = store.detail_tabs();
@@ -8721,7 +8695,7 @@ mod tests {
             "warp-station-worktrees-tab-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         store.update_settings(|settings| {
             settings.repos.enable_github = false;
@@ -8816,7 +8790,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let scratch =
             std::env::temp_dir().join(format!("warp-station-send-net-{}.json", std::process::id()));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
 
         let (tx, rx) = async_channel::unbounded();
         let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
@@ -8851,7 +8825,7 @@ mod tests {
             "warp-station-detail-tabs-azure-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
 
         store.update_settings(|settings| {
@@ -8889,7 +8863,7 @@ mod tests {
             "warp-station-source-shown-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         let folder = "/probe/azure".to_string();
         store.replace_repos(vec![RepoEntry {
@@ -8978,7 +8952,7 @@ mod tests {
             "warp-station-pull-shortcut-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         let folder = "/probe/alpha".to_string();
         store.replace_repos(vec![RepoEntry {
@@ -9060,7 +9034,7 @@ mod tests {
             "warp-station-pipeline-focus-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         let folder = "/probe/alpha".to_string();
         store.update_settings(|settings| {
@@ -9112,7 +9086,7 @@ mod tests {
             "warp-station-flow-view-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())))
             .without_flow_cache();
         store.update_settings(|settings| {
@@ -9243,7 +9217,7 @@ mod tests {
         let (tx, _rx) = async_channel::unbounded();
         let scratch =
             std::env::temp_dir().join(format!("warp-station-run-id-{}.json", std::process::id()));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         let before = store.cache_generation;
         assert_eq!(store.next_run_id("wand"), "wand-1");
@@ -9262,7 +9236,7 @@ mod tests {
         let (tx, _rx) = async_channel::unbounded();
         let scratch =
             std::env::temp_dir().join(format!("warp-station-focus-{}.json", std::process::id()));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         assert!(!store.take_focus_request());
         store.focus_requested = true;
@@ -9281,7 +9255,7 @@ mod tests {
             "warp-station-notify-settings-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         // defaults: on and unfocused-only
         assert!(store.settings().notifications.enabled);
@@ -9322,7 +9296,7 @@ mod tests {
             "warp-station-azure-switch-{}.json",
             std::process::id()
         ));
-        std::fs::write(&scratch, "{}").expect("scratch settings");
+        std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
         let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
         store.selected_repo = Some("/probe/alpha".into());
         let other = "/probe/beta";

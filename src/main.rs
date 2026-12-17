@@ -41,24 +41,10 @@ fn main() {
     }
 
     // a live instance owns the single-instance door: hand it this launch and
-    // exit before migrations or logging touch the same files
+    // exit before logging touches the same files
     if warp_station::ipc::try_forward() {
         return;
     }
-
-    // migrations run before logging so the fresh ~/.warp/logs never collides
-    // with the legacy one being absorbed
-    // the data root moved to the shared ~/.warp suite root: absorb the
-    // legacy ~/.devtools once
-    warp_station_core::paths::migrate_legacy_data();
-
-    // the prompts and the catalog cache shared one folder (`opencode`, briefly
-    // `ai`) before the AI surface moved to warp-agent: split them out once
-    warp_station_core::paths::migrate_legacy_ai_data();
-
-    // every app now has its own folder under ~/.warp, and the notes store
-    // moved to ~/notes: adopt the root files and the old store once
-    warp_station_core::paths::migrate_suite_layout();
 
     let _log_guard = logging::initialize();
     logging::install_panic_hook();

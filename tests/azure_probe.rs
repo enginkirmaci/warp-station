@@ -83,7 +83,7 @@ fn scratch_store(
     cx.update(warp_station::theme::apply_kit_theme);
 
     let scratch = scratch_path(name);
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(

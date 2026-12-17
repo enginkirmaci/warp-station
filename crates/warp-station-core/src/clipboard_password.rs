@@ -1,5 +1,5 @@
 //! Clipboard Password storage codec: the settings file keeps the password as
-//! Base64 over UTF-8 — the exact legacy shape — and the hotkey and
+//! Base64 over UTF-8, and the hotkey and
 //! drawer decode it right before the clipboard write.
 //!
 //! This module owns the crate's one Base64 implementation. Azure's Basic auth

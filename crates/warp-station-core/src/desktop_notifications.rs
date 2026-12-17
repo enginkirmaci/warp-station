@@ -2,12 +2,11 @@
 //! [`warpui_kit_platform::desktop_notify`], which owns the platform branches
 //! and the routing gate.
 //!
-//! The module survives the move because Warp Station's settings speak a
-//! vocabulary the family crate does not: `pipelines` is its own toggle (a
-//! watched pipeline ending is not an action the person took) and
-//! `fetch_summaries` is a retired key that must keep parsing. A re-export would
-//! have pushed those two names into a shared crate that has no pipelines and
-//! no retired fetch pass, so the mapping lives here and the rules stay there.
+//! The module lives here because Warp Station's settings speak a vocabulary
+//! the family crate does not: `pipelines` is its own toggle (a watched
+//! pipeline ending is not an action the person took). A re-export would have
+//! pushed that name into a shared crate that has no pipelines, so the mapping
+//! lives here and the rules stay there.
 
 use crate::settings::NotificationsSettings;
 use warpui_kit_platform::desktop_notify as family;

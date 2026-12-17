@@ -1,5 +1,5 @@
 //! The Clipboard Password page: stores a password (Base64 over UTF-8 in the
-//! settings file — the exact legacy format) and copies it back via the
+//! settings file) and copies it back via the
 //! Copy button or the system-wide Ctrl+Shift+V (net.rs registers the grab).
 
 use crate::store::Store;

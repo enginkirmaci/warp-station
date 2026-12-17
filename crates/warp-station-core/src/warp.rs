@@ -536,9 +536,8 @@ impl Client {
     }
 }
 
-/// Parses one `models` answer. A newer door sends `harnesses` + `catalog`;
-/// an older one only sends the flat `models` key list, which still maps to
-/// the requested harness with no variants instead of emptying the pickers.
+/// Parses one `models` answer: the door sends the harness options beside the
+/// per-model `catalog`.
 fn catalog_from_answer(answer: &Value, harness: &str) -> ModelCatalog {
     let mut harnesses: Vec<CatalogHarness> = answer
         .get("harnesses")
@@ -551,23 +550,6 @@ fn catalog_from_answer(answer: &Value, harness: &str) -> ModelCatalog {
         .get("catalog")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
-    if models.is_empty() {
-        models = answer
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(|key| CatalogModel {
-                        key: key.to_string(),
-                        harness: harness.to_string(),
-                        variants: Vec::new(),
-                        context_limit: 0,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
     for model in &mut models {
         model.key = model.key.trim().to_string();
         if model.harness.trim().is_empty() {
@@ -917,8 +899,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_models_answer_maps_to_the_requested_harness() {
-        let catalog = catalog_from_answer(&json!({"models": ["a/x", "b/y"]}), "dsh");
+    fn a_catalog_entry_without_a_harness_maps_to_the_requested_one() {
+        let catalog =
+            catalog_from_answer(&json!({"catalog": [{"key": "a/x"}, {"key": "b/y"}]}), "dsh");
         assert_eq!(catalog.models.len(), 2);
         assert!(catalog.models.iter().all(|model| model.harness == "dsh"));
         assert!(catalog.models.iter().all(|model| model.variants.is_empty()));

@@ -147,7 +147,7 @@ fn scratch_store(
     cx.update(warp_station::theme::apply_kit_theme);
 
     let scratch = scratch_path(name);
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         let mut store = Store::with_settings(
@@ -169,7 +169,7 @@ fn grouped_store(cx: &mut TestAppContext, name: &str) -> gpui::Entity<Store> {
     let scratch = scratch_path(name);
     std::fs::write(
         &scratch,
-        r#"{"Repos": {"RepoScanFolders": ["/roots/a", "/second/b"], "GroupReposByRoot": true}}"#,
+        r#"{"schema_version":1,"repos":{"repo_scan_folders":["/roots/a","/second/b"],"group_repos_by_root":true}}"#,
     )
     .expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
@@ -201,7 +201,7 @@ fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::Se
         "warp-station-probe-split-{name}-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     std::sync::Arc::new(warp_station_core::settings::SettingsService::at(path))
 }
 

@@ -126,24 +126,19 @@ fn pair(value: Option<&serde_json::Value>) -> Option<(f32, f32)> {
     Some((first.trim().parse().ok()?, second.trim().parse().ok()?))
 }
 
-fn field<'a>(value: &'a serde_json::Value, names: &[&str]) -> Option<&'a serde_json::Value> {
-    names.iter().find_map(|name| value.get(*name))
-}
-
 /// The file's shape belongs to warp-snapit, and a line it can't read is skipped
-/// rather than losing the layout. It reads the native snake case and the old
-/// .NET PascalCase shape; the .NET app wrote these with a BOM.
+/// rather than losing the layout.
 fn parse_layout(json: &str) -> Option<SnapLayout> {
-    let value: serde_json::Value =
-        serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
-    let (width, height) = pair(field(&value, &["size", "Size"]))?;
-    let lines = field(&value, &["layout_lines", "LayoutLines"])
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let (width, height) = pair(value.get("size"))?;
+    let lines = value
+        .get("layout_lines")
         .and_then(|lines| lines.as_array())
         .into_iter()
         .flatten()
         .filter_map(|line| {
-            let (x, y) = pair(field(line, &["point", "Point"]))?;
-            let (width, height) = pair(field(line, &["size", "Size"]))?;
+            let (x, y) = pair(line.get("point"))?;
+            let (width, height) = pair(line.get("size"))?;
             Some(SnapLine {
                 x,
                 y,
@@ -153,7 +148,7 @@ fn parse_layout(json: &str) -> Option<SnapLayout> {
         })
         .collect();
     Some(SnapLayout {
-        name: field(&value, &["name", "Name"])?.as_str()?.to_string(),
+        name: value.get("name")?.as_str()?.to_string(),
         width,
         height,
         lines,
@@ -186,14 +181,15 @@ pub fn layouts_folder() -> std::path::PathBuf {
 mod tests {
     use super::*;
 
-    const LAYOUT: &str = "\u{feff}{
-        \"Name\": \"3 Part Horizontal\",
-        \"Size\": \"2752,1104\",
-        \"LayoutLines\": [
-            {\"Point\": \"917.5,0\", \"Size\": \"0,1104\", \"SplitDirection\": \"Vertical\"},
-            {\"Point\": \"oops\", \"Size\": \"0,1104\"}
+    const LAYOUT: &str = r#"{
+        "schema_version": 1,
+        "name": "3 Part Horizontal",
+        "size": "2752,1104",
+        "layout_lines": [
+            {"point": "917.5,0", "size": "0,1104", "split_direction": "vertical"},
+            {"point": "oops", "size": "0,1104"}
         ]
-    }";
+    }"#;
 
     #[test]
     fn a_layout_reads_its_size_and_lines() {
@@ -206,26 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_native_snake_layout_reads_too() {
-        let layout = parse_layout(
-            r#"{
-                "schema_version": 1,
-                "name": "3 Part Horizontal",
-                "size": "2752,1104",
-                "layout_lines": [
-                    {"point": "917.5,0", "size": "0,1104", "split_direction": "vertical"}
-                ]
-            }"#,
-        )
-        .expect("a layout");
-        assert_eq!(layout.name, "3 Part Horizontal");
-        assert_eq!((layout.width, layout.height), (2752.0, 1104.0));
-        assert_eq!(layout.lines.len(), 1);
-        assert_eq!(layout.lines[0].x, 917.5);
-    }
-
-    #[test]
     fn a_file_without_a_size_is_not_a_layout() {
-        assert_eq!(parse_layout(r#"{"Name": "x"}"#), None);
+        assert_eq!(parse_layout(r#"{"name": "x"}"#), None);
     }
 }

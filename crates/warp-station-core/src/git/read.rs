@@ -650,12 +650,7 @@ pub fn commit_file_patch(folder: &Path, hash: &str, path: &str) -> Option<String
         let diff = repo
             .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
             .ok()?;
-        Some(patch_for_path(
-            &diff,
-            path,
-            FILE_PATCH_READ_CAP,
-            PATCH_TRUNCATION_SUFFIX,
-        )?)
+        patch_for_path(&diff, path, FILE_PATCH_READ_CAP, PATCH_TRUNCATION_SUFFIX)
     })
     .flatten()
 }
@@ -1871,8 +1866,9 @@ mod read_bound_tests {
             .unwrap()
     }
 
-    /// The old whole-patch path: `to_buf`, normalize, then cap.
-    fn legacy_patch_from_diff(diff: &git2::Diff<'_>, path: &str) -> String {
+    /// The whole-patch read used as the test oracle: `to_buf`, normalize,
+    /// then cap.
+    fn whole_patch_from_diff(diff: &git2::Diff<'_>, path: &str) -> String {
         for (idx, delta) in diff.deltas().enumerate() {
             if delta_path(&delta) == path {
                 let raw = match git2::Patch::from_diff(diff, idx) {
@@ -2059,7 +2055,7 @@ mod read_bound_tests {
         let unstaged = repo
             .diff_index_to_workdir(Some(&index), Some(&mut opts))
             .unwrap();
-        let expected = legacy_patch_from_diff(&unstaged, "a.txt");
+        let expected = whole_patch_from_diff(&unstaged, "a.txt");
         let live = change_file_patch(&dir, "a.txt", false).expect("unstaged patch");
         assert_eq!(live, expected);
         assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
@@ -2075,7 +2071,7 @@ mod read_bound_tests {
         let staged = repo
             .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
             .unwrap();
-        let expected = legacy_patch_from_diff(&staged, "a.txt");
+        let expected = whole_patch_from_diff(&staged, "a.txt");
         let live = change_file_patch(&dir, "a.txt", true).expect("staged patch");
         assert_eq!(live, expected);
         assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
@@ -2093,7 +2089,7 @@ mod read_bound_tests {
         let committed = repo
             .diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), Some(&mut opts))
             .unwrap();
-        let expected = legacy_patch_from_diff(&committed, "a.txt");
+        let expected = whole_patch_from_diff(&committed, "a.txt");
         let live = commit_file_patch(&dir, &new_commit.to_string(), "a.txt").expect("commit patch");
         assert_eq!(live, expected);
         assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
@@ -2126,7 +2122,7 @@ mod read_bound_tests {
         let unstaged = repo
             .diff_index_to_workdir(Some(&index), Some(&mut opts))
             .unwrap();
-        let expected = legacy_patch_from_diff(&unstaged, "big.txt");
+        let expected = whole_patch_from_diff(&unstaged, "big.txt");
         let live = change_file_patch(&dir, "big.txt", false).expect("large patch");
         assert_eq!(live, expected, "the capped output keeps old semantics");
         assert_eq!(
@@ -2153,7 +2149,7 @@ mod read_bound_tests {
         let committed = repo
             .diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), Some(&mut opts))
             .unwrap();
-        let expected = legacy_patch_from_diff(&committed, "big.txt");
+        let expected = whole_patch_from_diff(&committed, "big.txt");
         let live =
             commit_file_patch(&dir, &new_commit.to_string(), "big.txt").expect("commit patch");
         assert_eq!(live, expected);

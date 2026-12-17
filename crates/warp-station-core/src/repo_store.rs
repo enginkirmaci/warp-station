@@ -7,7 +7,7 @@ use crate::paths::AppPaths;
 use crate::scan::{self, ScannedRepo};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use warpui_kit_platform::config::{Store, rename_legacy_keys};
+use warpui_kit_platform::config::Store;
 
 pub const FAVORITES_TAG: &str = "favorites";
 
@@ -16,9 +16,8 @@ pub const FAVORITES_TAG: &str = "favorites";
 /// survival come free (no new persisted field).
 pub const ARCHIVED_TAG: &str = "archived";
 
-/// What the cache file serializes per repo. Older files carry dozens of
-/// runtime/computed fields; unknown fields are ignored on read, and missing
-/// keys deserialize as defaults.
+/// What the cache file serializes per repo. Unknown fields are ignored on
+/// read, and missing keys deserialize as defaults.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 #[derive(Default)]
@@ -26,10 +25,6 @@ pub struct CachedRepo {
     pub name: String,
     pub folder_path: String,
     pub solution_path: Option<String>,
-    /// Read from pre-D4 cache files so the importer can lift user tags into
-    /// settings; never written again.
-    #[serde(default, skip_serializing)]
-    pub tags: Vec<CachedTag>,
     /// The last known row status, so a launch paints the counts the previous
     /// session left instead of a blank row until the scan's probe lands. Not
     /// a freshness claim: the probe replaces these moments later.
@@ -55,12 +50,6 @@ pub struct CachedRepo {
     /// startup before the status pass lands).
     pub git_last_commit_at: Option<String>,
     pub git_last_fetch_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub struct CachedTag {
-    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -125,15 +114,6 @@ pub fn load_cache(path: &std::path::Path) -> Option<RepoCacheFile> {
     let store = Store::<RepoCacheFile>::new(path.to_path_buf());
     match store.load() {
         Ok(cache) => Some(cache),
-        Err(err) if err.needs_import() => {
-            let text = std::fs::read_to_string(path).ok()?;
-            let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            if let Err(err) = rename_legacy_keys(&mut value, &[]) {
-                tracing::warn!("could not migrate {}: {err}", path.display());
-                return None;
-            }
-            serde_json::from_value(value).ok()
-        }
         Err(err) => {
             tracing::warn!("could not parse {}: {err}", path.display());
             None
@@ -155,7 +135,6 @@ fn cache_from_entry(repo: &RepoEntry) -> CachedRepo {
         name: repo.name.clone(),
         folder_path: repo.folder_path.to_string_lossy().to_string(),
         solution_path: repo.solution_path.clone(),
-        tags: Vec::new(),
         git_branch_name: repo.git_branch_name.clone(),
         git_modified_count: repo.git_modified_count,
         git_to_push_count: repo.git_to_push_count,
@@ -178,7 +157,7 @@ pub fn entry_from_cache(cached: &CachedRepo) -> RepoEntry {
         name: cached.name.clone(),
         folder_path: PathBuf::from(&cached.folder_path),
         solution_path: cached.solution_path.clone(),
-        tags: cached.tags.iter().map(|t| t.name.clone()).collect(),
+        tags: Vec::new(),
         git_branch_name: cached.git_branch_name.clone(),
         git_modified_count: cached.git_modified_count,
         git_to_push_count: cached.git_to_push_count,
@@ -339,12 +318,6 @@ pub fn cache_path() -> PathBuf {
 mod tests {
     use super::*;
 
-    fn imported(json: &str) -> RepoCacheFile {
-        let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
-        rename_legacy_keys(&mut value, &[]).unwrap();
-        serde_json::from_value(value).unwrap()
-    }
-
     #[test]
     fn merge_carries_user_tags_and_status_but_not_platform() {
         let prev = RepoEntry {
@@ -430,14 +403,19 @@ mod tests {
 
     #[test]
     fn cache_round_trip_ignores_extra_fields() {
-        let json = r#"{"Repos":[{"Name":"r","FolderPath":"/x/r","SolutionPath":"/x/r/a.sln",
-            "Tags":[{"Name":"favorites"}],"GitBranchName":"main","GitModifiedCount":7,
-            "IsFavorite":true,"FavoriteTooltip":"x","GitLastActivity":"2w ago"}]}"#;
-        let file = imported(json);
+        let json = r#"{"repos":[{"name":"r","folder_path":"/x/r",
+            "solution_path":"/x/r/a.sln","git_branch_name":"main",
+            "git_modified_count":7,"is_favorite":true,"favorite_tooltip":"x",
+            "git_last_activity":"2w ago"}]}"#;
+        let file: RepoCacheFile = serde_json::from_str(json).unwrap();
         assert_eq!(file.repos.len(), 1);
         let entry = entry_from_cache(&file.repos[0]);
         assert_eq!(entry.name, "r");
-        assert!(entry.is_favorite());
+        assert!(
+            entry.tags.is_empty(),
+            "user tags live in settings, never in the cache"
+        );
+        assert_eq!(entry.git_branch_name.as_deref(), Some("main"));
         let out = serde_json::to_string(&RepoCacheFile {
             repos: vec![cache_from_entry(&entry)],
         })
@@ -447,17 +425,17 @@ mod tests {
     }
 
     /// The cache carries the last known row status so a launch paints the
-    /// counts the previous session left; an older file without them loads
-    /// blank (and unprobed) instead of failing.
+    /// counts the previous session left; a file without them loads blank (and
+    /// unprobed) instead of failing.
     #[test]
     fn cache_round_trips_the_last_known_counts() {
-        let json = r#"{"Repos":[{"Name":"r","FolderPath":"/x/r",
-            "Tags":[{"Name":"favorites"}],"GitBranchName":"main",
-            "GitModifiedCount":7,"GitToPushCount":2,"GitToPullCount":1,
-            "GitHasRemote":true,"GitBranchPublished":true,"GitStatusLoaded":true,
-            "GithubWebUrl":"https://github.com/o/r",
-            "GithubPrCount":3,"GithubIssueCount":4}]}"#;
-        let file = imported(json);
+        let json = r#"{"repos":[{"name":"r","folder_path":"/x/r",
+            "git_branch_name":"main","git_modified_count":7,
+            "git_to_push_count":2,"git_to_pull_count":1,
+            "git_has_remote":true,"git_branch_published":true,"git_status_loaded":true,
+            "github_web_url":"https://github.com/o/r",
+            "github_pr_count":3,"github_issue_count":4}]}"#;
+        let file: RepoCacheFile = serde_json::from_str(json).unwrap();
         let entry = entry_from_cache(&file.repos[0]);
         assert_eq!(entry.git_branch_name.as_deref(), Some("main"));
         assert_eq!(entry.git_modified_count, 7);
@@ -491,12 +469,29 @@ mod tests {
     }
 
     #[test]
-    fn an_older_cache_without_counts_loads_blank() {
-        let file = imported(r#"{"Repos":[{"Name":"r","FolderPath":"/x/r"}]}"#);
+    fn a_cache_without_counts_loads_blank() {
+        let file: RepoCacheFile =
+            serde_json::from_str(r#"{"repos":[{"name":"r","folder_path":"/x/r"}]}"#).unwrap();
         let entry = entry_from_cache(&file.repos[0]);
         assert_eq!(entry.git_modified_count, 0);
         assert_eq!(entry.github_pr_count, 0);
         assert_eq!(entry.github_issue_count, 0);
         assert!(!entry.git_status_loaded);
+    }
+
+    #[test]
+    fn an_unsupported_cache_reads_as_none_and_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repos.json");
+        let old = r#"{"Repos":[{"Name":"r","FolderPath":"/x/r"}]}"#;
+        std::fs::write(&path, old).unwrap();
+        assert!(load_cache(&path).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+        let current = r#"{"schema_version":1,"repos":[{"name":"r","folder_path":"/x/r"}]}"#;
+        std::fs::write(&path, current).unwrap();
+        let cache = load_cache(&path).expect("the current cache loads");
+        assert_eq!(cache.repos.len(), 1);
+        assert_eq!(cache.repos[0].name, "r");
     }
 }

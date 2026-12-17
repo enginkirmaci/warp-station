@@ -1951,6 +1951,10 @@ impl ChangesView {
     /// with the persisted wrap/layout toggles over the selectable diff body.
     /// `None` is a patch still on the wire, an empty stored patch a settled
     /// answer with nothing textual to draw (binary or mode-only).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the two call sites pass the path, patch, row and editor state explicitly"
+    )]
     fn render_diff_pane(
         &self,
         pane_selector: &'static str,

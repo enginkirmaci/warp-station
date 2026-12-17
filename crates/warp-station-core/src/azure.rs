@@ -1,5 +1,5 @@
 //! The Azure DevOps integration: the remote parser (a repo's coordinates out
-//! of .git/config — public dev.azure.com, the legacy visualstudio.com host,
+//! of .git/config — public dev.azure.com and the visualstudio.com host,
 //! the v3 SSH form, and company-hosted Azure DevOps Server when a custom URL
 //! is configured) plus the REST client (repo metadata, active pull requests,
 //! WIQL work items, pipeline runs) behind the PAT Basic auth.
@@ -193,7 +193,7 @@ pub fn parse_url(url: &str, custom_base: Option<&str>) -> Option<AzureRemote> {
         return None;
     }
 
-    // Legacy: https://{org}.visualstudio.com/{project}/_git/{repo}
+    // The visualstudio.com form: https://{org}.visualstudio.com/{project}/_git/{repo}
     if let Some(org) = host.strip_suffix(".visualstudio.com")
         && segments.len() >= 3
         && segments[1].eq_ignore_ascii_case("_git")
@@ -2693,10 +2693,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_legacy_and_ssh_forms() {
-        let legacy = parse_url("https://myorg.visualstudio.com/proj/_git/repo", None).unwrap();
-        assert_eq!(legacy.base_url, "https://dev.azure.com/myorg");
-        assert_eq!(legacy.repository, "repo");
+    fn parses_visualstudio_and_ssh_forms() {
+        let visualstudio =
+            parse_url("https://myorg.visualstudio.com/proj/_git/repo", None).unwrap();
+        assert_eq!(visualstudio.base_url, "https://dev.azure.com/myorg");
+        assert_eq!(visualstudio.repository, "repo");
 
         let ssh = parse_url("git@ssh.dev.azure.com:v3/my-org/proj/repo", None).unwrap();
         assert_eq!(ssh.project, "proj");

@@ -420,8 +420,8 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// The door's harness list, or the built-in fallback when this copy came
-    /// from a legacy cache that never stored one.
+    /// The door's harness list, or the built-in fallback when the catalog has
+    /// no harnesses.
     pub fn harnesses_or_default(&self) -> Vec<CatalogHarness> {
         if self.harnesses.is_empty() {
             default_harnesses()
@@ -467,15 +467,10 @@ pub fn cached_catalog() -> ModelCatalog {
             normalize_catalog(&mut catalog);
             catalog
         }
-        Err(err) if err.needs_import() => {
-            let catalog = std::fs::read_to_string(&path)
-                .ok()
-                .map(|json| parse_cached_catalog(&json))
-                .unwrap_or_default();
-            let _ = store.save(&catalog);
-            catalog
+        Err(err) => {
+            tracing::warn!("model cache is unreadable ({err}); starting empty");
+            ModelCatalog::default()
         }
-        Err(_) => ModelCatalog::default(),
     }
 }
 
@@ -533,58 +528,13 @@ pub fn store_harness_catalog(harness: &str, incoming: &ModelCatalog) {
     let _ = Store::<ModelCatalog>::new(models_cache_path()).save(&catalog);
 }
 
-/// Reads the current object shape, or the released flat `["provider/model"]`
-/// array (all opencode, variants unknown) so upgrading does not empty the
-/// pickers.
-fn parse_cached_catalog(json: &str) -> ModelCatalog {
-    if let Ok(mut catalog) = serde_json::from_str::<ModelCatalog>(json) {
-        normalize_catalog(&mut catalog);
-        return catalog;
-    }
-    match serde_json::from_str::<Vec<String>>(json) {
-        Ok(keys) => ModelCatalog {
-            harnesses: default_harnesses(),
-            models: keys
-                .into_iter()
-                .filter_map(|key| {
-                    let key = key.trim().to_string();
-                    (!key.is_empty() && !key.starts_with('(')).then_some(CatalogModel {
-                        key,
-                        harness: "opencode".into(),
-                        variants: Vec::new(),
-                        context_limit: 0,
-                    })
-                })
-                .collect(),
-        },
-        Err(err) => {
-            tracing::warn!("model cache is unreadable ({err}); starting empty");
-            ModelCatalog::default()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn legacy_flat_cache_loads_as_opencode_without_variants() {
-        let catalog = parse_cached_catalog(r#"["(server default)", "a/x", "b/y"]"#);
-        assert_eq!(catalog.models.len(), 2);
-        assert!(
-            catalog
-                .models
-                .iter()
-                .all(|model| model.harness == "opencode")
-        );
-        assert!(catalog.models.iter().all(|model| model.variants.is_empty()));
-        assert_eq!(catalog.harnesses, default_harnesses());
-    }
-
-    #[test]
     fn variants_resolve_per_harness_and_model() {
-        let catalog = parse_cached_catalog(
+        let mut catalog: ModelCatalog = serde_json::from_str(
             r#"{
                 "harnesses": [{"id": "dsh", "label": "DeepSeek (dsh)"}],
                 "models": [
@@ -592,7 +542,9 @@ mod tests {
                     {"key": "zai/glm", "harness": "dsh", "variants": ["max"]}
                 ]
             }"#,
-        );
+        )
+        .unwrap();
+        normalize_catalog(&mut catalog);
         assert_eq!(catalog.variants_for("opencode", "zai/glm"), ["low", "high"]);
         assert_eq!(catalog.variants_for("dsh", "zai/glm"), ["max"]);
         assert!(catalog.variants_for("opencode", "unknown/model").is_empty());

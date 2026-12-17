@@ -275,7 +275,11 @@ fn the_pull_prefill_takes_the_tip_body_and_drops_the_rest() {
 
     let (subject, body) = read::pull_prefill(root, &base, &tip).expect("prefill");
     assert_eq!(subject, "tip subject", "the tip subject is the title");
-    assert_eq!(body.trim(), "the tip body", "the tip body is the description");
+    assert_eq!(
+        body.trim(),
+        "the tip body",
+        "the tip body is the description"
+    );
     assert!(
         !body.contains("the first body"),
         "an earlier commit's body stays out: {body:?}"
@@ -337,7 +341,10 @@ fn stash_entries_match_the_cli_list() {
             "row {position} is stash@{{{position}}}"
         );
     }
-    assert_eq!(ours[0].message, "a named stash", "an -m stash shows its message");
+    assert_eq!(
+        ours[0].message, "a named stash",
+        "an -m stash shows its message"
+    );
     assert!(
         !ours[1].message.starts_with("WIP on "),
         "the branch replaces git's WIP banner: {:?}",
@@ -349,5 +356,8 @@ fn stash_entries_match_the_cli_list() {
     let after = read::stash_entries(root);
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].reference, "stash@{0}");
-    assert_eq!(after[0].message, ours[1].message, "the older stash moves up");
+    assert_eq!(
+        after[0].message, ours[1].message,
+        "the older stash moves up"
+    );
 }

@@ -36,7 +36,7 @@ fn scratch_service() -> Arc<SettingsService> {
         "warp-station-probe-diff-find-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     Arc::new(SettingsService::at(path))
 }
 

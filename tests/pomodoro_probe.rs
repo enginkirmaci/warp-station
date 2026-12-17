@@ -231,7 +231,7 @@ fn the_rail_lists_pomodoro_between_summary_and_tools(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let (_store, cx) = open_window(cx, "rail-order", "{}");
+    let (_store, cx) = open_window(cx, "rail-order", r#"{"schema_version":1}"#);
     draw(cx);
     draw(cx);
 
@@ -264,7 +264,7 @@ fn the_page_renders_the_live_snapshot(cx: &mut TestAppContext) {
     // ENV_LOCK keeps every other pomodoro test out of the window construction
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "live-snapshot", "{}");
+    let (_store, cx) = open_window(cx, "live-snapshot", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -309,7 +309,7 @@ fn the_pause_button_writes_the_door_command(cx: &mut TestAppContext) {
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "pause-command", "{}");
+    let (_store, cx) = open_window(cx, "pause-command", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -344,7 +344,7 @@ fn the_skip_button_writes_the_door_command(cx: &mut TestAppContext) {
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "skip-command", "{}");
+    let (_store, cx) = open_window(cx, "skip-command", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -379,7 +379,7 @@ fn a_closed_app_reads_as_not_running_without_a_toast(cx: &mut TestAppContext) {
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", empty.path()) };
-    let (_store, cx) = open_window(cx, "not-running", "{}");
+    let (_store, cx) = open_window(cx, "not-running", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -412,7 +412,7 @@ fn polling_parks_while_unfocused_and_resumes_on_activation(cx: &mut TestAppConte
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "unfocused", "{}");
+    let (_store, cx) = open_window(cx, "unfocused", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -483,7 +483,7 @@ fn polling_parks_while_the_window_is_hidden(cx: &mut TestAppContext) {
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "hidden", "{}");
+    let (_store, cx) = open_window(cx, "hidden", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -533,7 +533,7 @@ fn a_disabled_pomodoro_hides_the_rail_item_and_falls_back(cx: &mut TestAppContex
     let (_store, cx) = open_window(
         cx,
         "disabled",
-        r#"{"pomodoro": {"enable_pomodoro": false}}"#,
+        r#"{"schema_version":1,"pomodoro":{"enable_pomodoro":false}}"#,
     );
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_PAGE", value) },
@@ -569,7 +569,7 @@ fn a_stale_state_file_reads_as_not_running_with_its_last_seen(cx: &mut TestAppCo
     // SAFETY: see the live-snapshot probe
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
     unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", closed.path()) };
-    let (_store, cx) = open_window(cx, "stale-file", "{}");
+    let (_store, cx) = open_window(cx, "stale-file", r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },

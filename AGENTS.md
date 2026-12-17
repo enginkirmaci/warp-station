@@ -16,13 +16,11 @@ its tests stay display-free.
 
 Keep this order; each step depends on the previous one. A
 `--copy-clipboard-password` launch pings the running instance and exits before
-any logging or GPUI startup, then `ipc::try_forward()` exits before migrations
-or logging touch the same files, then the `paths::migrate_*` passes run before
-logging so a fresh `~/.warp/logs` never collides with an absorbed one, then
-`logging::initialize()` and `install_panic_hook()` (a desktop launch has no
-stderr to show a panic), then `application().run(...)` with the net thread and
-`Store`, the bootstrap, the auto-start blocks, the event pump, the
-once-a-second beat and the window.
+any logging or GPUI startup, then `ipc::try_forward()` exits before logging
+touches the same files, then `logging::initialize()` and
+`install_panic_hook()` (a desktop launch has no stderr to show a panic), then
+`application().run(...)` with the net thread and `Store`, the bootstrap, the
+auto-start blocks, the event pump, the once-a-second beat and the window.
 
 ## Contracts
 
@@ -95,8 +93,8 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 ## Do not
 
 - Add `gpui`/`gpui-kit` to `warp-station-core`.
-- Move `ipc::try_forward` after logging or migrations; a second launch would
-  then write the same files.
+- Move `ipc::try_forward` after logging; a second launch would then write the
+  same files.
 - Change the door protocol without updating warp-agent in the same commit.
 - Hand-roll the theme bootstrap or add an accent picker. Read the live palette
   and pass `current_ramp().accent_colors()`.

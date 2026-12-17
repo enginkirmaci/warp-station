@@ -48,7 +48,7 @@ fn scratch_store(
         "warp-station-probe-readme-{name}-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
     cx.new(|_cx| {
         let mut store = Store::with_settings(

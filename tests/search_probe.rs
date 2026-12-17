@@ -24,7 +24,7 @@ fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::Se
         "warp-station-probe-search-{name}-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     std::sync::Arc::new(warp_station_core::settings::SettingsService::at(path))
 }
 
@@ -203,7 +203,7 @@ fn titlebar_side_columns_stay_balanced(cx: &mut TestAppContext) {
 
     let exe = std::env::current_exe().expect("test binary path");
     let json = format!(
-        r#"{{"OpenCode": {{"EnableOpenCode": true}}, "WarpAgent": {{"EnableWarpAgent": true, "Executable": "{}"}}}}"#,
+        r#"{{"schema_version": 1, "opencode": {{"enable_opencode": true}}, "warp_agent": {{"enable_warp_agent": true, "executable": "{}"}}}}"#,
         exe.display().to_string().replace('\\', "\\\\")
     );
     let scratch = std::env::temp_dir().join(format!(
@@ -271,7 +271,7 @@ fn titlebar_bar_is_a_full_width_drag_surface(cx: &mut TestAppContext) {
         "warp-station-probe-titlebar-drag-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         Store::with_settings(
@@ -330,7 +330,7 @@ fn titlebar_orders_brand_apps_then_list_and_window_buttons(cx: &mut TestAppConte
         "warp-station-probe-titlebar-{}.json",
         std::process::id()
     ));
-    std::fs::write(&scratch, "{}").expect("scratch settings");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
         Store::with_settings(

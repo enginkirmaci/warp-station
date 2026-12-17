@@ -59,8 +59,9 @@ Everything lives under `~/.warp`:
 | `~/.warp/snapit/` | the SnapIt settings and layouts, shared with warp-snapit |
 | `~/notes` | the notes store, shared with warp-notes |
 
-Repo tags live in `settings.json`, so the cache is disposable. A legacy
-`~/.devtools` root is absorbed into `~/.warp` on first launch.
+Repo tags live in `settings.json`, so the cache is disposable. These paths are
+the current layout; the app reads and writes only them and leaves older
+locations untouched.
 
 ## License
 

@@ -161,6 +161,10 @@ fn build_source_items(
 /// only when the source identity changed and filtering/sorting only when the
 /// source, filter or sort changed. The returned `Rc` is shared with the view's
 /// cursor so neither the renderer nor the keyboard clones the list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the cache key and each source row are read separately by the two call sites"
+)]
 fn visible_items(
     cache: &mut Option<ItemListCache>,
     pull_requests: bool,

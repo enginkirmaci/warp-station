@@ -40,7 +40,7 @@ fn scratch_service(name: &str) -> Arc<SettingsService> {
         "warp-station-audit-store-{name}-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     Arc::new(SettingsService::at(path))
 }
 

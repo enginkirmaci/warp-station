@@ -1169,18 +1169,18 @@ async fn workspace_loaded(folder: PathBuf) -> Vec<UiEvent> {
         folder_path: folder.to_string_lossy().to_string(),
         ..Default::default()
     });
-    let mut events = Vec::with_capacity(2);
-    events.push(UiEvent::StatusSettled {
-        probes: vec![probe],
-    });
-    events.push(UiEvent::ChangesLoaded {
-        folder: folder.to_string_lossy().to_string(),
-        snapshot,
-        branches,
-        recent,
-        stashes,
-    });
-    events
+    vec![
+        UiEvent::StatusSettled {
+            probes: vec![probe],
+        },
+        UiEvent::ChangesLoaded {
+            folder: folder.to_string_lossy().to_string(),
+            snapshot,
+            branches,
+            recent,
+            stashes,
+        },
+    ]
 }
 
 /// Arrow-key browsing asks for one workspace per row; a short trailing wait

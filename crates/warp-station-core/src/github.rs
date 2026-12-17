@@ -1257,13 +1257,13 @@ fn header_path(rest: &str) -> String {
         && let Some((first, remainder)) = quoted_header_path(rest)
     {
         let second = remainder.trim_start();
-        if second.starts_with('"') {
-            if let Some((second, _)) = quoted_header_path(second) {
-                return second
-                    .strip_prefix("b/")
-                    .map(str::to_string)
-                    .unwrap_or(second);
-            }
+        if second.starts_with('"')
+            && let Some((second, _)) = quoted_header_path(second)
+        {
+            return second
+                .strip_prefix("b/")
+                .map(str::to_string)
+                .unwrap_or(second);
         }
         if let Some(second) = second.strip_prefix("b/") {
             return second.to_string();
@@ -1437,7 +1437,7 @@ mod tests {
         "statusCheckRollup": [
             {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci/1"},
             {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SKIPPED"},
-            {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS", "targetUrl": ""}
+            {"__typename": "StatusContext", "context": "ci/docs", "state": "SUCCESS", "targetUrl": ""}
         ]
     }"#;
 
@@ -1448,7 +1448,7 @@ mod tests {
         assert_eq!(pull.number, 482);
         assert_eq!(pull.count_checks(CheckState::Passed), 2);
         assert_eq!(pull.count_checks(CheckState::Skipped), 1);
-        assert_eq!(pull.checks[2].name, "ci/legacy");
+        assert_eq!(pull.checks[2].name, "ci/docs");
         assert_eq!(pull.checks[2].url, None);
         assert_eq!(pull.review_decision, None);
         assert_eq!(pull.comments[0].author, "mert");

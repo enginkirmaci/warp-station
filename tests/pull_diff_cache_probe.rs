@@ -24,7 +24,7 @@ fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
-    std::fs::write(&path, "{}").unwrap();
+    std::fs::write(&path, r#"{"schema_version":1}"#).unwrap();
     path
 }
 
@@ -383,12 +383,12 @@ fn a_rendered_pull_view_does_not_keep_the_open_pull_alive(cx: &mut TestAppContex
 
     let (store, _rx) = store_on(cx, "weak-open", "/probe/alpha", "Weakly held");
     let handle = store.clone();
-    let (_host, mut vcx) = cx.add_window_view(move |window, cx| {
+    let (_host, vcx) = cx.add_window_view(move |window, cx| {
         let view = cx
             .new(|cx| PullRequestView::new(handle, Rc::new(pane_nav::PaneNav::new()), window, cx));
         Host { view }
     });
-    draw(&mut vcx);
+    draw(vcx);
 
     let (strong, before) = vcx.read_entity(&store, |s, _| {
         let open = s.open_pull.as_ref().expect("open pull");
@@ -408,7 +408,7 @@ fn a_rendered_pull_view_does_not_keep_the_open_pull_alive(cx: &mut TestAppContex
         Arc::make_mut(s.open_pull.as_mut().expect("open pull")).merging = true;
         cx.notify();
     });
-    draw(&mut vcx);
+    draw(vcx);
     let after = vcx.read_entity(&store, |s, _| {
         Arc::as_ptr(s.open_pull.as_ref().expect("open pull")) as usize
     });

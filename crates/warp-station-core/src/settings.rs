@@ -1,13 +1,12 @@
-//! The settings store: a versioned snake_case `settings.json`, the one-time
-//! importer for the pre-versioning PascalCase file, and the single-owner
-//! service that persists the whole graph atomically.
+//! The settings store: a versioned snake_case `settings.json` and the
+//! single-owner service that persists the whole graph atomically.
 
 use crate::paths::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use warpui_kit_platform::config::{Store, rename_legacy_keys};
+use warpui_kit_platform::config::Store;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -98,9 +97,9 @@ impl Default for WorkflowSettings {
 }
 
 /// What a desktop notification may interrupt the desktop with. The section is
-/// new (files before it carry no `Notifications` key at all), so absence reads
-/// as every default: mirroring toasts while Warp Station is unfocused, with
-/// errors, action confirmations and the retired fetch summaries allowed.
+/// additive: absence reads as every default, mirroring toasts while Warp
+/// Station is unfocused, with errors, action confirmations and pipeline
+/// results allowed.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", default)]
 pub struct NotificationsSettings {
@@ -117,10 +116,6 @@ pub struct NotificationsSettings {
     pub action_confirmations: bool,
     /// Mirrors a watched pipeline's end: passed, failed or skipped.
     pub pipelines: bool,
-    /// Retired with the bulk fetch pass. Kept in the schema so an existing
-    /// settings file with the key still parses and a save never drops it;
-    /// nothing emits the category any more.
-    pub fetch_summaries: bool,
 }
 
 impl Default for NotificationsSettings {
@@ -131,7 +126,6 @@ impl Default for NotificationsSettings {
             errors: true,
             action_confirmations: true,
             pipelines: true,
-            fetch_summaries: true,
         }
     }
 }
@@ -185,8 +179,9 @@ pub struct ReposSettings {
     pub azure_devops_url: String,
     pub excluded_folders: Option<Vec<String>>,
     pub sort_mode: RepoSortMode,
-    /// None = the mode's own default (Name ascending, the rest best-first);
-    /// legacy settings files predate the field, so absence stays meaningful.
+    /// None = the mode's own default (Name ascending, the rest best-first).
+    /// Files written before the field existed leave it absent, so absence
+    /// stays meaningful.
     pub sort_ascending: Option<bool>,
     /// Collapsible folder groups in the repos table; None/false = the flat
     /// list. Absence-meaningful like sort_ascending.
@@ -322,8 +317,8 @@ impl RepoSortMode {
     }
 }
 
-// the settings file stores the enum as its number; the retired Issues slot
-// (4) falls back to Name
+// the settings file stores the enum as its number; a value outside the
+// current variants falls back to Name
 impl Serialize for RepoSortMode {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u8(*self as u8)
@@ -584,51 +579,27 @@ pub struct SettingsService {
 
 impl SettingsService {
     pub fn open() -> Self {
-        let service = Self::at(AppPaths::settings_file());
-        // one-time: the notes store moved out of `~/.warp/notes` to `~/notes`,
-        // so an explicitly saved old default would now point at the notes
-        // app's own settings folder
-        let legacy = AppPaths::legacy_notes_dir().to_string_lossy().to_string();
-        let mut current = service.get();
-        if clear_legacy_notes_path(&mut current, &legacy) {
-            let _ = service.update(|settings| {
-                clear_legacy_notes_path(settings, &legacy);
-            });
-        }
-        service
+        Self::at(AppPaths::settings_file())
     }
 
     pub fn at(path: PathBuf) -> Self {
-        Self::load(path, true)
+        Self::load(path)
     }
 
     /// A read-only view for the net thread and the clipboard ping: it reads
-    /// the same file but never rewrites an unversioned one.
+    /// the same file without touching it.
     pub fn open_readonly() -> Self {
-        let service = Self::load(AppPaths::settings_file(), false);
-        let legacy = AppPaths::legacy_notes_dir().to_string_lossy().to_string();
-        let mut current = service.get();
-        if clear_legacy_notes_path(&mut current, &legacy) {
-            *service.state.lock().unwrap() = current;
-        }
-        service
+        Self::load(AppPaths::settings_file())
     }
 
     pub fn at_readonly(path: PathBuf) -> Self {
-        Self::load(path, false)
+        Self::load(path)
     }
 
-    fn load(path: PathBuf, persist_import: bool) -> Self {
+    fn load(path: PathBuf) -> Self {
         let store = Store::<AppSettings>::new(path.clone()).preserving_unknown();
         let settings = match store.load() {
             Ok(settings) => settings,
-            Err(err) if err.needs_import() => {
-                let imported = import_legacy(&path);
-                if persist_import && let Some(settings) = &imported {
-                    let _ = store.save(settings);
-                }
-                imported.unwrap_or_default()
-            }
             Err(err) => {
                 tracing::warn!("could not read {}: {err}", path.display());
                 AppSettings::default()
@@ -667,128 +638,9 @@ impl SettingsService {
     }
 }
 
-/// The pre-versioning file: PascalCase keys, the old per-tool toggles, and a
-/// few fields the app has since retired. Translate once; the live type reads
-/// only the keys it knows and carries the rest.
-fn import_legacy(path: &Path) -> Option<AppSettings> {
-    import_legacy_json(&std::fs::read_to_string(path).ok()?)
-}
-
-fn import_legacy_json(text: &str) -> Option<AppSettings> {
-    let mut root: serde_json::Value = serde_json::from_str(text).ok()?;
-    rename_legacy_keys(&mut root, &[]).ok()?;
-
-    copy_section_bool(
-        &mut root,
-        "repos",
-        "show_github_column",
-        "enable_github",
-        false,
-    );
-    copy_section_bool(
-        &mut root,
-        "repos",
-        "show_azure_devops_column",
-        "enable_azure_devops",
-        false,
-    );
-    copy_section_bool(&mut root, "opencode", "enabled", "enable_opencode", false);
-    copy_section_bool(
-        &mut root,
-        "clipboard_password",
-        "hide_from_gui",
-        "enable_clipboard_password",
-        true,
-    );
-    move_section_key(&mut root, "general", "font_scale", "text_size");
-    remove_section_keys(
-        &mut root,
-        "repos",
-        &[
-            "auto_fetch_minutes",
-            "auto_fetch_only_focused",
-            "auto_refresh_minutes",
-            "sync_on_focus",
-        ],
-    );
-    remove_section_keys(&mut root, "opencode", &["commit_model"]);
-
-    serde_json::from_value(root).ok()
-}
-
-/// Copy a legacy bool to its new key unless the new key is already there,
-/// then remove the legacy spelling.
-fn copy_section_bool(
-    root: &mut serde_json::Value,
-    section: &str,
-    old: &str,
-    new: &str,
-    inverted: bool,
-) {
-    let Some(object) = root
-        .get_mut(section)
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    let Some(value) = object.get(old).and_then(serde_json::Value::as_bool) else {
-        return;
-    };
-    if !object.contains_key(new) {
-        object.insert(
-            new.to_string(),
-            serde_json::Value::Bool(if inverted { !value } else { value }),
-        );
-    }
-    object.remove(old);
-}
-
-fn move_section_key(root: &mut serde_json::Value, section: &str, old: &str, new: &str) {
-    let Some(object) = root
-        .get_mut(section)
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    let Some(value) = object.remove(old) else {
-        return;
-    };
-    if !object.contains_key(new) {
-        object.insert(new.to_string(), value);
-    }
-}
-
-fn remove_section_keys(root: &mut serde_json::Value, section: &str, keys: &[&str]) {
-    let Some(object) = root
-        .get_mut(section)
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    for key in keys {
-        object.remove(*key);
-    }
-}
-
-/// The notes store moved out of `~/.warp/notes`; a settings file that still
-/// names the old default would point at the notes app's settings folder.
-/// Clears it back to "use the default" and reports whether it changed.
-fn clear_legacy_notes_path(settings: &mut AppSettings, legacy: &str) -> bool {
-    if settings.general.notes_store_path.trim() == legacy {
-        settings.general.notes_store_path.clear();
-        true
-    } else {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn imported(json: &str) -> AppSettings {
-        import_legacy_json(json).expect("legacy settings import")
-    }
 
     fn scratch(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -805,15 +657,18 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_legacy_file_shape() {
-        let s = imported(
-            r#"{
-            "Repos": {"RepoScanFolders": ["/a", "/b"], "SortMode": 2, "MaxScanDepth": 5,
-                      "EnableGitHub": true, "AzureDevOpsPat": "pat"},
-            "General": {"ShowTooltips": false},
-            "OpenCode": {"EnableOpenCode": true, "DefaultModel": "x", "CommitModel": "legacy"}
-        }"#,
-        );
+    fn reads_the_current_file_shape() {
+        let path = scratch("current-shape");
+        let text = r#"{
+            "schema_version": 1,
+            "repos": {"repo_scan_folders": ["/a", "/b"], "sort_mode": 2, "max_scan_depth": 5,
+                      "enable_github": true, "azure_devops_pat": "pat"},
+            "general": {"show_tooltips": false},
+            "opencode": {"enable_opencode": true, "default_model": "x"}
+        }"#;
+        std::fs::write(&path, text).unwrap();
+
+        let s = SettingsService::at(path.clone()).get();
         assert_eq!(
             s.repos.repo_scan_folders.as_deref(),
             Some(&["/a".to_string(), "/b".to_string()][..])
@@ -828,10 +683,42 @@ mod tests {
         assert!(s.nuget_local.enable_nuget);
         assert!(!s.keep_awake.enabled);
         assert_eq!(s.repos.branch_name_prefix, "users/enginkirmaci");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "loading a current document does not rewrite it"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn old_files_get_the_workflow_defaults() {
+    fn unsupported_settings_documents_fall_back_to_defaults_untouched() {
+        for (name, doc) in [
+            ("pre-versioning", r#"{"Repos": {"EnableGitHub": false}}"#),
+            (
+                "older-version",
+                r#"{"schema_version":0,"repos":{"enable_github":false}}"#,
+            ),
+            ("not-an-object", r#"["settings"]"#),
+        ] {
+            let path = scratch(name);
+            std::fs::write(&path, doc).unwrap();
+
+            let service = SettingsService::at(path.clone());
+            assert!(service.get().repos.enable_github, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                doc,
+                "{name} document must be left untouched"
+            );
+
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn absent_sections_get_the_workflow_defaults() {
         // a settings file written before the section existed parses as every
         // default: the master off, the two steps ready, watching on
         let s: AppSettings = serde_json::from_str("{}").expect("an empty settings object");
@@ -857,29 +744,17 @@ mod tests {
     }
 
     #[test]
-    fn old_files_get_an_empty_layout_and_the_dragged_widths_round_trip() {
-        // a file written before the section existed reads as no dragged
-        // column, so every list keeps the design's width
-        let old: AppSettings = serde_json::from_str("{}").expect("an empty settings object");
-        assert!(old.layout.pane_widths.is_empty());
+    fn absent_layout_reads_empty_and_the_dragged_widths_round_trip() {
+        // a file without the section reads as no dragged column, so every
+        // list keeps the design's width
+        let absent: AppSettings = serde_json::from_str("{}").expect("an empty settings object");
+        assert!(absent.layout.pane_widths.is_empty());
 
         let mut s = AppSettings::default();
         s.layout.pane_widths.insert("files_rail".into(), 320.);
         let json = serde_json::to_string(&s).expect("serialize");
         let back: AppSettings = serde_json::from_str(&json).expect("parse back");
         assert_eq!(back.layout.pane_widths["files_rail"], 320.);
-    }
-
-    #[test]
-    fn legacy_enable_keys_migrate_once() {
-        let s = imported(
-            r#"{"OpenCode": {"Enabled": true}, "ClipboardPassword": {"HideFromGui": false}}"#,
-        );
-        assert!(s.opencode.enable_opencode);
-        assert!(s.clipboard_password.enable_clipboard_password);
-
-        let s = imported(r#"{"OpenCode": {"Enabled": true, "EnableOpenCode": false}}"#);
-        assert!(!s.opencode.enable_opencode, "the explicit new key wins");
     }
 
     #[test]
@@ -907,15 +782,14 @@ mod tests {
         assert_eq!(back.repos.sort_mode, s.repos.sort_mode);
     }
 
-    /// The palette's history is additive: an older file has no section and
-    /// reads an empty list, and the ids a newer build wrote survive a load and
-    /// a save unchanged.
+    /// The palette's history is additive: a file without the section reads an
+    /// empty list, and the ids survive a load and a save unchanged.
     #[test]
     fn palette_history_round_trips_and_absent_means_empty() {
         let missing: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(
             missing.palette.recent.is_empty(),
-            "a file written before the palette existed has no history"
+            "a file without the palette section has no history"
         );
 
         let written: AppSettings =
@@ -959,36 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn retired_schedule_keys_load_and_are_not_written_back() {
-        let legacy = imported(
-            r#"{"Repos": {
-                "AutoFetchMinutes": 15,
-                "AutoFetchOnlyFocused": true,
-                "AutoRefreshMinutes": 30,
-                "SyncOnFocus": true,
-                "BranchNamePrefix": "users/x"
-            }}"#,
-        );
-        assert_eq!(legacy.repos.branch_name_prefix, "users/x");
-        let json = serde_json::to_string_pretty(&legacy).unwrap();
-        for key in [
-            "auto_fetch_minutes",
-            "auto_fetch_only_focused",
-            "sync_on_focus",
-        ] {
-            assert!(!json.contains(key), "{key} must not be written back");
-        }
-        // the new snake_case auto-refresh key is live now: it serializes even
-        // when unset, and the retired PascalCase spelling above never feeds it
-        assert!(json.contains("\"auto_refresh_minutes\": null"));
-    }
-
-    #[test]
     fn group_repos_keys_round_trip_and_absent_means_flat() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.repos.group_repos_by_root, None);
-        assert_eq!(legacy.repos.group_root_depth, None);
-        assert_eq!(legacy.repos.collapsed_groups, None);
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.repos.group_repos_by_root, None);
+        assert_eq!(absent.repos.group_root_depth, None);
+        assert_eq!(absent.repos.collapsed_groups, None);
 
         let on: AppSettings = serde_json::from_str(
             r#"{"repos": {"group_repos_by_root": true, "group_root_depth": 2, "collapsed_groups": ["/work/rust", "other"]}}"#,
@@ -1010,10 +859,10 @@ mod tests {
 
     #[test]
     fn code_search_keys_round_trip_and_absent_means_enabled() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.repos.enable_code_search, None);
-        assert_ne!(legacy.repos.enable_code_search, Some(false));
-        assert_eq!(legacy.repos.code_search_executable.as_deref(), None);
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.repos.enable_code_search, None);
+        assert_ne!(absent.repos.enable_code_search, Some(false));
+        assert_eq!(absent.repos.code_search_executable.as_deref(), None);
 
         let off: AppSettings = serde_json::from_str(
             r#"{"repos": {"enable_code_search": false, "code_search_executable": "rgz"}}"#,
@@ -1031,9 +880,10 @@ mod tests {
 
     #[test]
     fn snapit_executable_round_trips_and_absent_means_packaged_companion() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.snapit.executable, "");
-        let custom = imported(r#"{"SnapIt": {"Executable": "snapit"}}"#);
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.snapit.executable, "");
+        let custom: AppSettings =
+            serde_json::from_str(r#"{"snapit": {"executable": "snapit"}}"#).unwrap();
         assert_eq!(custom.snapit.executable, "snapit");
         let json = serde_json::to_string_pretty(&custom).unwrap();
         assert!(json.contains("\"snapit\""));
@@ -1044,12 +894,13 @@ mod tests {
 
     #[test]
     fn deepseek_keys_round_trip_and_absent_means_off() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.deepseek.enable_deepseek);
-        assert_eq!(legacy.repos.deepseek_executable, "dsh");
-        let on = imported(
-            r#"{"DeepSeek": {"EnableDeepSeek": true}, "Repos": {"DeepseekExecutable": "dshz"}}"#,
-        );
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!absent.deepseek.enable_deepseek);
+        assert_eq!(absent.repos.deepseek_executable, "dsh");
+        let on: AppSettings = serde_json::from_str(
+            r#"{"deepseek": {"enable_deepseek": true}, "repos": {"deepseek_executable": "dshz"}}"#,
+        )
+        .unwrap();
         assert!(on.deepseek.enable_deepseek);
         assert_eq!(on.repos.deepseek_executable, "dshz");
         let json = serde_json::to_string_pretty(&on).unwrap();
@@ -1065,11 +916,16 @@ mod tests {
         assert_eq!(s.warp_agent.selected_harness(), DEFAULT_HARNESS);
         assert_eq!(s.warp_agent.variant, None);
 
-        let configured = imported(r#"{"WarpAgent": {"Harness": "dsh", "Variant": "max"}}"#);
+        let configured: AppSettings =
+            serde_json::from_str(r#"{"warp_agent": {"harness": "dsh", "variant": "max"}}"#)
+                .unwrap();
         assert_eq!(configured.warp_agent.selected_harness(), "dsh");
         assert_eq!(configured.warp_agent.variant.as_deref(), Some("max"));
 
-        let off = imported(r#"{"WarpAgent": {"EnableWarpAgent": false, "Executable": "wa"}}"#);
+        let off: AppSettings = serde_json::from_str(
+            r#"{"warp_agent": {"enable_warp_agent": false, "executable": "wa"}}"#,
+        )
+        .unwrap();
         assert!(!off.warp_agent.enable_warp_agent);
         assert_eq!(off.warp_agent.executable, "wa");
     }
@@ -1080,7 +936,9 @@ mod tests {
         assert!(s.pomodoro.enable_pomodoro);
         assert_eq!(s.pomodoro.executable, "warp-pomodoro");
 
-        let off = imported(r#"{"Pomodoro": {"EnablePomodoro": false, "Executable": "wp"}}"#);
+        let off: AppSettings =
+            serde_json::from_str(r#"{"pomodoro": {"enable_pomodoro": false, "executable": "wp"}}"#)
+                .unwrap();
         assert!(!off.pomodoro.enable_pomodoro);
         assert_eq!(off.pomodoro.executable, "wp");
 
@@ -1094,24 +952,25 @@ mod tests {
 
     #[test]
     fn ui_state_keys_round_trip_and_absent_means_defaults() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.repos.show_archived, None);
-        assert_eq!(legacy.repos.selected_repo, None);
-        assert_eq!(legacy.repos.open_tab, None);
-        assert_eq!(legacy.repos.tab_views, None);
-        assert_eq!(legacy.repos.home_view, None);
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.repos.show_archived, None);
+        assert_eq!(absent.repos.selected_repo, None);
+        assert_eq!(absent.repos.open_tab, None);
+        assert_eq!(absent.repos.tab_views, None);
+        assert_eq!(absent.repos.home_view, None);
 
-        let arranged = imported(
+        let arranged: AppSettings = serde_json::from_str(
             r#"{
-                "Repos": {
-                    "ShowArchived": true,
-                    "SelectedRepo": "/work/alpha",
-                    "OpenTab": "/work/beta",
-                    "TabViews": [{"Folder": "/work/beta", "Tab": "Changes"}],
-                    "HomeView": {"Folder": "/work/alpha", "Tab": "History"}
+                "repos": {
+                    "show_archived": true,
+                    "selected_repo": "/work/alpha",
+                    "open_tab": "/work/beta",
+                    "tab_views": [{"folder": "/work/beta", "tab": "Changes"}],
+                    "home_view": {"folder": "/work/alpha", "tab": "History"}
                 }
             }"#,
-        );
+        )
+        .unwrap();
         assert_eq!(arranged.repos.show_archived, Some(true));
         assert_eq!(arranged.repos.selected_repo.as_deref(), Some("/work/alpha"));
         assert_eq!(arranged.repos.open_tab.as_deref(), Some("/work/beta"));
@@ -1133,37 +992,38 @@ mod tests {
 
     #[test]
     fn notifications_round_trip_and_absent_means_on_unfocused() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(legacy.notifications.enabled);
-        assert!(legacy.notifications.only_when_unfocused);
-        assert!(legacy.notifications.errors);
-        assert!(legacy.notifications.action_confirmations);
-        assert!(legacy.notifications.fetch_summaries);
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(absent.notifications.enabled);
+        assert!(absent.notifications.only_when_unfocused);
+        assert!(absent.notifications.errors);
+        assert!(absent.notifications.action_confirmations);
+        assert!(absent.notifications.pipelines);
 
-        let tuned = imported(
-            r#"{"Notifications": {"Enabled": false, "OnlyWhenUnfocused": false,
-                "Errors": false, "ActionConfirmations": false, "FetchSummaries": false}}"#,
-        );
+        let tuned: AppSettings = serde_json::from_str(
+            r#"{"notifications": {"enabled": false, "only_when_unfocused": false,
+                "errors": false, "action_confirmations": false}}"#,
+        )
+        .unwrap();
         assert!(!tuned.notifications.enabled);
         assert!(!tuned.notifications.only_when_unfocused);
         assert!(!tuned.notifications.errors);
         assert!(!tuned.notifications.action_confirmations);
-        assert!(!tuned.notifications.fetch_summaries);
 
         let json = serde_json::to_string_pretty(&tuned).unwrap();
         assert!(json.contains("\"notifications\""));
         assert!(json.contains("\"only_when_unfocused\": false"));
+        assert!(!json.contains("fetch_summaries"), "{json}");
     }
 
     #[test]
     fn auto_refresh_keys_round_trip_and_absent_means_on() {
-        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(
-            legacy.repos.auto_refresh_on_focus,
+            absent.repos.auto_refresh_on_focus,
             "an absent focus switch means the requested on default"
         );
         assert_eq!(
-            legacy.repos.auto_refresh_minutes, None,
+            absent.repos.auto_refresh_minutes, None,
             "the periodic scan is off until it gets a minute value"
         );
 
@@ -1182,54 +1042,9 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_legacy_notes_path_clears_but_a_custom_one_stays() {
-        let legacy = "/home/e/.warp/notes";
-        let mut stale = AppSettings::default();
-        stale.general.notes_store_path = legacy.into();
-        assert!(clear_legacy_notes_path(&mut stale, legacy));
-        assert!(stale.general.notes_store_path.is_empty());
-        assert!(
-            !clear_legacy_notes_path(&mut stale, legacy),
-            "cleared once, then a no-op"
-        );
-
-        let mut custom = AppSettings::default();
-        custom.general.notes_store_path = "/data/notes".into();
-        assert!(!clear_legacy_notes_path(&mut custom, legacy));
-        assert_eq!(custom.general.notes_store_path, "/data/notes");
-    }
-
-    #[test]
-    fn the_service_imports_once_and_writes_a_versioned_file() {
-        let path = scratch("import");
-        std::fs::write(
-            &path,
-            r#"{"Repos": {"EnableGitHub": false, "GitHubExecutable": "gh-old"},
-                "General": {"FontScale": "large"},
-                "OpenCode": {"DefaultModel": "x"}}"#,
-        )
-        .unwrap();
-
-        let service = SettingsService::at(path.clone());
-        assert!(!service.get().repos.enable_github);
-        assert_eq!(service.get().repos.github_executable, "gh-old");
-        assert_eq!(service.get().general.text_size.as_deref(), Some("large"));
-        assert_eq!(service.get().opencode.model, "x");
-
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["schema_version"], 1);
-        assert_eq!(saved["repos"]["enable_github"], false);
-        assert_eq!(saved["general"]["text_size"], "large");
-        assert!(saved.get("Repos").is_none());
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
     fn the_files_section_defaults_the_tree_on_and_round_trips() {
         let path = scratch("files-section");
-        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(&path, r#"{"schema_version":1}"#).unwrap();
         let service = SettingsService::at(path.clone());
         assert!(
             service.get().files.tree_view,

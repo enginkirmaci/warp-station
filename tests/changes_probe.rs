@@ -24,7 +24,7 @@ fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::Se
         "warp-station-probe-changes-{name}-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     std::sync::Arc::new(warp_station_core::settings::SettingsService::at(path))
 }
 
@@ -879,7 +879,7 @@ fn a_failed_generation_disarms_generate_and_commit(cx: &mut TestAppContext) {
         std::env::temp_dir().join(format!("warp-station-probe-wand-{}", std::process::id()));
     std::fs::write(
         &settings,
-        r#"{"WarpAgent":{"EnableWarpAgent":true,"Executable":"git"},"OpenCode":{"DefaultModel":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 
@@ -1764,7 +1764,11 @@ fn branch_new_branch_form_creates_and_closes(cx: &mut TestAppContext) {
     let scratch = home.join(".warp").join("settings.json");
     // the settings default bakes in a personal branch-name prefix; the probe
     // pins an empty one so the typed name is the whole branch name
-    std::fs::write(&scratch, r#"{"Repos": {"BranchNamePrefix": ""}}"#).expect("scratch settings");
+    std::fs::write(
+        &scratch,
+        r#"{"schema_version":1,"repos":{"branch_name_prefix":""}}"#,
+    )
+    .expect("scratch settings");
 
     // the receiver stays bound: only the confirmed create must arrive on it
     let (net_tx, net_rx) = async_channel::unbounded();
@@ -2003,7 +2007,7 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
         std::env::temp_dir().join(format!("warp-station-probe-queue-{}", std::process::id()));
     std::fs::write(
         &settings,
-        r#"{"WarpAgent":{"EnableWarpAgent":true,"Executable":"git"},"OpenCode":{"DefaultModel":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 

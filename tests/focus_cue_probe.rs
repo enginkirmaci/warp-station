@@ -45,7 +45,7 @@ fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::Se
         "warp-station-probe-focus-cue-{name}-{}-{seq}.json",
         std::process::id()
     ));
-    std::fs::write(&path, "{}").expect("scratch settings");
+    std::fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
     std::sync::Arc::new(warp_station_core::settings::SettingsService::at(path))
 }
 
