@@ -1,15 +1,15 @@
-//! The Changes tab's commit-shaped verbs: Amend (armed), Commit & Push (only
-//! while the branch is ahead) and the parked-changes band's Restore/Drop. Each
-//! one is asserted by the `NetCommand::Git` it sends, because the git call
-//! itself is the net thread's contract (and the core crate tests it against a
-//! real repository).
+//! The Changes tab's commit-shaped verbs: Amend (armed) and Commit & Push
+//! (only while the branch is ahead). Each one is asserted by the
+//! `NetCommand::Git` it sends, because the git call itself is the net thread's
+//! contract (and the core crate tests it against a real repository). The
+//! stash sheet's own probes live in `stash_sheet_probe`.
 
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use warp_station::net::{GitAction, NetCommand};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
-use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitCommitInfo, StashEntry};
+use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitCommitInfo};
 use warp_station_core::repo_store::RepoEntry;
 
 fn entry(name: &str, path: &str) -> RepoEntry {
@@ -79,7 +79,6 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
     name: &str,
     ahead: u32,
-    stashes: Vec<StashEntry>,
 ) -> (
     gpui::Entity<Store>,
     async_channel::Receiver<NetCommand>,
@@ -105,7 +104,6 @@ fn open<'a>(
             author: Some("Someone".into()),
             date: chrono::Local::now(),
         }];
-        store.stashes = stashes;
         store
     });
     let handle = store.clone();
@@ -129,7 +127,7 @@ fn drain(net_rx: &async_channel::Receiver<NetCommand>) -> Vec<GitAction> {
 /// tip with the box's text.
 #[gpui::test]
 fn amend_arms_before_it_rewrites(cx: &mut TestAppContext) {
-    let (_store, net_rx, cx) = open(cx, "amend-arm", 0, Vec::new());
+    let (_store, net_rx, cx) = open(cx, "amend-arm", 0);
     click(cx, "commit-message");
     cx.simulate_input("a better subject");
     draw(cx);
@@ -167,13 +165,13 @@ fn amend_arms_before_it_rewrites(cx: &mut TestAppContext) {
 /// would be a second Commit button wearing a different label.
 #[gpui::test]
 fn commit_and_push_needs_commits_to_push(cx: &mut TestAppContext) {
-    let (_store, _net_rx, cx) = open(cx, "cap-none", 0, Vec::new());
+    let (_store, _net_rx, cx) = open(cx, "cap-none", 0);
     assert!(
         cx.debug_bounds("commit-and-push").is_none(),
         "a branch level with its remote offers no push verb"
     );
 
-    let (_store, net_rx, cx) = open(cx, "cap-ahead", 2, Vec::new());
+    let (_store, net_rx, cx) = open(cx, "cap-ahead", 2);
     click(cx, "commit-message");
     cx.simulate_input("ship it");
     draw(cx);
@@ -185,71 +183,4 @@ fn commit_and_push_needs_commits_to_push(cx: &mut TestAppContext) {
         ),
         "one press commits and pushes"
     );
-}
-
-/// The parked band lists the entries and its two verbs send the reference git
-/// itself takes, not an index this view guessed.
-#[gpui::test]
-fn the_stash_band_restores_and_drops_by_reference(cx: &mut TestAppContext) {
-    let (store, net_rx, cx) = open(
-        cx,
-        "stash-band",
-        0,
-        vec![
-            StashEntry {
-                index: 0,
-                reference: "stash@{0}".into(),
-                message: "wip".into(),
-            },
-            StashEntry {
-                index: 1,
-                reference: "stash@{1}".into(),
-                message: "older".into(),
-            },
-        ],
-    );
-    assert!(cx.debug_bounds("stash-band").is_some(), "the band draws");
-    assert!(cx.debug_bounds("stash-row-0").is_some());
-    assert!(cx.debug_bounds("stash-row-1").is_some());
-
-    click(cx, "stash-pop-0");
-    assert!(
-        matches!(
-            drain(&net_rx).as_slice(),
-            [GitAction::StashPop(reference)] if reference == "stash@{0}"
-        ),
-        "Restore pops the entry the row names"
-    );
-
-    // a git job holds the rows' verbs until it settles: the net thread's
-    // answer is what re-enables them, so the probe sends it
-    store.update(cx, |s, cx| {
-        s.on_net_event(
-            warp_station::net::UiEvent::GitDone {
-                folder: "/probe/alpha".into(),
-                label: "stash pop",
-                error: None,
-                commit_hash: None,
-                detail: Some("stash@{0}".into()),
-            },
-            cx,
-        );
-    });
-    draw(cx);
-
-    click(cx, "stash-drop-1");
-    assert!(
-        matches!(
-            drain(&net_rx).as_slice(),
-            [GitAction::StashDrop(reference)] if reference == "stash@{1}"
-        ),
-        "Drop names the entry it drops"
-    );
-}
-
-/// No entries, no band: the tab pays no height for a feature nobody is using.
-#[gpui::test]
-fn an_empty_stash_list_draws_no_band(cx: &mut TestAppContext) {
-    let (_store, _net_rx, cx) = open(cx, "stash-empty", 0, Vec::new());
-    assert!(cx.debug_bounds("stash-band").is_none());
 }

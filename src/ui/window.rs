@@ -223,7 +223,7 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: PaletteAction::GitSync,
     },
     PaletteCommand {
-        label: "Stash the working changes",
+        label: "Open stashes",
         group: "Git",
         id: "stash_the_working_changes",
         action: PaletteAction::GitStash,
@@ -286,9 +286,6 @@ fn palette_command_enabled(action: PaletteAction, store: &Store) -> bool {
                 | PaletteAction::ClearFilters
         );
     };
-    let dirty = store.changes().is_some_and(|snapshot| {
-        !snapshot.staged_files.is_empty() || !snapshot.unstaged_files.is_empty()
-    });
     // the rail's own flag, not the loaded session: the row must be there
     // before the Merge page has read anything
     let merged = store
@@ -329,7 +326,7 @@ fn palette_command_enabled(action: PaletteAction, store: &Store) -> bool {
                 && (entry.git_to_pull_count > 0 || entry.git_to_push_count > 0)
                 && !store.git_busy()
         }
-        PaletteAction::GitStash => dirty && !store.git_busy(),
+        PaletteAction::GitStash => true,
         PaletteAction::OpenMergeEditor | PaletteAction::CompleteMerge => merged,
         PaletteAction::ToggleFavorite | PaletteAction::ToggleArchived => true,
         PaletteAction::ClearFilters => {
@@ -1990,6 +1987,10 @@ impl MainWindow {
         // click on the tab strip: a hidden tab is stale by definition
         if let Some(tab) = palette_action_tab(action) {
             self.store.update(cx, |s, cx| s.select_detail_tab(tab, cx));
+            if tab != crate::store::WorkspaceTab::Changes {
+                self.repos_page
+                    .update(cx, |page, cx| page.close_stash_sheet(cx));
+            }
             return;
         }
         match action {
@@ -2038,9 +2039,10 @@ impl MainWindow {
                     .update(cx, |s, cx| s.run_git(crate::net::GitAction::Sync, cx));
             }
             PaletteAction::GitStash => {
-                self.store.update(cx, |s, cx| {
-                    s.run_git(crate::net::GitAction::StashPush(String::new()), cx)
-                });
+                // opening the sheet is read-only: it stays available while a
+                // git job is running and does not push anything by itself
+                self.repos_page
+                    .update(cx, |page, cx| page.open_stash_sheet(window, cx));
             }
             PaletteAction::OpenMergeEditor => {
                 self.store.update(cx, |s, cx| s.open_merge_editor(cx));

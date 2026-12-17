@@ -303,9 +303,10 @@ fn the_pull_prefill_takes_the_tip_body_and_drops_the_rest() {
 }
 
 /// The stash list is a git2 read, and `git stash list` is what it must match:
-/// same entries, same order, same message the band shows. The read used to be
-/// that command, and on Windows each run flashed a console on the refresh path
-/// (the file's own `spawn_guard` probe now pins that it stays in-process).
+/// same entries, same order, same ids and branch/title the sheet shows. The
+/// read used to be that command, and on Windows each run flashed a console on
+/// the refresh path (the file's own `spawn_guard` probe now pins that it
+/// stays in-process).
 #[test]
 fn stash_entries_match_the_cli_list() {
     let dir = tempfile::tempdir().expect("scratch repo");
@@ -321,8 +322,8 @@ fn stash_entries_match_the_cli_list() {
         "a repository with no stash reads as empty"
     );
 
-    // a plain stash keeps git's `WIP on <branch>` banner; the band shows the
-    // branch instead
+    // a plain stash keeps git's `WIP on <branch>` banner; the sheet shows the
+    // base commit's subject as its title and the branch beside it
     std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
     git_in(root, &["stash", "push", "-q"]);
     // and an explicit -m becomes `On <branch>: <message>`
@@ -334,21 +335,28 @@ fn stash_entries_match_the_cli_list() {
     let references: Vec<&str> = cli.lines().collect();
     assert_eq!(ours.len(), references.len(), "one entry per stash line");
     assert_eq!(ours.len(), 2);
+    let branch = git_in(root, &["symbolic-ref", "--short", "HEAD"]);
     for (position, (entry, reference)) in ours.iter().zip(&references).enumerate() {
         assert_eq!(&entry.reference, reference, "newest first, git's own refs");
         assert_eq!(
             entry.index, position,
             "row {position} is stash@{{{position}}}"
         );
+        let oid = git_in(root, &["rev-parse", &format!("stash@{{{position}}}")]);
+        assert_eq!(entry.hash, oid, "the entry carries the stash commit id");
+        assert_eq!(entry.branch.as_deref(), Some(branch.as_str()));
+        assert!(
+            (chrono::Local::now() - entry.when).num_minutes().abs() < 5,
+            "the entry carries the reflog write time"
+        );
     }
     assert_eq!(
         ours[0].message, "a named stash",
         "an -m stash shows its message"
     );
-    assert!(
-        !ours[1].message.starts_with("WIP on "),
-        "the branch replaces git's WIP banner: {:?}",
-        ours[1].message
+    assert_eq!(
+        ours[1].message, "first",
+        "a plain stash shows the base commit's subject"
     );
 
     // dropping the newest leaves the older one in the index-0 slot
@@ -360,4 +368,218 @@ fn stash_entries_match_the_cli_list() {
         after[0].message, ours[1].message,
         "the older stash moves up"
     );
+}
+
+/// A `-u` stash holds tracked changes in its first-parent diff and untracked
+/// files in a third parent; the detail reads both, and the per-file patch
+/// comes from whichever side owns the path.
+#[test]
+fn stash_details_match_the_cli_show() {
+    let dir = tempfile::tempdir().expect("scratch repo");
+    let root = dir.path();
+    git_in(root, &["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    std::fs::write(root.join("old.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::write(root.join("blob.bin"), [0u8, 1, 2]).unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "base"]);
+
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    git_in(root, &["mv", "old.txt", "new.txt"]);
+    std::fs::write(root.join("new.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    std::fs::write(root.join("blob.bin"), [0u8, 1, 3, 4]).unwrap();
+    std::fs::write(root.join("untracked.txt"), "fresh\n").unwrap();
+    git_in(root, &["stash", "push", "-q", "-u", "-m", "wip: contents"]);
+
+    let entry = read::stash_entries(root)
+        .into_iter()
+        .next()
+        .expect("one stash");
+    let details = read::stash_details(root, &entry.hash).expect("stash detail");
+    assert_eq!(details.hash, entry.hash);
+    assert!(!details.stats_truncated);
+    let find = |path: &str| {
+        details
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("{path} in {:?}", details.files))
+    };
+    let tracked = find("a.txt");
+    assert_eq!(tracked.status_code, "M");
+    assert_eq!((tracked.additions, tracked.deletions), (Some(1), Some(0)));
+    let renamed = find("new.txt");
+    assert_eq!(renamed.status_code, "R");
+    assert_eq!((renamed.additions, renamed.deletions), (Some(1), Some(0)));
+    let binary = find("blob.bin");
+    assert_eq!(binary.status_code, "M");
+    assert_eq!((binary.additions, binary.deletions), (None, None));
+    let untracked = find("untracked.txt");
+    assert_eq!(untracked.status_code, "A");
+    assert_eq!(
+        (untracked.additions, untracked.deletions),
+        (Some(1), Some(0))
+    );
+    assert_eq!(details.line_counts(), Some((3, 0)));
+
+    let name_status = git_in(
+        root,
+        &[
+            "stash",
+            "show",
+            "-u",
+            "--name-status",
+            "--format=",
+            "stash@{0}",
+        ],
+    );
+    let mut cli_paths: Vec<(char, String)> = name_status
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let status = columns.next()?.chars().next()?;
+            Some((status, columns.next_back()?.to_string()))
+        })
+        .collect();
+    cli_paths.sort();
+    let mut our_paths: Vec<(char, String)> = details
+        .files
+        .iter()
+        .map(|file| {
+            (
+                file.status_code.chars().next().unwrap_or('?'),
+                file.path.clone(),
+            )
+        })
+        .collect();
+    our_paths.sort();
+    assert_eq!(
+        our_paths, cli_paths,
+        "statuses and paths match git stash show -u"
+    );
+
+    let numstat = git_in(
+        root,
+        &["stash", "show", "-u", "--numstat", "--format=", "stash@{0}"],
+    );
+    assert!(numstat.contains("1\t0\ta.txt"), "{numstat}");
+    assert!(numstat.contains("-\t-\tblob.bin"), "{numstat}");
+    assert!(numstat.contains("untracked.txt"), "{numstat}");
+
+    let tracked_patch = read::stash_file_patch(root, &entry.hash, "a.txt").expect("tracked patch");
+    assert!(tracked_patch.contains("diff --git a/a.txt b/a.txt"));
+    assert!(tracked_patch.contains("+two"));
+    let untracked_patch =
+        read::stash_file_patch(root, &entry.hash, "untracked.txt").expect("untracked patch");
+    assert!(untracked_patch.contains("new file mode"));
+    assert!(untracked_patch.contains("+fresh"));
+    let binary_patch = read::stash_file_patch(root, &entry.hash, "blob.bin").expect("binary patch");
+    assert!(
+        binary_patch.is_empty() || binary_patch.contains("Binary files"),
+        "a binary file carries the binary marker, not a hunk: {binary_patch}"
+    );
+    assert_eq!(
+        read::stash_file_patch(root, &entry.hash, "missing.txt").as_deref(),
+        Some(""),
+        "a path outside the stash has no patch"
+    );
+    assert!(
+        read::stash_details(root, "0000000000000000000000000000000000000000").is_none(),
+        "an unknown hash has no detail"
+    );
+}
+
+/// The rail summaries carry the file count and line totals, and a locator
+/// keeps working when a newer stash pushes the entry down the reflog.
+#[test]
+fn stash_summaries_and_references_follow_the_live_list() {
+    let dir = tempfile::tempdir().expect("scratch repo");
+    let root = dir.path();
+    git_in(root, &["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "base"]);
+
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    git_in(root, &["stash", "push", "-q", "-m", "first stash"]);
+    let first = read::stash_entries(root).remove(0);
+
+    std::fs::write(root.join("a.txt"), "one\nthree\n").unwrap();
+    git_in(root, &["stash", "push", "-q", "-m", "second stash"]);
+    let entries = read::stash_entries(root);
+    assert_eq!(entries.len(), 2);
+    let second = &entries[0];
+    assert_eq!(second.message, "second stash");
+    assert_ne!(second.hash, first.hash);
+
+    let missing = "0000000000000000000000000000000000000000".to_string();
+    let summaries = read::stash_summaries(
+        root,
+        &[second.hash.clone(), missing.clone(), first.hash.clone()],
+    );
+    assert_eq!(summaries.len(), 2, "an unknown hash is skipped");
+    assert_eq!(summaries[0].hash, second.hash);
+    assert_eq!(summaries[0].files, 1);
+    assert_eq!(summaries[0].line_counts(), Some((1, 0)));
+    assert_eq!(summaries[1].hash, first.hash);
+    assert_eq!(summaries[1].files, 1);
+    assert_eq!(summaries[1].line_counts(), Some((1, 0)));
+    assert!(
+        read::stash_summaries(root, std::slice::from_ref(&missing)).is_empty(),
+        "no resolvable ids means no summaries"
+    );
+
+    assert_eq!(
+        read::stash_reference_for(root, &first.hash).as_deref(),
+        Some("stash@{1}"),
+        "the older entry sits at index 1"
+    );
+    git_in(root, &["stash", "drop", "-q", "stash@{0}"]);
+    assert_eq!(
+        read::stash_reference_for(root, &first.hash).as_deref(),
+        Some("stash@{0}"),
+        "after a drop the older entry moves to index 0"
+    );
+    assert_eq!(
+        read::stash_reference_for(root, &second.hash),
+        None,
+        "the dropped entry no longer resolves"
+    );
+}
+
+/// Past the shared line-stat budget every file still has a row, later rows
+/// lose their counts, and the totals are withheld instead of undercounted.
+#[test]
+fn a_large_stash_keeps_rows_past_the_stat_budget() {
+    let dir = tempfile::tempdir().expect("scratch repo");
+    let root = dir.path();
+    git_in(root, &["init", "-q"]);
+    let total = read::MAX_DIFF_LINE_STAT_FILES + 2;
+    for index in 0..total {
+        std::fs::write(root.join(format!("f{index:04}.txt")), "a\n").unwrap();
+    }
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "base"]);
+    for index in 0..total {
+        std::fs::write(root.join(format!("f{index:04}.txt")), "a\nb\n").unwrap();
+    }
+    git_in(root, &["stash", "push", "-q", "-m", "many files"]);
+    let entry = read::stash_entries(root).remove(0);
+
+    let details = read::stash_details(root, &entry.hash).expect("stash detail");
+    assert_eq!(details.files.len(), total, "every row is kept");
+    assert!(details.stats_truncated);
+    assert_eq!(details.line_counts(), None);
+    assert_eq!(details.files[0].additions, Some(1));
+    assert_eq!(
+        details.files[read::MAX_DIFF_LINE_STAT_FILES].additions,
+        None,
+        "rows past the budget lose their counts"
+    );
+
+    let summaries = read::stash_summaries(root, std::slice::from_ref(&entry.hash));
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].files, total);
+    assert!(summaries[0].stats_truncated);
+    assert_eq!(summaries[0].line_counts(), None);
 }

@@ -385,6 +385,11 @@ const MAX_EAGER_COUNTS: usize = 500;
 /// `None` so a huge commit or compare does not build a patch for every file.
 pub const MAX_DIFF_LINE_STAT_FILES: usize = MAX_EAGER_COUNTS;
 
+/// Upper bound on stash entries whose list summaries are computed in one
+/// batch for the sheet rail. Older entries remain selectable; their summary
+/// lands when the rail asks for them in a later batch.
+pub const MAX_STASH_SUMMARY_ENTRIES: usize = 50;
+
 /// Local then remote-tracking branches, each group name-sorted, HEAD aliases
 /// dropped.
 pub fn branches(folder: &Path) -> Option<Vec<GitBranchRef>> {
@@ -903,11 +908,12 @@ pub fn recent_commits(folder: &Path) -> Option<Vec<GitCommitInfo>> {
 /// what that command printed, so the read belongs beside the other git2 reads
 /// and costs no process at all.
 ///
-/// The message shaping mirrors `git stash list`: libgit2 stores the reflog
+/// The subject shaping mirrors `git stash list`: libgit2 stores the reflog
 /// entry as `WIP on <branch>: <sha> <subject>` for a plain stash and
-/// `On <branch>: <message>` for one made with `-m`. The useful half is the
-/// branch of the first and the message of the second. A repository with no
-/// stash is an empty list, not an error: the toolbar simply shows no verbs.
+/// `On <branch>: <message>` for one made with `-m`. The sheet shows the
+/// branch and the title separately, and keys every request on the commit id,
+/// so the reflog index is only a display concern. A repository with no stash
+/// is an empty list, not an error: the toolbar simply has no count to show.
 pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
     with_repo(folder, |repo| {
         let reflog = repo.reflog("refs/stash").ok()?;
@@ -923,10 +929,14 @@ pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
                         .unwrap_or_default()
                         .trim()
                         .to_string();
+                    let (branch, message) = stash_subject(&subject);
                     StashEntry {
                         index,
                         reference: format!("stash@{{{index}}}"),
-                        message: stash_message(&subject),
+                        hash: entry.id_new().to_string(),
+                        message,
+                        branch,
+                        when: to_local(entry.committer().when()),
                     }
                 })
                 .collect(),
@@ -936,21 +946,207 @@ pub fn stash_entries(folder: &Path) -> Vec<StashEntry> {
     .unwrap_or_default()
 }
 
-/// The stash subject reduced to what the band shows: the branch for git's own
-/// `WIP on <branch>: <sha> <subject>` line, the message for an `-m` one, and
-/// the subject verbatim when it is neither shape.
-fn stash_message(subject: &str) -> String {
+/// The stash subject split into the branch it was made on and the title the
+/// sheet shows. `WIP on <branch>: <sha> <subject>` yields the base subject
+/// (the branch when that subject is empty); `On <branch>: <message>` yields
+/// the message verbatim; a detached `(no branch)` has no branch; any other
+/// reflog writer keeps its subject as the title.
+fn stash_subject(subject: &str) -> (Option<String>, String) {
     if let Some(rest) = subject.strip_prefix("WIP on ") {
-        rest.split_once(": ")
-            .map(|(branch, _)| branch.to_string())
-            .unwrap_or_else(|| subject.to_string())
-    } else {
-        subject
-            .strip_prefix("On ")
-            .and_then(|rest| rest.split_once(": "))
-            .map(|(_, message)| message.to_string())
-            .unwrap_or_else(|| subject.to_string())
+        if let Some((branch, tail)) = rest.split_once(": ") {
+            let branch = stash_branch(branch);
+            let base_subject = tail
+                .split_once(' ')
+                .map(|(_, subject)| subject.trim())
+                .unwrap_or_default();
+            let message = if base_subject.is_empty() {
+                branch.clone().unwrap_or_else(|| subject.to_string())
+            } else {
+                base_subject.to_string()
+            };
+            return (branch, message);
+        }
+        return (None, subject.to_string());
     }
+    if let Some(rest) = subject.strip_prefix("On ")
+        && let Some((branch, message)) = rest.split_once(": ")
+    {
+        return (stash_branch(branch), message.to_string());
+    }
+    (None, subject.to_string())
+}
+
+/// A parsed branch name, or `None` for git's detached `(no branch)` marker.
+fn stash_branch(branch: &str) -> Option<String> {
+    let branch = branch.trim();
+    (!branch.is_empty() && branch != "(no branch)").then(|| branch.to_string())
+}
+
+/// One stash entry's changed files and delta count, sharing `stats_budget`
+/// line-stat slots across the tracked diff and the optional untracked parent.
+/// `stats_truncated` is true when some row had to keep `None` counts because
+/// the budget ran out.
+fn stash_files_with_budget(
+    repo: &Repository,
+    stash: &git2::Commit<'_>,
+    stats_budget: usize,
+) -> Option<(Vec<GitChangedFile>, usize, bool)> {
+    let mut files = Vec::new();
+    let mut total_deltas = 0usize;
+    let mut stats_left = stats_budget;
+
+    let base_tree = stash.parent(0).ok().and_then(|parent| parent.tree().ok());
+    let tree = stash.tree().ok()?;
+    let mut opts = diff_options(repo);
+    let mut tracked = repo
+        .diff_tree_to_tree(base_tree.as_ref(), Some(&tree), Some(&mut opts))
+        .ok()?;
+    find_renames(&mut tracked).ok();
+    let tracked_count = tracked.deltas().len();
+    total_deltas += tracked_count;
+    let mut tracked_rows = files_from_diff_bounded(&tracked, stats_left, usize::MAX);
+    for (row, delta) in tracked_rows.iter_mut().zip(tracked.deltas()) {
+        row.status_code = delta_letter(delta.status()).to_string();
+    }
+    stats_left = stats_left.saturating_sub(tracked_count);
+    files.extend(tracked_rows);
+
+    // A `-u`/`-a` stash keeps its untracked files in a third parent whose tree
+    // holds only those paths; `git stash show -u` reads it against the empty
+    // tree, so the sheet does the same.
+    if stash.parent_count() > 2
+        && let Ok(parent) = stash.parent(2)
+        && let Ok(untracked_tree) = parent.tree()
+    {
+        let mut opts = diff_options(repo);
+        let untracked = repo
+            .diff_tree_to_tree(None, Some(&untracked_tree), Some(&mut opts))
+            .ok()?;
+        let count = untracked.deltas().len();
+        total_deltas += count;
+        let mut rows = files_from_diff_bounded(&untracked, stats_left, usize::MAX);
+        for (row, delta) in rows.iter_mut().zip(untracked.deltas()) {
+            row.status_code = delta_letter(delta.status()).to_string();
+        }
+        files.extend(rows);
+    }
+
+    Some((files, total_deltas, total_deltas > stats_budget))
+}
+
+/// One stash entry's changed files with line counts, read on demand for the
+/// sheet's detail. The tracked half is the first parent's tree against the
+/// stash tree (renames found); an untracked parent, when present, adds its
+/// files as pure additions after the tracked rows. The shared line-stat
+/// budget is the same 500-file cap the commit detail uses.
+pub fn stash_details(folder: &Path, hash: &str) -> Option<GitStashDetails> {
+    with_repo(folder, |repo| {
+        let stash = find_commit(repo, hash)?;
+        let (files, _, stats_truncated) =
+            stash_files_with_budget(repo, &stash, MAX_DIFF_LINE_STAT_FILES)?;
+        Some(GitStashDetails {
+            hash: stash.id().to_string(),
+            files,
+            stats_truncated,
+        })
+    })
+    .flatten()
+}
+
+/// One stash file's patch restricted to a single path, capped. Rename
+/// detection stays off so a renamed path renders its full new content. A path
+/// held by the untracked parent is read from that tree; otherwise the
+/// base-to-stash diff answers.
+pub fn stash_file_patch(folder: &Path, hash: &str, path: &str) -> Option<String> {
+    with_repo(folder, |repo| {
+        let stash = find_commit(repo, hash)?;
+        if stash.parent_count() > 2
+            && let Ok(parent) = stash.parent(2)
+            && let Ok(tree) = parent.tree()
+            && tree.get_path(Path::new(path)).is_ok()
+        {
+            let mut opts = diff_options(repo);
+            opts.pathspec(path);
+            let diff = repo
+                .diff_tree_to_tree(None, Some(&tree), Some(&mut opts))
+                .ok()?;
+            return patch_for_path(&diff, path, FILE_PATCH_READ_CAP, PATCH_TRUNCATION_SUFFIX);
+        }
+        let base_tree = stash.parent(0).ok().and_then(|parent| parent.tree().ok());
+        let tree = stash.tree().ok()?;
+        let mut opts = diff_options(repo);
+        opts.pathspec(path);
+        let diff = repo
+            .diff_tree_to_tree(base_tree.as_ref(), Some(&tree), Some(&mut opts))
+            .ok()?;
+        patch_for_path(&diff, path, FILE_PATCH_READ_CAP, PATCH_TRUNCATION_SUFFIX)
+    })
+    .flatten()
+}
+
+/// List summaries for the sheet rail. At most [`MAX_STASH_SUMMARY_ENTRIES`]
+/// requested ids are examined, and the whole batch shares one line-stat
+/// budget, so a rail of many stashes cannot become a full diff pass. Hashes
+/// that no longer resolve are skipped.
+pub fn stash_summaries(folder: &Path, hashes: &[String]) -> Vec<GitStashSummary> {
+    with_repo(folder, |repo| {
+        let mut out = Vec::new();
+        let mut stats_left = MAX_DIFF_LINE_STAT_FILES;
+        for hash in hashes.iter().take(MAX_STASH_SUMMARY_ENTRIES) {
+            let Some(stash) = find_commit(repo, hash) else {
+                continue;
+            };
+            let Some((files, deltas, truncated)) =
+                stash_files_with_budget(repo, &stash, stats_left)
+            else {
+                continue;
+            };
+            stats_left = stats_left.saturating_sub(deltas);
+            let additions = files
+                .iter()
+                .map(|file| u64::from(file.additions.unwrap_or(0)))
+                .sum();
+            let deletions = files
+                .iter()
+                .map(|file| u64::from(file.deletions.unwrap_or(0)))
+                .sum();
+            out.push(GitStashSummary {
+                hash: stash.id().to_string(),
+                files: files.len(),
+                additions,
+                deletions,
+                stats_truncated: truncated,
+            });
+        }
+        Some(out)
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The live `stash@{n}` reference for a stash commit id. Pop/drop take a
+/// reference rather than an object id, and the reflog index shifts after
+/// every push/pop/drop, so callers resolve it immediately before the verb
+/// runs. A unique abbreviated prefix is accepted; an ambiguous one is not.
+pub fn stash_reference_for(folder: &Path, hash: &str) -> Option<String> {
+    with_repo(folder, |repo| {
+        let reflog = repo.reflog("refs/stash").ok()?;
+        let mut matched = None;
+        for (index, entry) in reflog.iter().enumerate() {
+            let oid = entry.id_new().to_string();
+            if oid == hash {
+                return Some(format!("stash@{{{index}}}"));
+            }
+            if hash.len() >= 7 && oid.starts_with(hash) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(index);
+            }
+        }
+        matched.map(|index| format!("stash@{{{index}}}"))
+    })
+    .flatten()
 }
 
 /// One local day's activity: commits committer-dated that day plus the
@@ -2625,5 +2821,52 @@ mod snapshot_scale_tests {
         assert_eq!(snapshot.merged_files().len(), total);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stash_subject_tests {
+    use super::stash_subject;
+
+    #[test]
+    fn a_wip_subject_splits_branch_and_base_subject() {
+        let (branch, title) = stash_subject(
+            "WIP on feat/changes-sheet: 5a10a60 fix(ui): keep the row inside the card",
+        );
+        assert_eq!(branch.as_deref(), Some("feat/changes-sheet"));
+        assert_eq!(title, "fix(ui): keep the row inside the card");
+    }
+
+    #[test]
+    fn a_named_stash_keeps_its_message_verbatim() {
+        let (branch, title) = stash_subject("On main: wip: stash detail rail");
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(title, "wip: stash detail rail");
+
+        let (branch, title) = stash_subject("On main: WIP on main: still my message");
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(title, "WIP on main: still my message");
+    }
+
+    #[test]
+    fn detached_and_unknown_shapes_do_not_invent_a_branch() {
+        let (branch, title) = stash_subject("WIP on (no branch): abc1234 detached work");
+        assert_eq!(branch, None);
+        assert_eq!(title, "detached work");
+
+        let (branch, title) = stash_subject("On (no branch): detached named");
+        assert_eq!(branch, None);
+        assert_eq!(title, "detached named");
+
+        let (branch, title) = stash_subject("custom reflog writer");
+        assert_eq!(branch, None);
+        assert_eq!(title, "custom reflog writer");
+    }
+
+    #[test]
+    fn an_empty_wip_subject_falls_back_to_the_branch() {
+        let (branch, title) = stash_subject("WIP on main: abc1234");
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(title, "main");
     }
 }

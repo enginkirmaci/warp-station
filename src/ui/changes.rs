@@ -1,10 +1,12 @@
 //! The Changes and History tabs: the selected repo's commit workspace. Changes
-//! is the git toolbar (branch, Fetch, Pull, Push, Sync) over the file list and
-//! commit box on the left and the selected file's diff on the right. History is
-//! the day-grouped commits on the left and the selected commit's head band over
-//! a file rail and that file's diff on the right. The heavy data lives on the
+//! is the git toolbar (branch, Fetch, Pull, Push, Sync, Stash) over the file
+//! list and commit box on the left and the selected file's diff on the right.
+//! The Stash sheet sits above that body: a rail of parked entries, the selected
+//! entry's files and diff, and the New stash composer. History is the
+//! day-grouped commits on the left and the selected commit's head band over a
+//! file rail and that file's diff on the right. The heavy data lives on the
 //! store; this view owns only ephemeral state (the selected file, fetched
-//! patches, dropdown state, the commit draft).
+//! patches, dropdown state, the commit draft, the open sheet and its folds).
 
 use crate::net::{GitAction, NetCommand};
 use crate::store::{Pane, PullShortcut, Store};
@@ -16,12 +18,14 @@ use gpui::prelude::*;
 use gpui::{
     Context, Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment, ListState,
     MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div,
-    list, px, uniform_list,
+    list, px, relative, uniform_list,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use std::cell::RefCell;
 use std::rc::Rc;
-use warp_station_core::model::GitChangedFile;
+use std::sync::Arc;
+use warp_station_core::model::{GitChangeSnapshot, GitChangedFile, GitStashDetails, StashEntry};
 use warp_station_core::settings::DiffViewMode;
 use warpui_kit_core::controls::icon_button;
 use warpui_kit_core::{list_nav, pane_nav};
@@ -191,6 +195,14 @@ const COMMIT_BOX_H: f32 = 210.;
 /// The Merge Changes rail's cap: five rows plus its head, so a long conflict
 /// list scrolls instead of eating the Files list.
 const MERGE_RAIL_MAX_H: f32 = 214.;
+/// The Stash sheet's left rail: the prototype's 244 px column, one 80 px row
+/// per parked entry (message, branch/time, then summary and ref).
+const STASH_RAIL_W: f32 = 244.;
+const STASH_RAIL_ROW_H: f32 = 80.;
+/// The sheet's Files band: a 32 px head over at most 146 px of rows, so a
+/// many-file stash scrolls its band instead of eating the diff.
+const STASH_FILES_HEAD_H: f32 = 32.;
+const STASH_FILES_MAX_H: f32 = 178.;
 
 /// One row of the Changes tab's Merge Changes rail: a path still in the
 /// stopped operation. The conflict text stays on the store; the row only says
@@ -201,6 +213,35 @@ struct MergeRow {
     detail: String,
     /// Still needs a decision: the detail carries the warning ink.
     attention: bool,
+}
+
+/// The Stash sheet's open state. The selection is always a stash commit id,
+/// never a reflog index; the live `stash@{n}` is resolved when a verb runs.
+struct StashSheet {
+    /// The selected stash commit id, or `None` when the list is empty.
+    selected: Option<String>,
+    /// Its row in the rail; kept so a reload that removes it can land on the
+    /// same position (or the last row when the list shrank).
+    selected_index: usize,
+    /// The selected file's index in the detail's file list.
+    file: usize,
+    /// Folded folders of the stash file tree; cleared when the stash changes.
+    folded: std::collections::HashSet<String>,
+    /// The stash whose Drop took its first press; the second press drops it.
+    drop_armed: Option<String>,
+    /// Whether the inline New stash composer sits above the rail/detail.
+    composer_open: bool,
+    /// Whether the composer's Include untracked switch is on; opens on, the
+    /// prototype's default, and is only drawn when untracked files exist.
+    include_untracked: bool,
+}
+
+/// The three stash verbs the detail head offers.
+#[derive(Clone, Copy)]
+enum StashVerb {
+    Restore,
+    Apply,
+    Drop,
 }
 
 pub struct ChangesView {
@@ -266,6 +307,45 @@ pub struct ChangesView {
     /// The branch row menu's keyboard owner; focused while the menu is up so
     /// Escape takes it down.
     menu_focus: FocusHandle,
+    /// The Stash sheet over the Changes body; `None` while it is closed.
+    stash_sheet: Option<StashSheet>,
+    /// The sheet's keyboard owner; focused while it is up so its Escape and
+    /// layer keys never fall through to the lists underneath.
+    stash_focus: FocusHandle,
+    /// The sheet rail's and file band's scroll handles.
+    stash_rail_scroll: UniformListScrollHandle,
+    stash_file_scroll: UniformListScrollHandle,
+    /// Stash detail patches keyed `hash|path`, and the keys on the wire.
+    stash_patches: std::collections::HashMap<String, StoredPatch>,
+    stash_requests: std::collections::HashSet<String>,
+    /// The OID whose detail is already requested, so a repaint does not resend.
+    stash_detail_requested: Option<String>,
+    /// The list generation whose rail summaries were requested.
+    stash_summaries_for: Option<u64>,
+    /// The last list generation this view reconciled its stash state against.
+    stash_seen_generation: u64,
+    /// The selected stash's file tree, built once per OID.
+    stash_tree: Option<(String, Arc<file_tree::Tree>)>,
+    /// Visible file rows of the selected stash, keyed by OID, switch and fold
+    /// revision so a repaint does not rebuild the tree.
+    stash_items_cache: Option<(String, bool, u64, Rc<Vec<RailItem>>)>,
+    stash_file_revision: u64,
+    /// The sheet's shared diff pane has to drop the working tree's find/scroll
+    /// state on the next draw (a stash or file selection, or opening/closing).
+    stash_diff_reset: bool,
+    /// The new-stash composer's message box.
+    stash_message: Entity<InputState>,
+    /// A settled push asks the next draw to empty the message box.
+    stash_message_clear: bool,
+    /// A closed composer asks the next draw to give the keys back to the
+    /// sheet (a window operation, so it cannot run in the input's Enter
+    /// subscription).
+    stash_restore_sheet_focus: bool,
+    /// After a submitted push, the first reload that changes the newest hash
+    /// selects that new entry. The hash before the push guards against a
+    /// failure letting an unrelated refresh steal the selection.
+    stash_select_newest: bool,
+    stash_newest_before_push: Option<String>,
     /// The history row's pointer card: Copy SHA and Copy subject.
     commit_menu: Option<CommitMenu>,
     /// The commit card's overflow card, anchored at the button that opened it.
@@ -518,6 +598,8 @@ impl ChangesView {
         // the diff's find field: opened from the head's magnifier, it takes the
         // keys while it holds them and counts rows without hiding any
         let diff_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff"));
+        let stash_message =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message (optional)"));
         // only a term change matters here; Enter and Escape are taken on the
         // wrappers above the field, so this subscription has one event to read
         cx.subscribe(&diff_find, |this, field, event: &InputEvent, cx| {
@@ -558,6 +640,14 @@ impl ChangesView {
             }
         })
         .detach();
+        // Enter sends the composer from the field; the window-only clear and
+        // focus restoration are drained on the next draw.
+        cx.subscribe(&stash_message, |this, _field, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_stash_composer(cx);
+            }
+        })
+        .detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let diff_view = store.read(cx).diff_view();
         let diff_wrap = store.read(cx).diff_wrap();
@@ -587,6 +677,24 @@ impl ChangesView {
             branch_picker,
             branch_ui,
             menu_focus,
+            stash_sheet: None,
+            stash_focus: cx.focus_handle(),
+            stash_rail_scroll: UniformListScrollHandle::default(),
+            stash_file_scroll: UniformListScrollHandle::default(),
+            stash_patches: std::collections::HashMap::new(),
+            stash_requests: std::collections::HashSet::new(),
+            stash_detail_requested: None,
+            stash_summaries_for: None,
+            stash_seen_generation: 0,
+            stash_tree: None,
+            stash_items_cache: None,
+            stash_file_revision: 0,
+            stash_diff_reset: false,
+            stash_message,
+            stash_message_clear: false,
+            stash_restore_sheet_focus: false,
+            stash_select_newest: false,
+            stash_newest_before_push: None,
             commit_menu: None,
             commit_options: None,
             commit_message,
@@ -710,6 +818,612 @@ impl ChangesView {
         self.diff_find_reveal.set(false);
         self.diff_find
             .update(cx, |field, cx| field.set_value("", window, cx));
+        self.stash_sheet = None;
+        self.stash_patches.clear();
+        self.stash_requests.clear();
+        self.stash_detail_requested = None;
+        self.stash_summaries_for = None;
+        self.stash_tree = None;
+        self.stash_items_cache = None;
+        self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        self.stash_seen_generation = 0;
+        self.stash_diff_reset = false;
+        self.stash_message_clear = false;
+        self.stash_restore_sheet_focus = false;
+        self.stash_select_newest = false;
+        self.stash_newest_before_push = None;
+    }
+
+    /// Opens the Stash sheet over the Changes body. The toolbar button and
+    /// the palette command both land here; opening is read-only, so it is
+    /// allowed while a git job is running.
+    pub fn open_stash_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // already up: the command only hands the keys back, never resets the
+        // person's selection or composer
+        if self.stash_sheet.is_some() {
+            window.focus(&self.stash_focus, cx);
+            cx.notify();
+            return;
+        }
+        // the sheet is the top layer: no picker or row menu stays open under it
+        self.dismiss_menus(cx);
+        {
+            let mut ui = self.branch_ui.borrow_mut();
+            ui.menu = None;
+            ui.new_branch_open = false;
+        }
+        self.close_diff_find(window, cx);
+        self.discard_armed = None;
+        self.discard_all_armed = false;
+        self.amend_armed = false;
+        let first = self
+            .store
+            .read(cx)
+            .stashes
+            .first()
+            .map(|entry| entry.hash.clone());
+        self.stash_sheet = Some(StashSheet {
+            selected: first,
+            selected_index: 0,
+            file: 0,
+            folded: std::collections::HashSet::new(),
+            drop_armed: None,
+            composer_open: false,
+            include_untracked: true,
+        });
+        // a fresh open re-asks the rail summaries and the selected detail
+        self.stash_detail_requested = None;
+        self.stash_summaries_for = None;
+        self.stash_diff_reset = true;
+        self.stash_select_newest = false;
+        self.stash_newest_before_push = None;
+        self.stash_message_clear = false;
+        self.stash_restore_sheet_focus = false;
+        window.focus(&self.stash_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the sheet without touching the working tree.
+    pub fn close_stash_sheet(&mut self, cx: &mut Context<Self>) {
+        if self.stash_sheet.take().is_some() {
+            self.stash_diff_reset = true;
+            self.stash_select_newest = false;
+            self.stash_newest_before_push = None;
+            self.stash_restore_sheet_focus = false;
+            cx.notify();
+        }
+    }
+
+    /// Escape's entry into the sheet. Returns whether the sheet owned the
+    /// key, so the page can stop propagating.
+    pub fn dismiss_stash_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.stash_sheet.is_none() {
+            return false;
+        }
+        let composer_closed = if let Some(sheet) = self.stash_sheet.as_mut()
+            && sheet.composer_open
+        {
+            sheet.composer_open = false;
+            true
+        } else {
+            false
+        };
+        if composer_closed {
+            self.stash_restore_sheet_focus = true;
+            cx.notify();
+            return true;
+        }
+        if let Some(sheet) = self.stash_sheet.as_mut()
+            && sheet.drop_armed.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        self.close_stash_sheet(cx);
+        true
+    }
+
+    /// Whether an overlay owned by this view currently sits over the page.
+    pub fn overlay_open(&self) -> bool {
+        self.stash_sheet.is_some()
+    }
+
+    /// Reconciles the open sheet (or just its caches, while closed) with a new
+    /// stash list. Selection survives by OID; an entry that left the list
+    /// lands on the same index, clamped, or on the first entry.
+    fn sync_stash_sheet(&mut self, cx: &mut Context<Self>) {
+        let (generation, stashes) = {
+            let store = self.store.read(cx);
+            (store.stashes_generation, store.stashes.clone())
+        };
+        if generation == self.stash_seen_generation {
+            return;
+        }
+        self.stash_seen_generation = generation;
+        let present: std::collections::HashSet<String> =
+            stashes.iter().map(|entry| entry.hash.clone()).collect();
+        self.stash_patches.retain(|key, _| {
+            key.split_once('|')
+                .is_some_and(|(hash, _)| present.contains(hash))
+        });
+        self.stash_requests.retain(|key| {
+            key.split_once('|')
+                .is_some_and(|(hash, _)| present.contains(hash))
+        });
+        if self
+            .stash_detail_requested
+            .as_ref()
+            .is_some_and(|hash| !present.contains(hash))
+        {
+            self.stash_detail_requested = None;
+        }
+        if self
+            .stash_tree
+            .as_ref()
+            .is_some_and(|(hash, _)| !present.contains(hash))
+        {
+            self.stash_tree = None;
+            self.stash_items_cache = None;
+            self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        }
+        let prefer_newest = self.stash_select_newest
+            && stashes.first().map(|entry| entry.hash.as_str())
+                != self.stash_newest_before_push.as_deref();
+        if self.stash_select_newest {
+            self.stash_select_newest = false;
+            self.stash_newest_before_push = None;
+        }
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        let previous_index = sheet.selected_index;
+        let (next_hash, next_index) = if prefer_newest {
+            match stashes.first() {
+                Some(entry) => (Some(entry.hash.clone()), 0),
+                None => (None, 0),
+            }
+        } else {
+            match sheet
+                .selected
+                .as_ref()
+                .and_then(|hash| stashes.iter().position(|entry| &entry.hash == hash))
+            {
+                Some(index) => (Some(stashes[index].hash.clone()), index),
+                None => match stashes.len() {
+                    0 => (None, 0),
+                    len => {
+                        let index = previous_index.min(len - 1);
+                        (Some(stashes[index].hash.clone()), index)
+                    }
+                },
+            }
+        };
+        let selection_changed = sheet.selected != next_hash;
+        sheet.selected = next_hash;
+        sheet.selected_index = next_index;
+        sheet.drop_armed = None;
+        if selection_changed {
+            sheet.file = 0;
+            sheet.folded.clear();
+        }
+        if selection_changed {
+            self.stash_diff_reset = true;
+            self.stash_detail_requested = None;
+            self.stash_tree = None;
+            self.stash_items_cache = None;
+            self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        }
+        // a changed list means a fresh summary pass for the new entries
+        self.stash_summaries_for = None;
+    }
+
+    /// The user picked another stash row: the file selection and tree folds
+    /// belong to the old entry, so they reset with it.
+    fn select_stash(&mut self, hash: String, index: usize, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if sheet.selected.as_deref() == Some(hash.as_str()) {
+            return;
+        }
+        sheet.selected = Some(hash);
+        sheet.selected_index = index;
+        sheet.file = 0;
+        sheet.folded.clear();
+        sheet.drop_armed = None;
+        self.stash_diff_reset = true;
+        self.stash_detail_requested = None;
+        self.stash_tree = None;
+        self.stash_items_cache = None;
+        self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// The user picked another file of the selected stash; the shared diff
+    /// pane drops the old find term and scroll before it draws the new patch.
+    fn select_stash_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if sheet.file == index {
+            return;
+        }
+        sheet.file = index;
+        self.stash_diff_reset = true;
+        cx.notify();
+    }
+
+    fn request_stash_details(&mut self, hash: &str, cx: &mut Context<Self>) {
+        if self.stash_detail_requested.as_deref() == Some(hash) {
+            return;
+        }
+        let Some(folder) = self.store.read(cx).selected_repo.clone() else {
+            return;
+        };
+        self.stash_detail_requested = Some(hash.to_string());
+        let _ = self
+            .store
+            .read(cx)
+            .net
+            .send_blocking(NetCommand::GetStashDetails {
+                folder: std::path::PathBuf::from(folder),
+                hash: hash.to_string(),
+            });
+    }
+
+    /// Sends the rail summaries, the selected detail and its selected file's
+    /// patch exactly once per list/file, and never from a render loop.
+    fn ensure_stash_requests(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.store.read(cx).selected_repo.clone() else {
+            return;
+        };
+        let (generation, missing_summaries, selected, file_index) = {
+            let store = self.store.read(cx);
+            let Some(sheet) = self.stash_sheet.as_ref() else {
+                return;
+            };
+            let missing: Vec<String> = if self.stash_summaries_for == Some(store.stashes_generation)
+            {
+                Vec::new()
+            } else {
+                store
+                    .stashes
+                    .iter()
+                    .filter(|entry| !store.stash_summaries.contains_key(&entry.hash))
+                    .map(|entry| entry.hash.clone())
+                    .collect()
+            };
+            (
+                store.stashes_generation,
+                missing,
+                sheet.selected.clone(),
+                sheet.file,
+            )
+        };
+        if self.stash_summaries_for != Some(generation) {
+            self.stash_summaries_for = Some(generation);
+            if !missing_summaries.is_empty() {
+                let _ = self
+                    .store
+                    .read(cx)
+                    .net
+                    .send_blocking(NetCommand::GetStashSummaries {
+                        folder: std::path::PathBuf::from(&folder),
+                        hashes: missing_summaries,
+                    });
+            }
+        }
+        let Some(selected) = selected else {
+            return;
+        };
+        let details_ready =
+            self.store.read(cx).stash_details_for.as_deref() == Some(selected.as_str());
+        if !details_ready {
+            self.request_stash_details(&selected, cx);
+            return;
+        }
+        let (hash, path) = {
+            let store = self.store.read(cx);
+            let Some(details) = store.stash_details.as_ref() else {
+                return;
+            };
+            if details.hash != selected || details.files.is_empty() {
+                return;
+            }
+            let index = file_index.min(details.files.len() - 1);
+            (details.hash.clone(), details.files[index].path.clone())
+        };
+        let key = format!("{hash}|{path}");
+        if self.stash_patches.contains_key(&key) || !self.stash_requests.insert(key) {
+            return;
+        }
+        let _ = self
+            .store
+            .read(cx)
+            .net
+            .send_blocking(NetCommand::GetStashFilePatch {
+                folder: std::path::PathBuf::from(folder),
+                hash,
+                path,
+            });
+    }
+
+    /// Drains the patches the net thread finished; the request key retires
+    /// with the answer so a failed/empty patch still becomes "No textual
+    /// changes" instead of spinning forever.
+    fn drain_stash_patches(&mut self, cx: &mut Context<Self>) {
+        let patches = self
+            .store
+            .update(cx, |store, _| std::mem::take(&mut store.stash_file_patches));
+        for (key, patch) in patches {
+            self.stash_requests.remove(&key);
+            self.stash_patches
+                .insert(key, StoredPatch::new(patch.replace('\r', "")));
+        }
+    }
+
+    /// Drops the working tree's find term and both diff scroll offsets before
+    /// the sheet's pane draws a different stash or file in its place.
+    fn reset_stash_diff_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find_open = false;
+        self.diff_find_query.clear();
+        *self.diff_find_matches.borrow_mut() = None;
+        *self.diff_find_cache.borrow_mut() = None;
+        self.diff_find_cursor.set(0);
+        self.diff_find_reveal.set(false);
+        self.diff_find
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        for handle in [
+            &self.diff_scroll.unified,
+            &self.diff_scroll.left,
+            &self.diff_scroll.right,
+            &self.diff_scroll.vertical,
+        ] {
+            handle.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        let _ = self.diff_scroll.scroll_wrapped_to(0);
+    }
+
+    /// The selected stash's file tree, built once per OID.
+    fn stash_file_tree(
+        &mut self,
+        details: &warp_station_core::model::GitStashDetails,
+    ) -> Arc<file_tree::Tree> {
+        if let Some((hash, tree)) = &self.stash_tree
+            && *hash == details.hash
+        {
+            return tree.clone();
+        }
+        let tree = Arc::new(file_tree::Tree::build(
+            details.files.iter().map(|file| file.path.as_str()),
+        ));
+        self.stash_tree = Some((details.hash.clone(), tree.clone()));
+        if let Some(sheet) = self.stash_sheet.as_mut() {
+            sheet.folded.clear();
+        }
+        self.stash_items_cache = None;
+        self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        tree
+    }
+
+    /// The selected stash's visible file rows: its tree with the sheet's folds
+    /// when `files.tree_view` is on, or the flat list when it is off.
+    fn stash_file_items(
+        &mut self,
+        details: &warp_station_core::model::GitStashDetails,
+    ) -> Rc<Vec<RailItem>> {
+        if let Some((hash, tree_view, revision, items)) = &self.stash_items_cache
+            && *hash == details.hash
+            && *tree_view == self.tree_view
+            && *revision == self.stash_file_revision
+        {
+            return items.clone();
+        }
+        let tree = self.stash_file_tree(details);
+        let folded = self
+            .stash_sheet
+            .as_ref()
+            .map(|sheet| sheet.folded.clone())
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(details.files.len() + 8);
+        if self.tree_view {
+            for row in tree.rows(&folded) {
+                items.push(match row {
+                    file_tree::Row::Folder {
+                        path,
+                        label,
+                        count,
+                        depth,
+                        ..
+                    } => RailItem::Folder(FolderItem {
+                        path: path.into(),
+                        label: label.into(),
+                        count,
+                        depth,
+                    }),
+                    file_tree::Row::File { index, depth, .. } => RailItem::File { index, depth },
+                });
+            }
+        } else {
+            items.extend((0..details.files.len()).map(|index| RailItem::File { index, depth: 0 }));
+        }
+        let items = Rc::new(items);
+        self.stash_items_cache = Some((
+            details.hash.clone(),
+            self.tree_view,
+            self.stash_file_revision,
+            items.clone(),
+        ));
+        items
+    }
+
+    fn toggle_stash_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if !sheet.folded.remove(path) {
+            sheet.folded.insert(path.to_string());
+        }
+        self.stash_file_revision = self.stash_file_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Opens the inline composer above the rail/detail. The message box is
+    /// emptied for the new attempt and takes the keyboard; the untracked
+    /// switch starts on, the prototype's default.
+    fn open_stash_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        sheet.composer_open = true;
+        sheet.include_untracked = true;
+        sheet.drop_armed = None;
+        self.stash_message
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        let focus = self.stash_message.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_stash_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if !sheet.composer_open {
+            return;
+        }
+        sheet.composer_open = false;
+        self.stash_restore_sheet_focus = true;
+        cx.notify();
+    }
+
+    fn toggle_stash_untracked(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if !sheet.composer_open {
+            return;
+        }
+        sheet.include_untracked = !sheet.include_untracked;
+        cx.notify();
+    }
+
+    /// Enter from the field and the composer's primary button both land here.
+    /// Nothing is sent for a clean tree or while a git job holds the repo;
+    /// otherwise the push is dispatched and the next reload picks the newest
+    /// entry. The window-only field/focus cleanup waits for the next draw.
+    fn submit_stash_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_ref() else {
+            return;
+        };
+        if !sheet.composer_open {
+            return;
+        }
+        let include_untracked = sheet.include_untracked;
+        let (included, busy, newest_before) = {
+            let store = self.store.read(cx);
+            let (total, untracked) = stash_change_counts(store.changes());
+            let included = if include_untracked {
+                total
+            } else {
+                total.saturating_sub(untracked)
+            };
+            (
+                included,
+                store.git_busy(),
+                store.stashes.first().map(|entry| entry.hash.clone()),
+            )
+        };
+        if included == 0 || busy {
+            return;
+        }
+        let message = self.stash_message.read(cx).value().trim().to_string();
+        if let Some(sheet) = self.stash_sheet.as_mut() {
+            sheet.composer_open = false;
+            sheet.drop_armed = None;
+        }
+        self.stash_message_clear = true;
+        self.stash_restore_sheet_focus = true;
+        self.stash_select_newest = true;
+        self.stash_newest_before_push = newest_before;
+        self.store.update(cx, |store, cx| {
+            store.run_git(
+                GitAction::StashPush {
+                    message,
+                    include_untracked,
+                },
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
+    fn arm_stash_drop(&mut self, hash: &str, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        sheet.drop_armed = Some(hash.to_string());
+        cx.notify();
+    }
+
+    fn clear_stash_drop_armed(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if sheet.drop_armed.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Drop's first press arms it; the second press sends the verb. The arm
+    /// belongs to one stash id and goes away with the sheet, a selection or a
+    /// list reload.
+    fn handle_stash_drop(&mut self, hash: String, cx: &mut Context<Self>) {
+        let armed = self
+            .stash_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.drop_armed.as_deref())
+            == Some(hash.as_str());
+        if !armed {
+            self.arm_stash_drop(&hash, cx);
+            return;
+        }
+        self.clear_stash_drop_armed(cx);
+        self.run_stash_verb(hash, StashVerb::Drop, cx);
+    }
+
+    /// Resolve the live `stash@{n}` from the OID at the click, not at the draw
+    /// that rendered the button: a terminal or another verb may have shifted
+    /// the reflog since. An id that left the list sends no verb; it reports the
+    /// stale row and asks for a fresh list.
+    fn run_stash_verb(&mut self, hash: String, verb: StashVerb, cx: &mut Context<Self>) {
+        let reference = self
+            .store
+            .read(cx)
+            .stashes
+            .iter()
+            .find(|entry| entry.hash == hash)
+            .map(|entry| entry.reference.clone());
+        let Some(reference) = reference else {
+            let folder = self.store.read(cx).selected_repo.clone();
+            self.store.update(cx, |store, cx| {
+                store.notify_error("That stash is no longer on the list.");
+                if let Some(folder) = folder {
+                    let _ = store.net.send_blocking(NetCommand::LoadChanges {
+                        folder: std::path::PathBuf::from(folder),
+                    });
+                }
+                cx.notify();
+            });
+            return;
+        };
+        let action = match verb {
+            StashVerb::Restore => GitAction::StashPop { hash, reference },
+            StashVerb::Apply => GitAction::StashApply { hash, reference },
+            StashVerb::Drop => GitAction::StashDrop { hash, reference },
+        };
+        self.clear_stash_drop_armed(cx);
+        self.store.update(cx, |store, cx| store.run_git(action, cx));
     }
 
     /// Closes the branch picker from an outside click or Escape. Returns
@@ -1531,6 +2245,12 @@ impl ChangesView {
 impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         self.sync_repo_reset(window, cx);
+        self.sync_stash_sheet(cx);
+        // the shared diff's find/scroll belongs to one pane: a sheet selection
+        // and its close both ask for this reset, even while the sheet is gone
+        if std::mem::take(&mut self.stash_diff_reset) {
+            self.reset_stash_diff_state(window, cx);
+        }
         // the stopped operation's session feeds both the conflict banner and
         // the merge editor; loading it here keeps them on one answer
         self.store
@@ -1545,6 +2265,9 @@ impl Render for ChangesView {
         // the History tab and the Changes tab are this one view
         let want_history =
             self.store.read(cx).active_detail_tab() == crate::store::WorkspaceTab::History;
+        if want_history && self.stash_sheet.is_some() {
+            self.stash_sheet = None;
+        }
         if want_history != self.history_open {
             // the commit card (and its overflow) belongs to the Changes body
             self.commit_options = None;
@@ -1667,18 +2390,9 @@ impl Render for ChangesView {
                 self.request_change_patch(&path, staged, cx);
             }
         }
-        // the branch above caches the groups every frame; a missing cache can
-        // only mean there is nothing to list, which is the clean state's job
-        let Some(file_groups) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .child(clean_state(&self.store, cx));
-        };
-        let groups = &file_groups.groups;
-        self.ensure_file_selected(groups, cx);
+        // the drilled commit's selected file and patch load independent of the
+        // working-tree groups; the History return below must happen after this
+        // so its rail still selects/loads the file it shows
         self.ensure_commit_file_selected(cx);
         if self.history_open {
             self.pane_nav.register(&self.history_focus);
@@ -1695,13 +2409,51 @@ impl Render for ChangesView {
                         .child(self.render_history(window, cx)),
                 )
                 // the row card paints over the list and the drill-down
-                .children(self.render_commit_menu(cx));
+                .children(self.render_commit_menu(cx))
+                .into_any_element();
         }
 
         let toolbar = self.render_toolbar(busy, cx);
         let popup = self
             .branch_picker
             .update(cx, |picker, cx| picker.overlay_popup(window, cx));
+        // the branch popup hangs off the toolbar's own bottom edge: the
+        // toolbar no longer shifts the panel away from its trigger, and the
+        // slot gives back the picker's own 8px inset so the panel is exactly
+        // as wide as the selector
+        let toolbar_and_popup =
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(toolbar)
+                .children(popup.map(|popup| {
+                    gpui::deferred(
+                        div()
+                            .absolute()
+                            .top(px(TOOLBAR_H))
+                            .left(px(0.))
+                            .w(px(BRANCH_W + 2. * PICKER_PANEL_INSET))
+                            .child(popup),
+                    )
+                }));
+        // the branch above caches the groups every frame; a missing cache can
+        // only mean there is nothing to list, which is the clean state's job.
+        // The toolbar (and with it the Stash entry) is already up: a fresh
+        // workspace has no snapshot yet, but the sheet is still reachable.
+        let Some(file_groups) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
+            return div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(toolbar_and_popup)
+                .child(clean_state(&self.store, cx))
+                .children(self.render_stash_sheet(window, cx))
+                .into_any_element();
+        };
+        let groups = &file_groups.groups;
+        self.ensure_file_selected(groups, cx);
         // A clean tree is not a file table with nothing in it: it is one
         // statement, so it takes the body and the commit box steps aside
         // until there is something to commit (the design's empty state). A
@@ -1722,10 +2474,14 @@ impl Render for ChangesView {
             // are `←`/`→` stops, top to bottom
             let merge_rows = self.merge_rows(cx);
             let merge_stopped = self.merge_stopped(cx);
-            if merge_stopped {
-                self.pane_nav.register(&self.merge_focus);
+            // the sheet is the only surface owning the keyboard while it is up:
+            // the lists underneath are covered and must not become pane stops
+            if self.stash_sheet.is_none() {
+                if merge_stopped {
+                    self.pane_nav.register(&self.merge_focus);
+                }
+                self.pane_nav.register(&self.file_focus);
             }
-            self.pane_nav.register(&self.file_focus);
             let file_list = self.render_file_list(&file_groups, cx);
             // The list owns the row keys only while its handle holds the
             // focus; its head says so with the label's ink and its rule.
@@ -1802,43 +2558,41 @@ impl Render for ChangesView {
             )
             .into_any_element()
         };
-        // the branch popup hangs off the toolbar's own bottom edge: the
-        // toolbar no longer shifts the panel away from its trigger, and the
-        // slot gives back the picker's own 8px inset so the panel is exactly
-        // as wide as the selector
-        let toolbar_and_popup =
-            div()
-                .relative()
-                .flex_shrink_0()
-                .child(toolbar)
-                .children(popup.map(|popup| {
-                    gpui::deferred(
-                        div()
-                            .absolute()
-                            .top(px(TOOLBAR_H))
-                            .left(px(0.))
-                            .w(px(BRANCH_W + 2. * PICKER_PANEL_INSET))
-                            .child(popup),
-                    )
-                }));
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .min_h_0()
             .child(toolbar_and_popup)
-            .children(self.render_stash_band(cx))
             .child(body)
             // the row menus paint last: they are the tab's topmost layer
             // while they are up
             .children(self.render_branch_menu(cx))
             .children(self.render_commit_options(cx))
+            // the sheet is above every row menu and owns the scrim
+            .children(self.render_stash_sheet(window, cx))
+            .into_any_element()
     }
 }
 
 impl ChangesView {
     /// The selected file's diff.
     fn render_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // the sheet owns the shared diff pane while it is open; the working
+        // tree's body is under the scrim and must not parse or claim find state
+        if self.stash_sheet.is_some() {
+            return div()
+                .id("changes-diff")
+                .debug_selector(|| "changes-diff".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(theme::well())
+                .into_any_element();
+        }
         let Some(key) = self.selected_file.clone() else {
             return div()
                 .id("changes-diff")
@@ -1864,6 +2618,7 @@ impl ChangesView {
             patch,
             Some(&key),
             editor_path,
+            true,
             window,
             cx,
         )
@@ -1962,6 +2717,7 @@ impl ChangesView {
         patch: Option<&StoredPatch>,
         row: Option<&(String, bool)>,
         editor_path: Option<String>,
+        merge_allowed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1972,7 +2728,9 @@ impl ChangesView {
             .settings_with(|settings| settings.general.show_tooltips);
         // a conflicted path has no index-vs-worktree patch, so the frame's
         // "No textual changes" would be a dead end: offer the editor instead
-        let merge_file = self.store.read(cx).merge_file_for(path).cloned();
+        let merge_file = merge_allowed
+            .then(|| self.store.read(cx).merge_file_for(path).cloned())
+            .flatten();
         // an empty patch is a state, not a one-row diff: a binary file or a
         // mode-only change has nothing textual to draw
         let has_patch =
@@ -2758,6 +3516,9 @@ impl ChangesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.stash_sheet.is_some() {
+            return false;
+        }
         if self.history_open {
             return false;
         }
@@ -2880,6 +3641,9 @@ impl ChangesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.stash_sheet.is_some() {
+            return false;
+        }
         // the filter owns the keys while it holds them: Escape takes the term
         // away and hands them back, Enter only hands them back (the term is
         // the one the person just narrowed the list with)
@@ -4350,6 +5114,7 @@ impl ChangesView {
                     patch,
                     Some(&row_key),
                     None,
+                    true,
                     window,
                     cx,
                 )
@@ -4982,6 +5747,8 @@ impl ChangesView {
     /// verbs. Pull and Push carry what they would move; a branch with no
     /// upstream publishes instead of pushing.
     fn render_toolbar(&mut self, busy: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let stash_count = self.store.read(cx).stashes.len();
+        let this = cx.entity();
         let store = self.store.read(cx);
         let entry = store.selected_entry();
         let branch = entry.and_then(|e| e.git_branch_name.clone());
@@ -5007,66 +5774,20 @@ impl ChangesView {
             } else {
                 label
             };
-            div()
-                .id(SharedString::from(format!("rail-{label}")))
-                .debug_selector(move || format!("rail-{label}"))
-                .a11y_button(word)
-                .tooltip(crate::ui::tooltip_text(word))
-                .flex_shrink_0()
-                .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
-                .px_3()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme::line_strong())
-                .bg(theme::panel())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_size(px(theme::font_control()))
-                .font_weight(FontWeight::MEDIUM)
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .text_color(theme::text())
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            store.update(cx, |s, cx| s.run_git(git.clone(), cx));
-                        })
-                })
-                // the running button stays at full strength
-                .when(!enabled && !running, |d| {
-                    d.opacity(0.45).text_color(theme::text_dim())
-                })
-                .when(running, |d| d.text_color(theme::text()))
-                .when(landed, |d| d.text_color(theme::SUCCESS_BRIGHT))
-                .child(if running {
-                    status_spinner(
-                        SharedString::from(format!("rail-spinner-{label}")),
-                        "icons/icon-spinner.svg",
-                        px(theme::icon_small()),
-                        theme::text_dim(),
-                    )
-                } else if landed {
-                    icon(
-                        "icons/icon-check.svg",
-                        px(theme::icon_small()),
-                        theme::SUCCESS_BRIGHT,
-                    )
-                    .into_any_element()
-                } else {
-                    icon(icon_path, px(theme::icon_small()), theme::text_dim()).into_any_element()
-                })
-                .child(word)
-                .when_some(badge.filter(|_| enabled), |row, (count, color)| {
-                    let selector = format!("rail-badge-{label}");
-                    row.child(
-                        div()
-                            .debug_selector(move || selector.clone())
-                            .text_color(color)
-                            .child(format!("{count}")),
-                    )
-                })
+            toolbar_verb_button(
+                icon_path,
+                label,
+                word,
+                word,
+                enabled,
+                badge,
+                running,
+                landed,
+                move |_, _, cx| {
+                    cx.stop_propagation();
+                    store.update(cx, |s, cx| s.run_git(git.clone(), cx));
+                },
+            )
         };
 
         // Only the verbs that can do something right now: a pull with nothing
@@ -5147,22 +5868,28 @@ impl ChangesView {
                 GitAction::Sync,
             ));
         }
-        // Stash: the one verb the merge-conflict toast already points a person
-        // at, so it belongs beside Fetch/Pull/Push instead of only in a
-        // terminal. Parked entries live in their own band under the toolbar,
-        // which is why this button only has to park.
-        let dirty = store.changes().is_some_and(|snapshot| {
-            !snapshot.staged_files.is_empty() || !snapshot.unstaged_files.is_empty()
-        });
-        if visible("stash", dirty) {
-            bar = bar.child(action(
-                "icons/icon-package.svg",
-                "Stash",
-                !busy,
-                None,
-                GitAction::StashPush(String::new()),
-            ));
-        }
+        // Stash is an entry point, not a verb: it is always present and opens
+        // the sheet. The count is the same parked-changes colour the Changes
+        // head uses; zero parks nothing to show.
+        let stash_aria = if stash_count == 0 {
+            "Stash — no parked changes. View and create stashes.".to_string()
+        } else {
+            format!("Stash — {stash_count} parked. View and create stashes.")
+        };
+        bar = bar.child(toolbar_verb_button(
+            "icons/icon-package.svg",
+            "Stash",
+            "Stash",
+            stash_aria,
+            true,
+            (stash_count > 0).then_some((stash_count as u32, theme::CHANGES)),
+            false,
+            false,
+            move |_, window, cx| {
+                cx.stop_propagation();
+                this.update(cx, |view, cx| view.open_stash_sheet(window, cx));
+            },
+        ));
         // the pushed branch's next step: the form, or the pull request that
         // already has this head. It is state, so it survives a restart and a
         // repo switch; the Workflow setting only decides whether it also opens
@@ -5182,69 +5909,143 @@ impl ChangesView {
         bar.into_any_element()
     }
 
-    /// The parked changes under the toolbar: one row per stash entry, newest
-    /// first, each with Restore (pop) and Drop. The band owns no scrolling
-    /// machinery of its own — a repository rarely holds more than a handful —
-    /// and it disappears entirely when nothing is parked, so the tab pays no
-    /// height for a feature nobody is using.
-    fn render_stash_band(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let stashes = self.store.read(cx).stashes.clone();
-        if stashes.is_empty() {
-            return None;
+    /// The Stash sheet: a scrim over the Changes body and a right-anchored
+    /// panel with the parked entries' rail and the selected entry's detail.
+    fn render_stash_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.stash_sheet.as_ref()?;
+        if std::mem::take(&mut self.stash_message_clear) {
+            self.stash_message
+                .update(cx, |field, cx| field.set_value("", window, cx));
         }
-        let busy = self.store.read(cx).git_busy();
-        let mut band = div()
-            .id("stash-band")
-            .debug_selector(|| "stash-band".into())
-            .flex_shrink_0()
+        if std::mem::take(&mut self.stash_restore_sheet_focus) {
+            window.focus(&self.stash_focus, cx);
+        }
+        self.drain_stash_patches(cx);
+        self.ensure_stash_requests(cx);
+        let (count, repo_name, stashes) = {
+            let store = self.store.read(cx);
+            (
+                store.stashes.len(),
+                store
+                    .selected_entry()
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_default(),
+                store.stashes.clone(),
+            )
+        };
+        let parked = if count == 1 {
+            "1 parked change".to_string()
+        } else {
+            format!("{count} parked changes")
+        };
+        let subtitle = if repo_name.is_empty() {
+            parked
+        } else {
+            format!("{parked} in {repo_name}")
+        };
+        let scrim = div()
+            .id("stash-scrim")
+            .debug_selector(|| "stash-scrim".to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme::SCRIM)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_stash_sheet(cx);
+                    cx.stop_propagation();
+                }),
+            );
+        let selected = self
+            .stash_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.selected.clone());
+        let selected_file = self.stash_sheet.as_ref().map_or(0, |sheet| sheet.file);
+        let selected_entry = selected
+            .as_ref()
+            .and_then(|hash| stashes.iter().find(|entry| &entry.hash == hash).cloned());
+        let this = cx.entity();
+        let rail = self.render_stash_rail(&stashes, selected.as_deref(), cx);
+        let detail = match selected_entry {
+            Some(entry) => self.render_stash_detail(&entry, selected_file, window, cx),
+            None => stash_empty_state(
+                "No stashes",
+                "Changes you park with New stash will appear here.",
+            ),
+        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(rail)
+            .child(detail);
+        let composer = self
+            .stash_sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.composer_open)
+            .then(|| self.render_stash_composer(window, cx));
+        let sheet = div()
+            .id("stash-sheet")
+            .debug_selector(|| "stash-sheet".to_string())
+            .role(gpui::Role::Dialog)
+            .aria_label("Stashes")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(820.))
+            .max_w(relative(1.))
+            .occlude()
+            .track_focus(&self.stash_focus)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_stash_overlay(cx);
+                    if this.stash_sheet.is_some() {
+                        window.focus(&this.stash_focus, cx);
+                    } else {
+                        window.focus(&this.file_focus, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
-            .border_b_1()
-            .border_color(theme::hairline())
-            .bg(theme::surface());
-        band = band.child(
-            div()
-                .px_3()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(px(theme::font_micro()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_muted())
-                .child(if stashes.len() == 1 {
-                    "1 parked change".to_string()
-                } else {
-                    format!("{} parked changes", stashes.len())
-                }),
-        );
-        for entry in &stashes {
-            let reference = entry.reference.clone();
-            let message = entry.message.clone();
-            let pop_store = self.store.clone();
-            let drop_store = self.store.clone();
-            let pop_ref = reference.clone();
-            let drop_ref = reference.clone();
-            band = band.child(
+            .bg(theme::surface())
+            .border_l_1()
+            .border_color(theme::line_strong())
+            .shadow_lg()
+            .child(
                 div()
-                    .id(SharedString::from(format!("stash-row-{}", entry.index)))
-                    .debug_selector({
-                        let index = entry.index;
-                        move || format!("stash-row-{index}")
-                    })
-                    .h(px(30.))
-                    .px_3()
+                    .flex_shrink_0()
+                    .h(px(54.))
+                    .px_4()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .border_t_1()
+                    .border_b_1()
                     .border_color(theme::hairline())
                     .child(icon(
                         "icons/icon-package.svg",
-                        px(theme::icon_tiny()),
-                        theme::text_faint(),
+                        px(theme::icon_small()),
+                        theme::text_muted(),
                     ))
+                    .child(
+                        div()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Stashes"),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -5252,46 +6053,933 @@ impl ChangesView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_faint())
+                            .child(subtitle),
+                    )
+                    .child(div().flex_1())
+                    .child(crate::ui::neutral_button("stash-new", "New stash", true, {
+                        let this = this.clone();
+                        move |_, window, cx| {
+                            this.update(cx, |view, cx| view.open_stash_composer(window, cx));
+                        }
+                    }))
+                    .child(
+                        icon_button("stash-close", "Close stashes")
+                            .debug_selector(|| "stash-close".to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_stash_sheet(cx);
+                            }))
+                            .child(icon(
+                                "icons/icon-close.svg",
+                                px(theme::icon_small()),
+                                theme::text_muted(),
+                            )),
+                    ),
+            )
+            .children(composer)
+            .child(body);
+        Some(
+            div()
+                .id("stash-layer")
+                .absolute()
+                .inset_0()
+                .child(scrim)
+                .child(sheet)
+                .into_any_element(),
+        )
+    }
+
+    /// The New stash composer above the rail/detail: an optional message, the
+    /// untracked switch when untracked files exist, and the unique-file count
+    /// that drives the primary verb's label and enabled state.
+    fn render_stash_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (include_untracked, composer_open) = self
+            .stash_sheet
+            .as_ref()
+            .map(|sheet| (sheet.include_untracked, sheet.composer_open))
+            .unwrap_or((true, false));
+        if !composer_open {
+            return div().into_any_element();
+        }
+        let (loaded, changes, busy, branch) = {
+            let store = self.store.read(cx);
+            (
+                store.changes_loaded_for.is_some(),
+                store.changes().cloned(),
+                store.git_busy(),
+                store
+                    .selected_entry()
+                    .and_then(|entry| entry.git_branch_name.clone())
+                    .unwrap_or_else(|| "(detached)".into()),
+            )
+        };
+        let (total, untracked) = stash_change_counts(changes.as_ref());
+        let tracked = total.saturating_sub(untracked);
+        let included = if include_untracked { total } else { tracked };
+        let hint = if !loaded {
+            "Waiting for the working tree…".to_string()
+        } else if total == 0 {
+            "Working tree is clean — nothing to stash.".to_string()
+        } else if included == 0 {
+            "Only untracked files — include them to stash.".to_string()
+        } else if !include_untracked && untracked > 0 {
+            format!(
+                "{included} of {total} changed files will be stashed · {untracked} untracked will stay in the working tree"
+            )
+        } else {
+            let mut hint = format!(
+                "{} on {} · {} modified",
+                if total == 1 {
+                    "1 changed file".to_string()
+                } else {
+                    format!("{total} changed files")
+                },
+                branch,
+                tracked
+            );
+            if untracked > 0 {
+                hint.push_str(&format!(", {untracked} untracked"));
+            }
+            hint
+        };
+        let this = cx.entity();
+        let message_field = warpui_kit_core::field::custom(
+            "stash-message-field",
+            &self.stash_message,
+            window,
+            cx,
+            |input| input,
+        );
+        let toggle = (untracked > 0).then(|| {
+            let this = this.clone();
+            let label = format!("Include untracked ({untracked})");
+            div()
+                .id("stash-untracked")
+                .debug_selector(|| "stash-untracked".to_string())
+                .a11y_toggle(label.clone(), include_untracked)
+                .test_support()
+                .cursor_pointer()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                .px_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::line_strong())
+                .bg(theme::surface())
+                .hover(|s| s.bg(theme::raised()))
+                .on_click(move |_, _, cx| {
+                    this.update(cx, |view, cx| view.toggle_stash_untracked(cx));
+                })
+                .child(
+                    div()
+                        .w(px(26.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px(px(2.))
+                        .rounded(px(7.))
+                        .bg(if include_untracked {
+                            theme::accent()
+                        } else {
+                            theme::border_light()
+                        })
+                        .when(include_untracked, |track| track.justify_end())
+                        .when(!include_untracked, |track| track.justify_start())
+                        .child(div().size(px(10.)).rounded(px(5.)).bg(theme::surface())),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_muted())
+                        .child(label),
+                )
+        });
+        let submit_label = if included == 0 {
+            "Nothing to stash".to_string()
+        } else if included == 1 {
+            "Stash 1 change".to_string()
+        } else {
+            format!("Stash {included} changes")
+        };
+        let can_submit = included > 0 && !busy;
+        div()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .max_w(px(420.))
+                            .child(message_field),
+                    )
+                    .children(toggle)
+                    .child(div().flex_1())
+                    .child(crate::ui::neutral_button("stash-cancel", "Cancel", true, {
+                        let this = this.clone();
+                        move |_, window, cx| {
+                            this.update(cx, |view, cx| {
+                                view.close_stash_composer(cx);
+                                window.focus(&view.stash_focus, cx);
+                            });
+                        }
+                    }))
+                    .child(crate::ui::primary_button(
+                        "stash-submit",
+                        submit_label,
+                        can_submit,
+                        {
+                            let this = this.clone();
+                            move |_, _, cx| {
+                                this.update(cx, |view, cx| view.submit_stash_composer(cx));
+                            }
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id("stash-composer-hint")
+                    .debug_selector(|| "stash-composer-hint".to_string())
+                    .role(gpui::Role::Label)
+                    .aria_label(hint.clone())
+                    .test_support()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_faint())
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    /// The sheet's left rail: a compact head and one fixed-height row per
+    /// stash, newest first. Rows read their summary from the store, so a
+    /// summary landing repaints the row without rebuilding the list.
+    fn render_stash_rail(
+        &mut self,
+        stashes: &[StashEntry],
+        selected: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let rail_head = div()
+            .flex_shrink_0()
+            .h(px(34.))
+            .px(px(14.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .text_size(px(theme::font_micro()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_faint())
+            .child("Newest first")
+            .child(div().flex_1())
+            .child(format!("{} parked", stashes.len()));
+        let body: gpui::AnyElement = if stashes.is_empty() {
+            stash_empty_state(
+                "No stashes",
+                "Changes you park with New stash will appear here.",
+            )
+        } else {
+            let entries = stashes.to_vec();
+            let selected = selected.map(|hash| hash.to_string());
+            uniform_list(
+                SharedString::from("stash-rail"),
+                entries.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|index| {
+                            let entry = &entries[index];
+                            let selected = selected.as_deref() == Some(entry.hash.as_str());
+                            this.render_stash_rail_row(entry, index, selected, cx)
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.stash_rail_scroll)
+            .debug_selector(|| "stash-rail".to_string())
+            .into_any_element()
+        };
+        div()
+            .w(px(STASH_RAIL_W))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .border_r_1()
+            .border_color(theme::hairline())
+            .child(rail_head)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// One rail row: message, branch and age, then summary and the reflog
+    /// name. The OID, not the visible reference, is what the click selects.
+    fn render_stash_rail_row(
+        &mut self,
+        entry: &StashEntry,
+        list_index: usize,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let summary = self
+            .store
+            .read(cx)
+            .stash_summaries
+            .get(&entry.hash)
+            .cloned();
+        let branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
+        let when = warp_station_core::rel_time::format(entry.when);
+        let selector = format!("stash-row-{}", entry.hash);
+        let click_hash = entry.hash.clone();
+        let mut stats = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::font_micro()))
+            .text_color(theme::text_faint());
+        if let Some(summary) = summary {
+            stats = stats.child(format!(
+                "{} {}",
+                summary.files,
+                if summary.files == 1 { "file" } else { "files" }
+            ));
+            if let Some((additions, deletions)) = summary.line_counts() {
+                stats = stats
+                    .child(
+                        div()
+                            .text_color(theme::SUCCESS_BRIGHT)
+                            .child(format!("+{additions}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::DANGER)
+                            .child(format!("−{deletions}")),
+                    );
+            }
+        }
+        stats = stats.child(
+            div()
+                .ml_auto()
+                .font_family(SharedString::from(theme::code_font()))
+                .child(entry.reference.clone()),
+        );
+        div()
+            .id(SharedString::from(format!("stash-row-id-{list_index}")))
+            .debug_selector(move || selector.clone())
+            .a11y_button(format!("Select stash: {}", entry.message))
+            .aria_selected(selected)
+            .cursor_pointer()
+            .w_full()
+            .h(px(STASH_RAIL_ROW_H))
+            .flex()
+            .flex_row()
+            .when(selected, |row| row.bg(theme::raised()))
+            .when(!selected, |row| row.hover(|s| s.bg(theme::panel())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_stash(click_hash.clone(), list_index, cx);
+                window.focus(&this.stash_focus, cx);
+            }))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .when(selected, |bar| bar.bg(theme::accent()))
+                    .when(!selected, |bar| bar.bg(theme::surface())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(10.))
+                    .pr(px(9.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child(message),
+                            .child(entry.message.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_faint())
+                            .child(icon(
+                                "icons/icon-source-branch.svg",
+                                px(theme::icon_tiny()),
+                                theme::text_faint(),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(SharedString::from(theme::code_font()))
+                                    .child(branch),
+                            )
+                            .child(div().flex_shrink_0().child("·"))
+                            .child(div().flex_shrink_0().child(when)),
+                    )
+                    .child(stats),
+            )
+            .into_any_element()
+    }
+
+    /// The selected stash's right side: its head over the file band and the
+    /// selected file's diff. The detail is keyed by the stash OID; a response
+    /// for another id is ignored through the store's `stash_details_for`.
+    fn render_stash_detail(
+        &mut self,
+        entry: &StashEntry,
+        file_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let hash = entry.hash.clone();
+        let this = cx.entity();
+        let drop_armed = self
+            .stash_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.drop_armed.as_deref())
+            == Some(hash.as_str());
+        let composer_open = self
+            .stash_sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.composer_open);
+        let (details_ready, details, summary, busy) = {
+            let store = self.store.read(cx);
+            (
+                store.stash_details_for.as_deref() == Some(hash.as_str()),
+                store
+                    .stash_details
+                    .clone()
+                    .filter(|details| details.hash == hash),
+                store.stash_summaries.get(&hash).cloned(),
+                store.git_busy(),
+            )
+        };
+        let (file_count, line_counts) = match details.as_ref() {
+            Some(details) => (Some(details.files.len()), details.line_counts()),
+            None => (
+                summary.as_ref().map(|summary| summary.files),
+                summary.as_ref().and_then(|summary| summary.line_counts()),
+            ),
+        };
+        let branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
+        let when = warp_station_core::rel_time::format(entry.when);
+        let separator = || div().text_color(theme::text_faint()).child("·");
+        let mut facts = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::font_meta()))
+            .text_color(theme::text_muted())
+            .child(icon(
+                "icons/icon-source-branch.svg",
+                px(theme::icon_tiny()),
+                theme::text_faint(),
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(SharedString::from(theme::code_font()))
+                    .child(branch),
+            )
+            .child(separator())
+            .child(div().flex_shrink_0().child(when));
+        if let Some(file_count) = file_count {
+            facts = facts.child(separator()).child(format!(
+                "{} {}",
+                file_count,
+                if file_count == 1 { "file" } else { "files" }
+            ));
+        }
+        if let Some((additions, deletions)) = line_counts {
+            facts = facts.child(separator()).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .font_family(SharedString::from(theme::code_font()))
+                    .child(
+                        div()
+                            .text_color(theme::SUCCESS_BRIGHT)
+                            .child(format!("+{additions}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::DANGER)
+                            .child(format!("−{deletions}")),
+                    ),
+            );
+        }
+        let enabled = !busy;
+        let restore_click = {
+            let this = this.clone();
+            let hash = hash.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                this.update(cx, |view, cx| {
+                    view.run_stash_verb(hash.clone(), StashVerb::Restore, cx)
+                });
+            }
+        };
+        let restore = if composer_open {
+            crate::ui::neutral_button_named(
+                "stash-restore",
+                "Restore",
+                "Restore stash (apply and remove)",
+                enabled,
+                restore_click,
+            )
+        } else {
+            crate::ui::primary_button("stash-restore", "Restore", enabled, restore_click)
+        };
+        let actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(restore)
+            .child(crate::ui::neutral_button_named(
+                "stash-apply",
+                "Apply",
+                "Apply stash and keep it",
+                enabled,
+                {
+                    let this = this.clone();
+                    let hash = hash.clone();
+                    move |_, _, cx| {
+                        this.update(cx, |view, cx| {
+                            view.run_stash_verb(hash.clone(), StashVerb::Apply, cx)
+                        });
+                    }
+                },
+            ))
+            .child(stash_drop_button(drop_armed, enabled, {
+                let this = this.clone();
+                let hash = hash.clone();
+                move |_, _, cx| {
+                    this.update(cx, |view, cx| view.handle_stash_drop(hash.clone(), cx));
+                }
+            }));
+        let head = div()
+            .flex_shrink_0()
+            .px_4()
+            .py(px(14.))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(entry.message.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .ml_auto()
-                            .text_size(px(theme::font_micro()))
+                            .font_family(SharedString::from(theme::code_font()))
+                            .text_size(px(theme::font_meta()))
                             .text_color(theme::text_faint())
-                            .child(reference.clone()),
-                    )
-                    .child(
-                        crate::ui::neutral_button(
-                            SharedString::from(format!("stash-pop-{}", entry.index)),
-                            "Restore",
-                            !busy,
-                            move |_, _, cx| {
-                                pop_store.update(cx, |s, cx| {
-                                    s.run_git(GitAction::StashPop(pop_ref.clone()), cx)
-                                });
-                            },
-                        )
-                        .into_any_element(),
-                    )
-                    .child(
-                        crate::ui::neutral_button(
-                            SharedString::from(format!("stash-drop-{}", entry.index)),
-                            "Drop",
-                            !busy,
-                            move |_, _, cx| {
-                                drop_store.update(cx, |s, cx| {
-                                    s.run_git(GitAction::StashDrop(drop_ref.clone()), cx)
-                                });
-                            },
-                        )
-                        .into_any_element(),
+                            .child(entry.reference.clone()),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(facts)
+                    .child(div().flex_1())
+                    .child(actions),
+            );
+        if !details_ready {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(theme::panel())
+                .child(head)
+                .child(diff_controls::state("Loading stash…"))
+                .into_any_element();
+        }
+        let Some(details) = details else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(theme::panel())
+                .child(head)
+                .child(diff_controls::state("Couldn't read this stash."))
+                .into_any_element();
+        };
+        let selected_file = details
+            .files
+            .len()
+            .checked_sub(1)
+            .map(|last| file_index.min(last))
+            .unwrap_or(0);
+        let items = self.stash_file_items(&details);
+        let items_len = items.len();
+        let files_band = if items_len == 0 {
+            None
+        } else {
+            let items_for_rows = items.clone();
+            let details_for_rows = details.clone();
+            let file_rows = uniform_list(
+                SharedString::from("stash-files"),
+                items_for_rows.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|index| match items_for_rows[index].clone() {
+                            RailItem::Folder(folder) => this.render_stash_folder_row(&folder, cx),
+                            RailItem::File { index, depth } => this.render_stash_file_row(
+                                &details_for_rows,
+                                index,
+                                selected_file,
+                                depth,
+                                cx,
+                            ),
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.stash_file_scroll)
+            .debug_selector(|| "stash-files".to_string())
+            .into_any_element();
+            let band_h =
+                (STASH_FILES_HEAD_H + items_len as f32 * COMMIT_RAIL_ROW_H).min(STASH_FILES_MAX_H);
+            let files_head = div()
+                .flex_shrink_0()
+                .h(px(STASH_FILES_HEAD_H))
+                .px(px(14.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme::hairline())
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_faint())
+                .child("Files")
+                .child(div().flex_1())
+                .child(details.files.len().to_string());
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .h(px(band_h))
+                    .flex()
+                    .flex_col()
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(files_head)
+                    .child(file_rows)
+                    .into_any_element(),
+            )
+        };
+        let diff = match details.files.get(selected_file) {
+            Some(file) => {
+                let patch_key = format!("{}|{}", details.hash, file.path);
+                let row_key = (format!("stash|{patch_key}"), false);
+                let patch = self.stash_patches.get(&patch_key);
+                self.render_diff_pane(
+                    "stash-diff",
+                    &file.path,
+                    patch,
+                    Some(&row_key),
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            }
+            None => div()
+                .id("stash-diff")
+                .debug_selector(|| "stash-diff".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(theme::well())
+                .child(diff_controls::state("No files in this stash"))
+                .into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme::panel())
+            .child(head)
+            .children(files_band)
+            .child(diff)
+            .into_any_element()
+    }
+
+    /// One folder row of the stash file band: the same tree affordances as the
+    /// commit rail, folded against the sheet's own session state.
+    fn render_stash_folder_row(
+        &mut self,
+        folder: &FolderItem,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let folded = self
+            .stash_sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.folded.contains(folder.path.as_ref()));
+        let selector = format!("stash-folder-{}", folder.path);
+        let row_selector = selector.clone();
+        let label: SharedString = format!(
+            "{} ({} {})",
+            folder.label,
+            folder.count,
+            if folder.count == 1 { "file" } else { "files" }
+        )
+        .into();
+        let click_folder = folder.clone();
+        div()
+            .id(SharedString::from(selector))
+            .debug_selector(move || row_selector.clone())
+            .a11y_tree_item(label, Some(!folded))
+            .cursor_pointer()
+            .w_full()
+            .h(px(COMMIT_RAIL_ROW_H))
+            .pl(px(13. + folder.depth as f32 * 14.))
+            .pr_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .hover(|s| s.bg(theme::panel()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_stash_folder(click_folder.path.as_ref(), cx);
+                window.focus(&this.stash_focus, cx);
+            }))
+            .child(icon(
+                if folded {
+                    "icons/icon-chevron-right.svg"
+                } else {
+                    "icons/icon-chevron-down.svg"
+                },
+                px(theme::icon_tiny()),
+                theme::text_faint(),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text())
+                    .child(folder.label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(folder.count.to_string()),
+            )
+            .into_any_element()
+    }
+
+    /// One file row of the stash file band: status letter, name (and path when
+    /// the tree switch is off) and the line counts.
+    fn render_stash_file_row(
+        &mut self,
+        details: &GitStashDetails,
+        index: usize,
+        selected_file: usize,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let file = &details.files[index];
+        let selected = index == selected_file;
+        let (dir, name) = if self.tree_view {
+            let name = file
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(file.path.as_str())
+                .to_string();
+            (String::new(), name)
+        } else {
+            match file.path.rsplit_once('/') {
+                Some((dir, name)) => (format!("{dir}/"), name.to_string()),
+                None => (String::new(), file.path.clone()),
+            }
+        };
+        let status = file.display_status_code().to_string();
+        let mut counts = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .font_family(SharedString::from(theme::code_font()))
+            .text_size(px(theme::font_micro()));
+        if let Some(added) = file.additions.filter(|added| *added > 0) {
+            counts = counts.child(
+                div()
+                    .text_color(theme::SUCCESS_BRIGHT)
+                    .child(format!("+{added}")),
             );
         }
-        Some(band.into_any_element())
+        if let Some(deleted) = file.deletions.filter(|deleted| *deleted > 0) {
+            counts = counts.child(div().text_color(theme::DANGER).child(format!("−{deleted}")));
+        }
+        div()
+            .id(SharedString::from(format!("stash-file-{index}")))
+            .debug_selector(move || format!("stash-file-{index}"))
+            .a11y_button(file.path.clone())
+            .aria_selected(selected)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(COMMIT_RAIL_ROW_H))
+            .pl(px(13. + depth as f32 * 14.))
+            .pr_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_l_3()
+            .border_color(if selected {
+                theme::accent()
+            } else {
+                theme::surface()
+            })
+            .when(selected, |d| d.bg(theme::raised()))
+            .when(!selected, |d| d.hover(|s| s.bg(theme::panel())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_stash_file(index, cx);
+                window.focus(&this.stash_focus, cx);
+            }))
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .font_family(SharedString::from(theme::code_font()))
+                    .text_size(px(theme::font_mono_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(diff_controls::status_color(&status))
+                    .child(status),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(theme::font_meta()))
+                    .child(
+                        div()
+                            .when(self.tree_view, |d| {
+                                d.min_w_0().overflow_hidden().text_ellipsis()
+                            })
+                            .when(!self.tree_view, |d| d.flex_shrink_0())
+                            .text_color(theme::text())
+                            .child(name),
+                    )
+                    .when(!dir.is_empty(), |line| {
+                        line.child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(theme::text_muted())
+                                .child(dir),
+                        )
+                    }),
+            )
+            .child(counts)
+            .into_any_element()
     }
 
     /// The branch row's context menu: check the row out, copy its name, delete
@@ -5719,6 +7407,183 @@ fn history_row_element(
                         ),
                 ),
         )
+        .into_any_element()
+}
+
+/// One toolbar button's chrome: icon, word and optional count badge, with the
+/// running/landed states. The caller supplies the click, so the Stash entry
+/// (which opens a sheet, not a git verb) looks like the sync verbs around it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the toolbar's shared chrome passes its icon, label, word, tooltip, badge, motion state and click explicitly"
+)]
+fn toolbar_verb_button(
+    icon_path: &'static str,
+    label: &'static str,
+    word: &'static str,
+    aria: impl Into<SharedString> + 'static,
+    enabled: bool,
+    badge: Option<(u32, gpui::Rgba)>,
+    running: bool,
+    landed: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let aria = aria.into();
+    let tooltip = aria.clone();
+    div()
+        .id(SharedString::from(format!("rail-{label}")))
+        .debug_selector(move || format!("rail-{label}"))
+        .a11y_button(aria)
+        .test_support()
+        .tooltip(crate::ui::tooltip_text(tooltip))
+        .flex_shrink_0()
+        .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+        .px_3()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme::line_strong())
+        .bg(theme::panel())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .text_color(theme::text())
+                .hover(|s| s.bg(theme::raised()))
+                .on_click(on_click)
+        })
+        // the running button stays at full strength
+        .when(!enabled && !running, |d| {
+            d.opacity(0.45).text_color(theme::text_dim())
+        })
+        .when(running, |d| d.text_color(theme::text()))
+        .when(landed, |d| d.text_color(theme::SUCCESS_BRIGHT))
+        .child(if running {
+            status_spinner(
+                SharedString::from(format!("rail-spinner-{label}")),
+                "icons/icon-spinner.svg",
+                px(theme::icon_small()),
+                theme::text_dim(),
+            )
+        } else if landed {
+            icon(
+                "icons/icon-check.svg",
+                px(theme::icon_small()),
+                theme::SUCCESS_BRIGHT,
+            )
+            .into_any_element()
+        } else {
+            icon(icon_path, px(theme::icon_small()), theme::text_dim()).into_any_element()
+        })
+        .child(word)
+        .when_some(badge.filter(|_| enabled), |row, (count, color)| {
+            let selector = format!("rail-badge-{label}");
+            row.child(
+                div()
+                    .debug_selector(move || selector.clone())
+                    .text_color(color)
+                    .child(format!("{count}")),
+            )
+        })
+        .into_any_element()
+}
+
+/// The Stash sheet's quiet empty state: the package mark, a title and the one
+/// sentence that says how entries get here.
+fn stash_empty_state(title: &'static str, hint: &'static str) -> gpui::AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .p(px(24.))
+        .child(icon(
+            "icons/icon-package.svg",
+            px(theme::icon_large()),
+            theme::text_faint(),
+        ))
+        .child(
+            div()
+                .text_size(px(theme::font_body()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_faint())
+                .child(hint),
+        )
+        .into_any_element()
+}
+
+/// The composer's change count: the snapshot's unique changed paths, split
+/// into untracked (`?`) and the rest. A file staged and then edited again is
+/// one path here, the way `git stash` sees it.
+fn stash_change_counts(snapshot: Option<&GitChangeSnapshot>) -> (usize, usize) {
+    snapshot.map_or((0, 0), |snapshot| {
+        let untracked = snapshot
+            .status_files
+            .iter()
+            .filter(|file| file.status_code == "?")
+            .count();
+        (snapshot.status_files.len(), untracked)
+    })
+}
+
+/// The sheet's Drop: an outlined danger button until its first press, then a
+/// filled "Confirm drop". While a git job runs it keeps its shape and dims.
+fn stash_drop_button(
+    armed: bool,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let label = if armed { "Confirm drop" } else { "Drop" };
+    div()
+        .id("stash-drop")
+        .debug_selector(|| "stash-drop".to_string())
+        .a11y_button(label)
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|s| {
+                    if armed {
+                        s.opacity(0.9)
+                    } else {
+                        s.bg(theme::raised())
+                    }
+                })
+                .on_click(on_click)
+        })
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+        .px_3()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if armed {
+            theme::DANGER
+        } else {
+            theme::line_strong()
+        })
+        .bg(if armed { theme::DANGER } else { theme::panel() })
+        .text_color(if armed {
+            theme::ON_DANGER
+        } else {
+            theme::DANGER
+        })
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(label)
         .into_any_element()
 }
 

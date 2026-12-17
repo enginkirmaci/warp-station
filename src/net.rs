@@ -122,6 +122,22 @@ pub enum NetCommand {
         hash: String,
         path: String,
     },
+    /// One stash entry's files with counts, read on demand for the sheet.
+    GetStashDetails {
+        folder: PathBuf,
+        hash: String,
+    },
+    /// The sheet rail's file counts and line totals for the listed stash ids.
+    GetStashSummaries {
+        folder: PathBuf,
+        hashes: Vec<String>,
+    },
+    /// One stash file's patch.
+    GetStashFilePatch {
+        folder: PathBuf,
+        hash: String,
+        path: String,
+    },
     /// The GitHub activity pass over every repo (2-way parallel gh spawns).
     GitHubPass {
         folders: Vec<PathBuf>,
@@ -437,12 +453,28 @@ pub enum GitAction {
     CommitAndPush(String),
     /// `git reset --soft HEAD~1`: the tip goes back into the index.
     UndoCommit,
-    /// `git stash push -m <message>`: park the tracked changes.
-    StashPush(String),
-    /// `git stash pop <stash@{n}>`: apply and drop one entry.
-    StashPop(String),
+    /// `git stash push [-u] [-m <message>]`: park the tracked changes, and
+    /// the untracked files too when `include_untracked` is set.
+    StashPush {
+        message: String,
+        include_untracked: bool,
+    },
+    /// `git stash pop <stash@{n}>`: apply and drop one entry. `hash` is the
+    /// stable stash commit id; `reference` is the reflog name the toast shows.
+    StashPop {
+        hash: String,
+        reference: String,
+    },
+    /// `git stash apply <stash@{n}>`: apply one entry and keep it.
+    StashApply {
+        hash: String,
+        reference: String,
+    },
     /// `git stash drop <stash@{n}>`: drop one entry without touching the tree.
-    StashDrop(String),
+    StashDrop {
+        hash: String,
+        reference: String,
+    },
     Checkout(String),
     CreateBranch {
         name: String,
@@ -496,6 +528,7 @@ pub fn git_working_word(label: &str) -> &'static str {
         "undo commit" => "Undoing…",
         "stash" => "Stashing…",
         "stash pop" => "Restoring…",
+        "stash apply" => "Applying…",
         "stash drop" => "Dropping…",
         "checkout" => "Switching…",
         "revert" => "Reverting…",
@@ -517,6 +550,7 @@ pub fn git_done_word(label: &str) -> &'static str {
         "undo commit" => "Undone",
         "stash" => "Stashed",
         "stash pop" => "Restored",
+        "stash apply" => "Applied",
         "stash drop" => "Dropped",
         _ => "Done",
     }
@@ -538,9 +572,10 @@ impl GitAction {
             GitAction::Amend(_) => "amend",
             GitAction::CommitAndPush(_) => "commit and push",
             GitAction::UndoCommit => "undo commit",
-            GitAction::StashPush(_) => "stash",
-            GitAction::StashPop(_) => "stash pop",
-            GitAction::StashDrop(_) => "stash drop",
+            GitAction::StashPush { .. } => "stash",
+            GitAction::StashPop { .. } => "stash pop",
+            GitAction::StashApply { .. } => "stash apply",
+            GitAction::StashDrop { .. } => "stash drop",
             GitAction::Checkout(_) => "checkout",
             GitAction::CreateBranch { .. } => "create branch",
             GitAction::DeleteBranch(_) => "delete branch",
@@ -560,9 +595,9 @@ impl GitAction {
             GitAction::Checkout(target) | GitAction::Revert(target) | GitAction::Merge(target) => {
                 Some(target.clone())
             }
-            GitAction::StashPop(reference) | GitAction::StashDrop(reference) => {
-                Some(reference.clone())
-            }
+            GitAction::StashPop { reference, .. }
+            | GitAction::StashApply { reference, .. }
+            | GitAction::StashDrop { reference, .. } => Some(reference.clone()),
             GitAction::DeleteBranch(name) => Some(name.clone()),
             GitAction::CreateBranch { name, .. } | GitAction::Publish { branch: name } => {
                 Some(name.clone())
@@ -705,6 +740,21 @@ pub enum UiEvent {
         body: String,
     },
     CommitFilePatchLoaded {
+        folder: String,
+        hash: String,
+        path: String,
+        patch: String,
+    },
+    StashSummariesLoaded {
+        folder: String,
+        summaries: Vec<warp_station_core::model::GitStashSummary>,
+    },
+    StashDetailsLoaded {
+        folder: String,
+        hash: String,
+        details: Option<warp_station_core::model::GitStashDetails>,
+    },
+    StashFilePatchLoaded {
         folder: String,
         hash: String,
         path: String,
@@ -987,6 +1037,9 @@ impl UiEvent {
             | UiEvent::HistoryLoaded { .. }
             | UiEvent::CommitDetailsLoaded { .. }
             | UiEvent::CommitFilePatchLoaded { .. }
+            | UiEvent::StashSummariesLoaded { .. }
+            | UiEvent::StashDetailsLoaded { .. }
+            | UiEvent::StashFilePatchLoaded { .. }
             | UiEvent::GitDone { .. } => UiEventGroup::Changes,
             UiEvent::MergeLoaded { .. } | UiEvent::MergeActionDone { .. } => UiEventGroup::Merge,
             UiEvent::AzureSettled { .. } | UiEvent::GitHubSettled { .. } | UiEvent::Nuget(..) => {
@@ -2719,6 +2772,52 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     patch,
                 });
             }
+            NetCommand::GetStashDetails { folder, hash } => {
+                let details = tokio::task::spawn_blocking({
+                    let folder = folder.clone();
+                    let hash = hash.clone();
+                    move || warp_station_core::git::read::stash_details(&folder, &hash)
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = evt_tx.send_blocking(UiEvent::StashDetailsLoaded {
+                    folder: folder.to_string_lossy().to_string(),
+                    hash,
+                    details,
+                });
+            }
+            NetCommand::GetStashSummaries { folder, hashes } => {
+                let summaries = tokio::task::spawn_blocking({
+                    let folder = folder.clone();
+                    let hashes = hashes.clone();
+                    move || warp_station_core::git::read::stash_summaries(&folder, &hashes)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = evt_tx.send_blocking(UiEvent::StashSummariesLoaded {
+                    folder: folder.to_string_lossy().to_string(),
+                    summaries,
+                });
+            }
+            NetCommand::GetStashFilePatch { folder, hash, path } => {
+                let patch = tokio::task::spawn_blocking({
+                    let folder = folder.clone();
+                    let hash = hash.clone();
+                    let path = path.clone();
+                    move || warp_station_core::git::read::stash_file_patch(&folder, &hash, &path)
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                let _ = evt_tx.send_blocking(UiEvent::StashFilePatchLoaded {
+                    folder: folder.to_string_lossy().to_string(),
+                    hash,
+                    path,
+                    patch,
+                });
+            }
         }
     }
     if let Some(door) = &single_instance {
@@ -3009,16 +3108,23 @@ async fn plain_git_action(
             let outcome = cli::undo_last_commit(folder).await;
             (outcome.ok, outcome.error, None)
         }
-        GitAction::StashPush(message) => {
-            let outcome = cli::stash_push(folder, message).await;
+        GitAction::StashPush {
+            message,
+            include_untracked,
+        } => {
+            let outcome = cli::stash_push(folder, message, *include_untracked).await;
             (outcome.ok, outcome.error, None)
         }
-        GitAction::StashPop(reference) => {
-            let outcome = cli::stash_pop(folder, reference).await;
+        GitAction::StashPop { hash, .. } => {
+            let outcome = cli::stash_pop(folder, hash).await;
             (outcome.ok, outcome.error, None)
         }
-        GitAction::StashDrop(reference) => {
-            let outcome = cli::stash_drop(folder, reference).await;
+        GitAction::StashApply { hash, .. } => {
+            let outcome = cli::stash_apply(folder, hash).await;
+            (outcome.ok, outcome.error, None)
+        }
+        GitAction::StashDrop { hash, .. } => {
+            let outcome = cli::stash_drop(folder, hash).await;
             (outcome.ok, outcome.error, None)
         }
         GitAction::Checkout(branch) => {

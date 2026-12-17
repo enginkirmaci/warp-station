@@ -233,6 +233,22 @@ pub struct Store {
     /// workspace load and after every stash verb, off the `refs/stash` reflog
     /// in-process, so the render never runs it and no process is spawned.
     pub stashes: Vec<warp_station_core::model::StashEntry>,
+    /// Bumped whenever `stashes` is replaced. The sheet caches its rail
+    /// strings and per-OID request bookkeeping against this, never against
+    /// a render.
+    pub stashes_generation: u64,
+    /// Per-OID list summaries read for the sheet rail: file count and line
+    /// totals, computed on demand and never in the workspace load.
+    pub stash_summaries:
+        std::collections::HashMap<String, warp_station_core::model::GitStashSummary>,
+    /// The latest stash detail answer, with the OID it belongs to. A settled
+    /// `None` (unreadable entry) is recorded in `stash_details_for` so the
+    /// sheet stops loading instead of waiting forever.
+    pub stash_details: Option<std::sync::Arc<warp_station_core::model::GitStashDetails>>,
+    pub stash_details_for: Option<String>,
+    /// One stash file's patch, keyed `hash|path`, drained by the view. A
+    /// queue because several file selections can be in flight at once.
+    pub stash_file_patches: Vec<(String, String)>,
     /// Folders with a stopped merge-shaped operation, rebuilt by every status
     /// pass; the Merge rail item exists only while one is listed.
     pub merge_ops: std::collections::HashMap<String, MergeOperation>,
@@ -640,6 +656,11 @@ impl Store {
             changes_generation: 0,
             changes_loaded_for: None,
             stashes: Vec::new(),
+            stashes_generation: 0,
+            stash_summaries: std::collections::HashMap::new(),
+            stash_details: None,
+            stash_details_for: None,
+            stash_file_patches: Vec::new(),
             merge_ops: std::collections::HashMap::new(),
             merge_folder: None,
             merge: None,
@@ -1324,7 +1345,23 @@ impl Store {
                     if !recent.is_empty() {
                         self.recent_commits = recent;
                     }
+                    let hashes: std::collections::HashSet<String> =
+                        stashes.iter().map(|entry| entry.hash.clone()).collect();
                     self.stashes = stashes;
+                    self.stashes_generation = self.stashes_generation.wrapping_add(1);
+                    self.stash_summaries.retain(|hash, _| hashes.contains(hash));
+                    if self
+                        .stash_details_for
+                        .as_ref()
+                        .is_some_and(|hash| !hashes.contains(hash))
+                    {
+                        self.stash_details = None;
+                        self.stash_details_for = None;
+                    }
+                    self.stash_file_patches.retain(|(key, _)| {
+                        key.split_once('|')
+                            .is_some_and(|(hash, _)| hashes.contains(hash))
+                    });
                 }
                 cx.notify();
             }
@@ -1365,6 +1402,48 @@ impl Store {
             } => {
                 if self.selected_repo.as_deref() == Some(folder.as_str()) {
                     self.commit_file_patches
+                        .push((format!("{hash}|{path}"), patch));
+                }
+                cx.notify();
+            }
+            UiEvent::StashSummariesLoaded { folder, summaries } => {
+                if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                    let hashes: std::collections::HashSet<&str> = self
+                        .stashes
+                        .iter()
+                        .map(|entry| entry.hash.as_str())
+                        .collect();
+                    for summary in summaries {
+                        if hashes.contains(summary.hash.as_str()) {
+                            self.stash_summaries.insert(summary.hash.clone(), summary);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            UiEvent::StashDetailsLoaded {
+                folder,
+                hash,
+                details,
+            } => {
+                if self.selected_repo.as_deref() == Some(folder.as_str())
+                    && self.stashes.iter().any(|entry| entry.hash == hash)
+                {
+                    self.stash_details_for = Some(hash);
+                    self.stash_details = details.map(std::sync::Arc::new);
+                }
+                cx.notify();
+            }
+            UiEvent::StashFilePatchLoaded {
+                folder,
+                hash,
+                path,
+                patch,
+            } => {
+                if self.selected_repo.as_deref() == Some(folder.as_str())
+                    && self.stashes.iter().any(|entry| entry.hash == hash)
+                {
+                    self.stash_file_patches
                         .push((format!("{hash}|{path}"), patch));
                 }
                 cx.notify();
@@ -1474,6 +1553,10 @@ impl Store {
                         ("stash", _) => format!("Stashed the changes in {name}"),
                         ("stash pop", _) => format!(
                             "Restored {} in {name}",
+                            detail.as_deref().unwrap_or("the stash")
+                        ),
+                        ("stash apply", _) => format!(
+                            "Applied {} in {name}",
                             detail.as_deref().unwrap_or("the stash")
                         ),
                         ("stash drop", _) => format!(
@@ -7293,6 +7376,12 @@ impl Store {
         self.unpushed = None;
         self.commit_details = None;
         self.commit_file_patches.clear();
+        self.stashes.clear();
+        self.stashes_generation = self.stashes_generation.wrapping_add(1);
+        self.stash_summaries.clear();
+        self.stash_details = None;
+        self.stash_details_for = None;
+        self.stash_file_patches.clear();
         self.github_details = None;
         self.open_pull = None;
         self.open_issue = None;
@@ -8212,7 +8301,7 @@ fn blocked_by_local_changes(action: &str, name: &str, error: &str) -> Option<Str
         "uncommitted changes"
     };
     Some(format!(
-        "{action} blocked for {name}: {what} would be overwritten{listed}. Commit or discard them in Changes first, or stash them from a terminal."
+        "{action} blocked for {name}: {what} would be overwritten{listed}. Commit or discard them in Changes first, or use Stash."
     ))
 }
 
@@ -9275,7 +9364,7 @@ mod tests {
         assert!(message.contains(".gitignore, README.md"), "{message}");
         assert!(message.contains("uncommitted changes"), "{message}");
         assert!(message.contains("Commit or discard"), "{message}");
-        assert!(message.contains("stash"), "{message}");
+        assert!(message.contains("Stash"), "{message}");
 
         let untracked = "error: The following untracked working tree files would be overwritten by merge:\n\tnotes.txt\nPlease move or remove them before you merge.\nAborting";
         let message = blocked_by_local_changes("Checkout", "App", untracked).expect("recognised");

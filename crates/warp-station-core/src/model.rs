@@ -217,16 +217,79 @@ pub struct GitBranchRef {
     pub kind: GitBranchKind,
 }
 
-/// One stash entry as the Changes toolbar lists it.
+/// One stash entry as the Changes sheet lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StashEntry {
     /// The index git's own commands take: `0` is the newest.
     pub index: usize,
     /// `stash@{0}`, the ref a person would type.
     pub reference: String,
-    /// The message after `stash@{n}: `, or the branch name when the entry was
-    /// made without one.
+    /// The stash commit's full object id. Reflog indices shift after every
+    /// push/pop/drop; the sheet selects, caches and dispatches by this id and
+    /// resolves the current `stash@{n}` only when a verb runs.
+    pub hash: String,
+    /// The title the list shows: the base commit's subject for git's own
+    /// `WIP on <branch>: <sha> <subject>` line (the branch when that subject
+    /// is empty), the message for an `On <branch>: <message>` entry, and the
+    /// reflog subject verbatim when it is neither shape.
     pub message: String,
+    /// The branch the stash was made on, or `None` for a detached stash or an
+    /// unrecognised reflog shape.
+    pub branch: Option<String>,
+    /// When the stash entry was written, from the reflog committer's clock.
+    pub when: DateTime<Local>,
+}
+
+/// One stash entry's changed files, read on demand for the sheet's detail.
+#[derive(Clone, Debug)]
+pub struct GitStashDetails {
+    /// The stash commit's full object id.
+    pub hash: String,
+    /// Tracked files first, then any files held by the untracked parent.
+    pub files: Vec<GitChangedFile>,
+    /// True when the diff had more deltas than the line-stat budget: rows
+    /// past the budget carry `None` counts and the totals are an undercount.
+    pub stats_truncated: bool,
+}
+
+impl GitStashDetails {
+    /// `+adds −dels` across the stash, or `None` when the line-stat cap
+    /// stopped before every changed file had counts.
+    pub fn line_counts(&self) -> Option<(u64, u64)> {
+        if self.stats_truncated {
+            return None;
+        }
+        Some(self.files.iter().fold((0, 0), |(adds, dels), file| {
+            (
+                adds + u64::from(file.additions.unwrap_or(0)),
+                dels + u64::from(file.deletions.unwrap_or(0)),
+            )
+        }))
+    }
+}
+
+/// One stash entry's list summary for the sheet's rail: the file count and
+/// line totals without building every per-file patch in the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitStashSummary {
+    pub hash: String,
+    /// Every changed file, including untracked files held by the third parent.
+    pub files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    /// True when the shared line-stat budget stopped before every file in the
+    /// batch had counts.
+    pub stats_truncated: bool,
+}
+
+impl GitStashSummary {
+    /// `+adds −dels` when the batch stayed inside the line-stat budget.
+    pub fn line_counts(&self) -> Option<(u64, u64)> {
+        if self.stats_truncated {
+            return None;
+        }
+        Some((self.additions, self.deletions))
+    }
 }
 
 /// One commit a branch would bring, as the new-pull-request preview lists it.

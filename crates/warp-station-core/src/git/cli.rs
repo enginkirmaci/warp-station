@@ -778,36 +778,86 @@ pub async fn undo_last_commit(folder: &Path) -> GitOutcome {
     .await
 }
 
-/// `git stash push -m <message>`: parks every tracked change and returns the
-/// stash's reflog entry so the list can show it. Untracked files stay put —
-/// stashing them is the `-u` variant, which this app does not offer yet.
-/// An empty message keeps git's own `WIP on <branch>` line, which is what the
-/// toolbar's one-press Stash wants.
-pub async fn stash_push(folder: &Path, message: &str) -> GitOutcome {
+/// `git stash push [-u] [-m <message>]`: parks every tracked change, and with
+/// `include_untracked` the untracked files too. An empty message keeps git's
+/// own `WIP on <branch>` line. A push that created no entry — an untracked-only
+/// tree without `-u`, or a clean tree — exits 0 with "No local changes to
+/// save"; that is reported as a failure instead of a false "Stashed".
+pub async fn stash_push(folder: &Path, message: &str, include_untracked: bool) -> GitOutcome {
+    let before = stash_head(folder);
     let mut args: Vec<String> = vec!["stash".into(), "push".into()];
+    if include_untracked {
+        args.push("-u".into());
+    }
     if !message.trim().is_empty() {
         args.push("-m".into());
         args.push(message.trim().to_string());
     }
-    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
+    let outcome = simple(folder, &args, LOCAL_WRITE_TIMEOUT).await;
+    if outcome.ok && stash_head(folder) == before {
+        return GitOutcome {
+            ok: false,
+            error: Some("no local changes to stash".into()),
+        };
+    }
+    outcome
+}
+
+/// The newest stash commit id, the entry a successful push creates.
+fn stash_head(folder: &Path) -> Option<String> {
+    read::stash_entries(folder)
+        .into_iter()
+        .next()
+        .map(|entry| entry.hash)
+}
+
+/// The failure for an OID the live reflog no longer carries.
+fn stash_missing() -> GitOutcome {
+    GitOutcome {
+        ok: false,
+        error: Some("the stash is no longer on the list".into()),
+    }
+}
+
+/// `git stash apply <ref>`: apply the entry and keep it. A conflict leaves the
+/// entry in place and the working tree stopped, which is git's own rule.
+pub async fn stash_apply(folder: &Path, hash: &str) -> GitOutcome {
+    let Some(reference) = read::stash_reference_for(folder, hash) else {
+        return stash_missing();
+    };
+    simple(
+        folder,
+        &["stash".into(), "apply".into(), reference],
+        LOCAL_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 /// `git stash pop <ref>`: apply the entry and drop it. A conflict leaves the
-/// entry in place and the working tree stopped, which is git's own rule.
-pub async fn stash_pop(folder: &Path, reference: &str) -> GitOutcome {
+/// entry in place and the working tree stopped, which is git's own rule. The
+/// reference is resolved from the stash commit id immediately before the verb
+/// runs, since reflog indices shift after every push/pop/drop.
+pub async fn stash_pop(folder: &Path, hash: &str) -> GitOutcome {
+    let Some(reference) = read::stash_reference_for(folder, hash) else {
+        return stash_missing();
+    };
     simple(
         folder,
-        &["stash".into(), "pop".into(), reference.into()],
+        &["stash".into(), "pop".into(), reference],
         LOCAL_WRITE_TIMEOUT,
     )
     .await
 }
 
 /// `git stash drop <ref>`: throw one entry away without touching the tree.
-pub async fn stash_drop(folder: &Path, reference: &str) -> GitOutcome {
+/// The reference is resolved from the stash commit id, as for pop.
+pub async fn stash_drop(folder: &Path, hash: &str) -> GitOutcome {
+    let Some(reference) = read::stash_reference_for(folder, hash) else {
+        return stash_missing();
+    };
     simple(
         folder,
-        &["stash".into(), "drop".into(), reference.into()],
+        &["stash".into(), "drop".into(), reference],
         PROCESS_TIMEOUT,
     )
     .await
@@ -976,7 +1026,7 @@ mod tests {
         let dir = repo("stash");
         std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
 
-        let pushed = stash_push(&dir, "parked for later").await;
+        let pushed = stash_push(&dir, "parked for later", false).await;
         assert!(pushed.ok, "{:?}", pushed.error);
 
         let entries = read::stash_entries(&dir);
@@ -984,7 +1034,7 @@ mod tests {
         assert_eq!(entries[0].reference, "stash@{0}");
         assert_eq!(entries[0].message, "parked for later");
 
-        let popped = stash_pop(&dir, &entries[0].reference).await;
+        let popped = stash_pop(&dir, &entries[0].hash).await;
         assert!(popped.ok, "{:?}", popped.error);
         assert!(
             read::stash_entries(&dir).is_empty(),
@@ -999,26 +1049,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An empty message keeps git's own `WIP on <branch>` line and the list
-    /// turns it into the branch name, which is what the one-press Stash wants.
+    /// An empty message keeps git's own `WIP on <branch>` line; the list
+    /// shows the base commit's subject as the title and keeps the branch
+    /// beside it, which is what the sheet's rows read.
     #[tokio::test]
-    async fn a_stash_without_a_message_reads_as_its_branch() {
+    async fn a_stash_without_a_message_reads_as_its_base_subject_and_branch() {
         let dir = repo("stash-default");
         std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
 
-        assert!(stash_push(&dir, "").await.ok);
+        assert!(stash_push(&dir, "", false).await.ok);
         let entries = read::stash_entries(&dir);
         assert_eq!(entries.len(), 1);
-        assert!(
-            !entries[0].message.starts_with("WIP on "),
-            "the branch name replaces git's WIP banner: {:?}",
-            entries[0].message
+        assert_eq!(
+            entries[0].message, "first",
+            "the base commit subject is the title"
         );
+        assert!(entries[0].branch.is_some(), "the stash records its branch");
+        assert_eq!(entries[0].hash.len(), 40, "the entry carries the stash OID");
 
-        let dropped = stash_drop(&dir, &entries[0].reference).await;
+        let dropped = stash_drop(&dir, &entries[0].hash).await;
         assert!(dropped.ok, "{:?}", dropped.error);
         assert!(read::stash_entries(&dir).is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Apply writes the entry into the tree and keeps it in the list; pop is
+    /// tested above. The entry is addressed by its commit id, which stays
+    /// stable while its reflog index moves.
+    #[tokio::test]
+    async fn stash_apply_keeps_the_entry_and_restores_the_worktree() {
+        let dir = repo("stash-apply");
+        std::fs::write(dir.join("a.txt"), "one\nchanged\n").unwrap();
+
+        assert!(stash_push(&dir, "apply me", false).await.ok);
+        let entries = read::stash_entries(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\n",
+            "push restored the base content"
+        );
+
+        let applied = stash_apply(&dir, &entries[0].hash).await;
+        assert!(applied.ok, "{:?}", applied.error);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nchanged\n",
+            "apply brings the parked change back"
+        );
+        assert_eq!(
+            read::stash_entries(&dir).len(),
+            1,
+            "apply keeps the entry in the list"
+        );
+
+        let dropped = stash_drop(&dir, &entries[0].hash).await;
+        assert!(dropped.ok, "{:?}", dropped.error);
+        assert!(read::stash_entries(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Untracked files join the stash only with `-u`. A push that created no
+    /// entry must fail instead of reporting success; a missing id must not
+    /// silently target another entry.
+    #[tokio::test]
+    async fn untracked_files_join_only_when_requested() {
+        let dir = repo("stash-untracked");
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+
+        let no_op = stash_push(&dir, "only untracked", false).await;
+        assert!(!no_op.ok, "nothing tracked changed, so no stash is created");
+        assert!(
+            no_op
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("no local changes")),
+            "{:?}",
+            no_op.error
+        );
+        assert!(read::stash_entries(&dir).is_empty());
+
+        let pushed = stash_push(&dir, "only untracked", true).await;
+        assert!(pushed.ok, "{:?}", pushed.error);
+        let entries = read::stash_entries(&dir);
+        assert_eq!(entries.len(), 1);
+        let details = read::stash_details(&dir, &entries[0].hash).expect("stash detail");
+        assert!(
+            details
+                .files
+                .iter()
+                .any(|file| file.path == "new.txt" && file.status_code == "A"),
+            "the untracked file rides the third parent: {:?}",
+            details.files
+        );
+
+        let missing = "0000000000000000000000000000000000000000";
+        for outcome in [
+            stash_apply(&dir, missing).await,
+            stash_pop(&dir, missing).await,
+            stash_drop(&dir, missing).await,
+        ] {
+            assert!(!outcome.ok, "an unknown id cannot be targeted");
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("no longer on the list")),
+                "{:?}",
+                outcome.error
+            );
+        }
+        assert_eq!(read::stash_entries(&dir).len(), 1, "nothing was removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

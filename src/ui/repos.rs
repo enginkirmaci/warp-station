@@ -189,7 +189,7 @@ impl ReposPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.layer_open() {
+        if self.layer_open(cx) {
             return false;
         }
         if window
@@ -445,17 +445,21 @@ impl ReposPage {
         self.views
             .changes
             .update(cx, crate::ui::changes::ChangesView::dismiss_menus);
+        self.views
+            .changes
+            .update(cx, |view, cx| view.close_stash_sheet(cx));
     }
 
     /// Whether something sits on top of the list right now, so the window's
     /// row keymap stays out of it.
-    pub fn layer_open(&self) -> bool {
+    pub fn layer_open(&self, cx: &gpui::App) -> bool {
         self.dialog.is_some()
             || self.repo_menu.is_some()
             || self.page_menu.is_some()
             || self.sort_menu_open
             || self.tag_menu_open
             || self.launch_menu_open
+            || self.views.changes.read(cx).overlay_open()
     }
 
     /// The Add tag link asks for the inline editor; the input itself is
@@ -522,6 +526,15 @@ impl ReposPage {
         }) {
             return true;
         }
+        // the Changes sheet sits above that tab's lists; Escape closes it
+        // before the page's own menus get a chance to consume the key
+        if self
+            .views
+            .changes
+            .update(cx, |view, cx| view.dismiss_stash_overlay(cx))
+        {
+            return true;
+        }
         // the inline editor closes on Escape before anything else
         if self.tag_editing || self.tag_draft.is_some() {
             self.tag_editing = false;
@@ -553,6 +566,27 @@ impl ReposPage {
         self.views
             .changes
             .update(cx, crate::ui::changes::ChangesView::dismiss_menus)
+    }
+
+    /// Opens the selected repository's Stash sheet from the palette. The
+    /// Changes tab is selected first so the sheet has its toolbar and body
+    /// under it when the next frame draws.
+    pub fn open_stash_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.select_detail_tab(crate::store::WorkspaceTab::Changes, cx);
+        });
+        self.views
+            .changes
+            .update(cx, |view, cx| view.open_stash_sheet(window, cx));
+        cx.notify();
+    }
+
+    /// Leaves the Changes tab (or the repo): an open sheet must not reappear
+    /// when the tab comes back.
+    pub fn close_stash_sheet(&mut self, cx: &mut Context<Self>) {
+        self.views
+            .changes
+            .update(cx, |view, cx| view.close_stash_sheet(cx));
     }
 
     /// Sends the Add-Repositories dialog's deep scan.

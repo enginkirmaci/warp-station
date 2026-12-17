@@ -167,6 +167,7 @@ pub fn render(
     // a narrow pane wraps the strip instead of pushing its last tabs past the
     // window edge, where they would stop being clickable
     let mut strip = div().flex().flex_row().flex_wrap().mt_3().ml(px(-12.));
+    let changes_for_tabs = views.changes.clone();
     for tab in store.detail_tabs() {
         let count = match tab {
             WorkspaceTab::Changes => Some(repo.git_modified_count),
@@ -175,12 +176,16 @@ pub fn render(
             _ => None,
         };
         let target = entities.clone();
+        let changes_for_tab = changes_for_tabs.clone();
         let selector = tab.selector();
         strip = strip.child(
             shell::detail_tab(selector, tab.label(), tab == active)
                 .debug_selector(move || selector.into())
                 .on_click(move |_, _, cx| {
                     target.update(cx, |s, cx| s.select_detail_tab(tab, cx));
+                    if tab != WorkspaceTab::Changes {
+                        changes_for_tab.update(cx, |view, cx| view.close_stash_sheet(cx));
+                    }
                 })
                 .children(count.filter(|count| *count > 0).map(|count| {
                     div()

@@ -57,6 +57,14 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   forced by an explicit refresh. A burst of selection changes coalesces to the
   newest repository's listing. Selecting the tab asks for the full probed rows.
   Merge actions and worktree removals/prunes take the repository lock.
+- **Stashes.** The Changes toolbar's Stash button is always present, carries
+  the parked count, and opens the Stash sheet; it never pushes by itself. A
+  stash entry is identified by its commit OID, never its shifting
+  `stash@{n}`: details, rail summaries and file patches read on demand and are
+  not part of the workspace load, while pop/apply/drop resolve the live
+  reference from the OID at the moment the verb runs. The composer supports a
+  message and Include untracked (on by default); the sheet's files follow the
+  app-wide `files.tree_view` switch.
 - **Pipelines follow.** `Store::check_run_follow` re-reads the open run every
   13 s on GitHub and 20 s on Azure, and the run list every 90 s. The measured
   costs and rate-limit reserve are in the commit that set the cadence: **do not
