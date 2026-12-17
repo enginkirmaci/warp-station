@@ -10,6 +10,68 @@ use warp_station::ui::window::MainWindow;
 /// Serializes the HOME-swapping new-branch probe against its siblings.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A scratch HOME for one probe, with the suite's app registry naming the test
+/// binary as warp-agent. It restores the previous environment and removes the
+/// scratch directory on drop. Callers hold [`HOME_ENV_LOCK`] for the test's
+/// body.
+struct ScratchHome {
+    home: std::path::PathBuf,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl ScratchHome {
+    fn new(tag: &str) -> Self {
+        let home =
+            std::env::temp_dir().join(format!("warp-station-{tag}-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".warp")).expect("scratch home");
+        let keys: &[&str] = if cfg!(windows) {
+            &["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]
+        } else {
+            &["HOME", "XDG_CONFIG_HOME"]
+        };
+        let saved = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        // SAFETY: process-global env; serialized against the siblings by
+        // HOME_ENV_LOCK. USERPROFILE too on Windows: the data root resolves
+        // from it first, and a HOME-only scratch leaves the real ~/.warp live.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            #[cfg(windows)]
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        }
+        let registry = home.join(".warp").join("apps.json");
+        std::fs::write(
+            &registry,
+            serde_json::json!({
+                "schema_version": 1,
+                "apps": { "warp-agent": std::env::current_exe().expect("test binary path") }
+            })
+            .to_string(),
+        )
+        .expect("scratch registry");
+        Self { home, saved }
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            // SAFETY: restoring the process-global env we replaced in `new`.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
 /// Scratch settings for one probe, keyed by the test's name, the pid and a
 /// per-call counter so parallel probes never share a file. Arrangement state
 /// (selection, open tabs, the archive toggle) persists now, so an unisolated
@@ -861,6 +923,8 @@ fn a_failed_generation_disarms_generate_and_commit(cx: &mut TestAppContext) {
     use warp_station_core::model::{GitChangeSnapshot, GitChangedFile};
     use warp_station_core::repo_store::RepoEntry;
 
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _home = ScratchHome::new("wand");
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
@@ -873,13 +937,13 @@ fn a_failed_generation_disarms_generate_and_commit(cx: &mut TestAppContext) {
         }
     }
 
-    // `git` is a real executable on PATH, so the wand gate opens without
-    // requiring a warp-agent install in the test environment
+    // the scratch registry names the test binary as warp-agent, so the wand
+    // gate opens without a warp-agent install
     let settings =
         std::env::temp_dir().join(format!("warp-station-probe-wand-{}", std::process::id()));
     std::fs::write(
         &settings,
-        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 
@@ -1977,6 +2041,8 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
     use warp_station_core::model::{GitChangeSnapshot, GitChangedFile};
     use warp_station_core::repo_store::RepoEntry;
 
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _home = ScratchHome::new("wand-queue");
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
@@ -2007,7 +2073,7 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
         std::env::temp_dir().join(format!("warp-station-probe-queue-{}", std::process::id()));
     std::fs::write(
         &settings,
-        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 

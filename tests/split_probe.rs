@@ -12,6 +12,25 @@ use warp_station_core::git::merge::{MergeOperation, MergeSession};
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::RepoSortMode;
 
+/// A scratch HOME for the whole probe binary: the suite's app registry and any
+/// other per-user file the window reads resolve there, never the developer's
+/// `~/.warp`.
+fn scratch_home() {
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| {
+        let home =
+            std::env::temp_dir().join(format!("warp-station-split-probe-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".warp")).expect("scratch home");
+        // SAFETY: process-global env; every probe here calls a scratch helper first.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            #[cfg(windows)]
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        };
+    });
+}
+
 fn entry(name: &str, path: &str) -> RepoEntry {
     RepoEntry {
         name: name.into(),
@@ -117,6 +136,7 @@ fn selected(store: &gpui::Entity<Store>, cx: &mut gpui::VisualTestContext) -> Op
 /// (a restart probe) still works: [`scratch_path`] hands out one path per name
 /// per test thread.
 fn scratch_path(name: &str) -> PathBuf {
+    scratch_home();
     thread_local! {
         static PATHS: std::cell::RefCell<std::collections::HashMap<String, PathBuf>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
@@ -194,6 +214,7 @@ fn grouped_store(cx: &mut TestAppContext, name: &str) -> gpui::Entity<Store> {
 /// flaked on exactly that — and write test choices into the real
 /// ~/.warp/settings.json.
 fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::SettingsService> {
+    scratch_home();
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -903,9 +924,17 @@ fn the_branch_menu_closes_on_escape_and_outside_presses(cx: &mut TestAppContext)
 fn a_letter_key_runs_its_launcher(cx: &mut TestAppContext) {
     let (store, net_rx) = scratch_store(cx, "letters", vec![entry("alpha", "/probe/alpha")]);
     let exe = std::env::current_exe().expect("test binary path");
-    cx.read_entity(&store, |s, _| {
-        s.update_settings(|settings| settings.warp_agent.executable = exe.display().to_string());
-    });
+    let home = std::env::var_os("HOME").expect("scratch home");
+    let registry = PathBuf::from(home).join(".warp").join("apps.json");
+    std::fs::write(
+        &registry,
+        serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": exe }
+        })
+        .to_string(),
+    )
+    .expect("scratch registry");
     let cx = open_window(&store, cx);
 
     cx.simulate_keystrokes("shift-a");

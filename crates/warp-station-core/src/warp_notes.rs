@@ -1,11 +1,12 @@
 //! Launches the external warp-notes app (the Notes window of the warp
 //! family): fire-and-forget, detached from Warp Station' lifetime, over the
-//! shared ~/notes store. A missing binary only fails that one launch.
+//! shared ~/notes store. The binary comes from the suite's app registry; a
+//! missing entry only fails that one launch.
 
-use crate::exe;
 use crate::process::{DetachedSpawn, hide_console};
 use std::ffi::OsString;
 use std::path::Path;
+use warpui_kit_platform::sibling;
 
 /// Which slice of the store the new window opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,17 +24,12 @@ pub enum NotesScope<'a> {
 /// One warp-notes launch. The store root is always passed so a customized
 /// `notes_store_path` setting follows; the scope is explicit so the titlebar
 /// never inherits the selected repo, and the note to open is optional.
-pub fn launch(
-    executable: &str,
-    store_root: &Path,
-    scope: NotesScope<'_>,
-    note: Option<&Path>,
-) -> Result<(), String> {
-    let Some(path) = exe::locate(executable.trim()) else {
-        return Err(format!(
-            "warp-notes executable not found: {}",
-            executable.trim()
-        ));
+pub fn launch(store_root: &Path, scope: NotesScope<'_>, note: Option<&Path>) -> Result<(), String> {
+    let Some(path) = sibling::launch_path("warp-notes") else {
+        return Err(
+            "warp-notes is not registered; run the suite installer or `warp-suite register`"
+                .to_string(),
+        );
     };
     let mut command = std::process::Command::new(&path);
     command.args(launch_args(store_root, scope, note));
@@ -76,15 +72,38 @@ mod tests {
     }
 
     #[test]
-    fn missing_executable_names_the_setting() {
-        let err = launch(
-            "warp-station-definitely-missing-warp-notes",
-            Path::new("/tmp/notes"),
-            NotesScope::WholeStore,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("not found"), "{err}");
+    fn a_missing_registry_entry_names_the_repair() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // A regular file as HOME makes both the registry read and the
+        // bundle helper's `ensure` fail, so no built sibling can be found.
+        let blocked = home.path().join("not-a-directory");
+        std::fs::write(&blocked, b"").expect("blocked home");
+        let original = std::env::var("HOME").ok();
+        #[cfg(windows)]
+        let original_userprofile = std::env::var("USERPROFILE").ok();
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps a sibling HOME reader from seeing this scratch root
+        unsafe { std::env::set_var("HOME", &blocked) };
+        #[cfg(windows)]
+        unsafe {
+            std::env::set_var("USERPROFILE", &blocked)
+        };
+
+        let err = launch(Path::new("/tmp/notes"), NotesScope::WholeStore, None).unwrap_err();
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        #[cfg(windows)]
+        match original_userprofile {
+            Some(home) => unsafe { std::env::set_var("USERPROFILE", home) },
+            None => unsafe { std::env::remove_var("USERPROFILE") },
+        }
+        assert!(err.contains("not registered"), "{err}");
     }
 
     #[test]

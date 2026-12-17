@@ -49,6 +49,20 @@ fn main() {
     let _log_guard = logging::initialize();
     logging::install_panic_hook();
 
+    // Portable first launch: fill missing registry entries once, before any
+    // render-path readiness gate reads the registry or a launch needs it.
+    let needed: &[&str] = if cfg!(windows) {
+        &["warp-agent", "warp-notes", "warp-pomodoro", "warp-snapit"]
+    } else {
+        &["warp-agent", "warp-notes", "warp-pomodoro"]
+    };
+    if needed
+        .iter()
+        .any(|app| warpui_kit_platform::sibling::binary(app).is_none())
+    {
+        warpui_kit_platform::sibling::ensure_bundle();
+    }
+
     application()
         .with_assets(assets::EmbedAssets::new())
         .run(|cx: &mut App| {
@@ -76,9 +90,8 @@ fn main() {
             // the companion watches this process (--parent) and exits when Warp Station dies
             #[cfg(windows)]
             {
-                let snapit = store.read(cx).settings().snapit;
-                if snapit.auto_start {
-                    if let Err(err) = warp_station_core::snapit::start(&snapit.executable) {
+                if store.read(cx).settings().snapit.auto_start {
+                    if let Err(err) = warp_station_core::snapit::start() {
                         tracing::warn!("SnapIt auto-start failed: {err}");
                     }
                 }

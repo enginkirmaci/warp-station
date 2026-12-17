@@ -18,6 +18,18 @@ fn scratch_home() {
         let home =
             std::env::temp_dir().join(format!("warp-station-repos-probe-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".warp")).expect("scratch home");
+        // The suite's app registry names the warp-agent executable for every
+        // AI gate in these probes; the test binary is a real file.
+        let registry = home.join(".warp").join("apps.json");
+        std::fs::write(
+            &registry,
+            serde_json::json!({
+                "schema_version": 1,
+                "apps": { "warp-agent": std::env::current_exe().expect("test binary path") }
+            })
+            .to_string(),
+        )
+        .expect("scratch registry");
         // SAFETY: process-global env; every probe here calls this first.
         // USERPROFILE too: Windows resolves the data root from it first, and
         // a HOME-only redirect leaves the real ~/.warp live for a save.
@@ -699,15 +711,15 @@ fn a_second_wand_waits_for_the_live_run(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     scratch_home();
 
-    // `git` is a real executable on PATH, so the queued start passes the
-    // gate without a warp-agent install in the test environment
+    // the scratch registry names the test binary as warp-agent, so the queued
+    // start passes the gate without a warp-agent install
     let settings = std::env::temp_dir().join(format!(
         "warp-station-probe-wand-queue-{}.json",
         std::process::id()
     ));
     std::fs::write(
         &settings,
-        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 
@@ -790,7 +802,7 @@ fn a_generate_and_commit_run_commits_its_repo(cx: &mut TestAppContext) {
     ));
     std::fs::write(
         &settings,
-        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true,"executable":"git"},"opencode":{"default_model":"probe/model"}}"#,
+        r#"{"schema_version":1,"warp_agent":{"enable_warp_agent":true},"opencode":{"default_model":"probe/model"}}"#,
     )
     .expect("scratch settings");
 

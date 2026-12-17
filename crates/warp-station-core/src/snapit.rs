@@ -1,33 +1,14 @@
 //! Start/stop the SnapIt companion that snaps dragged windows into zone
 //! layouts; it watches this process (--parent) and exits when Warp Station dies.
-//! The binary is the packaged warp-snapit.exe next to the app unless a
-//! configured executable (settings, like the warp-agent one) resolves.
+//! The binary comes from the suite's app registry.
 
-#[cfg(windows)]
-use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::{Child, Command};
 #[cfg(windows)]
 use std::sync::Mutex;
 
 #[cfg(windows)]
-const COMPANION_EXE: &str = "warp-snapit.exe";
-
-#[cfg(windows)]
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
-
-/// The configured executable when set (absolute path or bare name), else the
-/// packaged companion next to the app.
-#[cfg(windows)]
-fn companion_path(configured: &str) -> Option<PathBuf> {
-    let configured = configured.trim();
-    if !configured.is_empty() {
-        return crate::exe::locate(configured);
-    }
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let path = dir.join(COMPANION_EXE);
-    path.is_file().then_some(path)
-}
 
 #[cfg(windows)]
 pub fn is_running() -> bool {
@@ -41,7 +22,7 @@ pub fn is_running() -> bool {
 }
 
 #[cfg(windows)]
-pub fn start(configured: &str) -> Result<(), String> {
+pub fn start() -> Result<(), String> {
     let mut slot = CHILD
         .lock()
         .map_err(|_| "SnapIt state poisoned".to_string())?;
@@ -50,13 +31,9 @@ pub fn start(configured: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    let configured = configured.trim();
-    let path = companion_path(configured).ok_or_else(|| {
-        if configured.is_empty() {
-            format!("{COMPANION_EXE} not found next to the app")
-        } else {
-            format!("SnapIt executable not found: {configured}")
-        }
+    let path = warpui_kit_platform::sibling::launch_path("warp-snapit").ok_or_else(|| {
+        "warp-snapit is not registered; run the suite installer or `warp-suite register`"
+            .to_string()
     })?;
 
     let mut command = Command::new(&path);
@@ -92,7 +69,7 @@ pub fn is_running() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn start(_configured: &str) -> Result<(), String> {
+pub fn start() -> Result<(), String> {
     Err("SnapIt is Windows-only".to_string())
 }
 

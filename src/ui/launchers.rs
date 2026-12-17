@@ -39,7 +39,6 @@ pub enum Launch {
         terminal_exe: String,
     },
     Notes {
-        exe: String,
         store_root: PathBuf,
         repo: String,
     },
@@ -61,12 +60,7 @@ impl Launch {
             Launch::MissingModel { name } => Err(format!("No {name} model — set it in Settings.")),
             Launch::Folder => terminal::open_folder(folder),
             Launch::Terminal { terminal_exe } => terminal::open_terminal(folder, terminal_exe),
-            Launch::Notes {
-                exe,
-                store_root,
-                repo,
-            } => warp_station_core::warp_notes::launch(
-                exe,
+            Launch::Notes { store_root, repo } => warp_station_core::warp_notes::launch(
                 store_root,
                 warp_station_core::warp_notes::NotesScope::Repo(repo),
                 None,
@@ -190,7 +184,6 @@ fn launcher_iter<'a>(
                     icon: "icons/icon-note.svg",
                     key: "N",
                     launch: Launch::Notes {
-                        exe: settings.warp_notes.executable.clone(),
                         store_root: warp_station_core::notes::resolve_store_root(
                             &settings.general.notes_store_path,
                         ),

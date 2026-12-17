@@ -10,6 +10,25 @@ use warp_station::ui::window::MainWindow;
 use warp_station_core::code_search::CodeHit;
 use warp_station_core::repo_store::RepoEntry;
 
+/// A scratch HOME for the whole probe binary: the suite's app registry and any
+/// other per-user file the window reads resolve there, never the developer's
+/// `~/.warp`.
+fn scratch_home() {
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| {
+        let home =
+            std::env::temp_dir().join(format!("warp-station-search-probe-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".warp")).expect("scratch home");
+        // SAFETY: process-global env; every probe here calls a scratch helper first.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            #[cfg(windows)]
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        };
+    });
+}
+
 /// Scratch settings for one probe, keyed by the test's name, the pid and a
 /// per-call counter so parallel probes never share a file. Arrangement state
 /// (selection, open tabs, the archive toggle) persists now, so an unisolated
@@ -17,6 +36,7 @@ use warp_station_core::repo_store::RepoEntry;
 /// flaked on exactly that — and write test choices into the real
 /// ~/.warp/settings.json.
 fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::SettingsService> {
+    scratch_home();
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -194,18 +214,27 @@ fn ctrl_f_selects_the_term_so_typing_replaces_it(cx: &mut TestAppContext) {
 /// The brand column (app name + notes + summary) and the right action group
 /// share one fixed width — that is what keeps the search field centered, so
 /// the summary pill moving into the titlebar must not unbalance the sides.
-/// The pill renders only when the warp-agent door resolves, so the probe
-/// backs the store with scratch settings naming an existing executable.
+/// The pill renders only when the warp-agent door resolves, so the probe names
+/// the test binary in a scratch app registry.
 #[gpui::test]
 fn titlebar_side_columns_stay_balanced(cx: &mut TestAppContext) {
+    scratch_home();
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
     let exe = std::env::current_exe().expect("test binary path");
-    let json = format!(
-        r#"{{"schema_version": 1, "opencode": {{"enable_opencode": true}}, "warp_agent": {{"enable_warp_agent": true, "executable": "{}"}}}}"#,
-        exe.display().to_string().replace('\\', "\\\\")
-    );
+    let home = std::env::var_os("HOME").expect("scratch home");
+    let registry = PathBuf::from(home).join(".warp").join("apps.json");
+    std::fs::write(
+        &registry,
+        serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": exe }
+        })
+        .to_string(),
+    )
+    .expect("scratch registry");
+    let json = r#"{"schema_version": 1, "opencode": {"enable_opencode": true}, "warp_agent": {"enable_warp_agent": true}}"#;
     let scratch = std::env::temp_dir().join(format!(
         "warp-station-probe-titlebar-{}.json",
         std::process::id()

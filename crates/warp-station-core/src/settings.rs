@@ -369,12 +369,12 @@ pub struct DeepseekSettings {
 }
 
 /// The warp-agent integration: Warp Station' AI surface runs in warp-agent over
-/// its door, so these toggle the whole AI feature set and name its binary.
+/// its door, so these toggle the whole AI feature set. The binary path comes
+/// from the suite's app registry (`~/.warp/apps.json`), never from settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct WarpAgentSettings {
     pub enable_warp_agent: bool,
-    pub executable: String,
     /// The warp-agent harness id ("opencode", "dsh", …). The door owns the
     /// list; an unknown id falls back to the default.
     #[serde(default = "default_harness")]
@@ -400,7 +400,6 @@ impl Default for WarpAgentSettings {
     fn default() -> Self {
         Self {
             enable_warp_agent: true,
-            executable: "warp-agent".into(),
             harness: default_harness(),
             variant: None,
         }
@@ -408,41 +407,37 @@ impl Default for WarpAgentSettings {
 }
 
 /// The warp-notes integration: the Notes surfaces launch the external app
-/// over the shared ~/notes store, so these toggle the feature set and
-/// name its binary.
+/// over the shared ~/notes store, so these toggle the feature set. The binary
+/// path comes from the suite's app registry (`~/.warp/apps.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct WarpNotesSettings {
     pub enable_warp_notes: bool,
-    pub executable: String,
 }
 
 impl Default for WarpNotesSettings {
     fn default() -> Self {
         Self {
             enable_warp_notes: true,
-            executable: "warp-notes".into(),
         }
     }
 }
 
 /// The Pomodoro timer's section: Warp Station shows its live state and drives
 /// start/pause/reset through the app's door, so this only toggles the rail
-/// section and names the app binary. Durations, the long-break cycle,
-/// auto-start and notifications are warp-pomodoro's own settings, never
-/// mirrored here.
+/// section; the binary path comes from the suite's app registry
+/// (`~/.warp/apps.json`). Durations, the long-break cycle, auto-start and
+/// notifications are warp-pomodoro's own settings, never mirrored here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct PomodoroSettings {
     pub enable_pomodoro: bool,
-    pub executable: String,
 }
 
 impl Default for PomodoroSettings {
     fn default() -> Self {
         Self {
             enable_pomodoro: true,
-            executable: "warp-pomodoro".into(),
         }
     }
 }
@@ -461,10 +456,6 @@ pub struct ClipboardPasswordSettings {
 pub struct SnapitSettings {
     /// Spawns the SnapIt companion at app launch.
     pub auto_start: bool,
-    /// The companion binary to launch; empty = the packaged warp-snapit.exe
-    /// next to the app. A bare name resolves through PATH and the user
-    /// install dirs, like the warp-agent executable.
-    pub executable: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -879,17 +870,17 @@ mod tests {
     }
 
     #[test]
-    fn snapit_executable_round_trips_and_absent_means_packaged_companion() {
+    fn snapit_auto_start_round_trips_and_absent_means_off() {
         let absent: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(absent.snapit.executable, "");
+        assert!(!absent.snapit.auto_start);
         let custom: AppSettings =
-            serde_json::from_str(r#"{"snapit": {"executable": "snapit"}}"#).unwrap();
-        assert_eq!(custom.snapit.executable, "snapit");
+            serde_json::from_str(r#"{"snapit": {"auto_start": true}}"#).unwrap();
+        assert!(custom.snapit.auto_start);
         let json = serde_json::to_string_pretty(&custom).unwrap();
         assert!(json.contains("\"snapit\""));
-        assert!(json.contains("\"executable\": \"snapit\""));
+        assert!(json.contains("\"auto_start\": true"));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.snapit.executable, "snapit");
+        assert!(back.snapit.auto_start);
     }
 
     #[test]
@@ -909,10 +900,9 @@ mod tests {
     }
 
     #[test]
-    fn warp_agent_defaults_on_with_executable() {
+    fn warp_agent_defaults_on() {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(s.warp_agent.enable_warp_agent);
-        assert_eq!(s.warp_agent.executable, "warp-agent");
         assert_eq!(s.warp_agent.selected_harness(), DEFAULT_HARNESS);
         assert_eq!(s.warp_agent.variant, None);
 
@@ -922,32 +912,38 @@ mod tests {
         assert_eq!(configured.warp_agent.selected_harness(), "dsh");
         assert_eq!(configured.warp_agent.variant.as_deref(), Some("max"));
 
-        let off: AppSettings = serde_json::from_str(
-            r#"{"warp_agent": {"enable_warp_agent": false, "executable": "wa"}}"#,
-        )
-        .unwrap();
+        let off: AppSettings =
+            serde_json::from_str(r#"{"warp_agent": {"enable_warp_agent": false}}"#).unwrap();
         assert!(!off.warp_agent.enable_warp_agent);
-        assert_eq!(off.warp_agent.executable, "wa");
     }
 
     #[test]
-    fn pomodoro_defaults_on_with_executable() {
+    fn pomodoro_defaults_on() {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(s.pomodoro.enable_pomodoro);
-        assert_eq!(s.pomodoro.executable, "warp-pomodoro");
 
         let off: AppSettings =
-            serde_json::from_str(r#"{"pomodoro": {"enable_pomodoro": false, "executable": "wp"}}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"pomodoro": {"enable_pomodoro": false}}"#).unwrap();
         assert!(!off.pomodoro.enable_pomodoro);
-        assert_eq!(off.pomodoro.executable, "wp");
 
         let json = serde_json::to_string_pretty(&off).unwrap();
         assert!(json.contains("\"enable_pomodoro\": false"), "{json}");
-        assert!(json.contains("\"executable\": \"wp\""), "{json}");
+        assert!(!json.contains("\"executable\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(!back.pomodoro.enable_pomodoro);
-        assert_eq!(back.pomodoro.executable, "wp");
+    }
+
+    #[test]
+    fn warp_notes_defaults_on() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(s.warp_notes.enable_warp_notes);
+
+        let off: AppSettings =
+            serde_json::from_str(r#"{"warp_notes": {"enable_warp_notes": false}}"#).unwrap();
+        assert!(!off.warp_notes.enable_warp_notes);
+
+        let json = serde_json::to_string_pretty(&off).unwrap();
+        assert!(json.contains("\"enable_warp_notes\": false"), "{json}");
     }
 
     #[test]

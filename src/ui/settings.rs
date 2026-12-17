@@ -183,7 +183,6 @@ pub struct SettingsPage {
     enable_vscode: bool,
     enable_visual_studio: bool,
     snapit_auto_start: bool,
-    snapit_executable: Entity<InputState>,
     // Clipboard Password (the Tools page's gate and the system-wide hotkey)
     clipboard_password_enabled: bool,
     // OpenCode CLI (the repo row's launch button)
@@ -196,7 +195,6 @@ pub struct SettingsPage {
     // data closures can read the current radio pick without borrowing the
     // page entity (which owns them).
     warp_enabled: bool,
-    warp_executable: Entity<InputState>,
     harness_scope: Entity<HarnessScope>,
     model: Entity<InputState>,
     variant: Entity<InputState>,
@@ -205,10 +203,8 @@ pub struct SettingsPage {
     // Notes (warp-notes)
     notes_store_path: Entity<InputState>,
     warp_notes_enabled: bool,
-    warp_notes_executable: Entity<InputState>,
     // Pomodoro (warp-pomodoro)
     pomodoro_enabled: bool,
-    pomodoro_executable: Entity<InputState>,
     // The template being edited inline (registry id); None = the rows list.
     editing_template: Option<&'static str>,
     /// True once the open editor's TemplateLoaded landed and seeded the buffer.
@@ -259,7 +255,6 @@ fn save_effects(before: &AppSettings, after: &AppSettings) -> SaveEffects {
         || before.repos.azure_devops_pat != after.repos.azure_devops_pat
         || before.repos.azure_devops_url != after.repos.azure_devops_url;
     let models = before.warp_agent.enable_warp_agent != after.warp_agent.enable_warp_agent
-        || before.warp_agent.executable != after.warp_agent.executable
         || before.warp_agent.harness != after.warp_agent.harness
         || before.opencode.enable_opencode != after.opencode.enable_opencode
         || before.deepseek.enable_deepseek != after.deepseek.enable_deepseek;
@@ -804,21 +799,17 @@ impl SettingsPage {
             enable_vscode: repos.enable_vscode,
             enable_visual_studio: repos.enable_visual_studio,
             snapit_auto_start: settings.snapit.auto_start,
-            snapit_executable: field(window, cx, &settings.snapit.executable),
             clipboard_password_enabled: settings.clipboard_password.enable_clipboard_password,
             enable_opencode: settings.opencode.enable_opencode,
             enable_deepseek: settings.deepseek.enable_deepseek,
             warp_enabled: settings.warp_agent.enable_warp_agent,
-            warp_executable: field(window, cx, &settings.warp_agent.executable),
             harness_scope,
             model,
             variant,
             model_picker,
             variant_picker,
             warp_notes_enabled: settings.warp_notes.enable_warp_notes,
-            warp_notes_executable: field(window, cx, &settings.warp_notes.executable),
             pomodoro_enabled: settings.pomodoro.enable_pomodoro,
-            pomodoro_executable: field(window, cx, &settings.pomodoro.executable),
             editing_template: None,
             template_editor_seeded: false,
             template_editor,
@@ -851,12 +842,8 @@ impl SettingsPage {
             &page.opencode_executable,
             &page.deepseek_executable,
             &page.code_search_executable,
-            &page.snapit_executable,
-            &page.warp_executable,
             &page.model,
             &page.variant,
-            &page.warp_notes_executable,
-            &page.pomodoro_executable,
             &page.github_executable,
             &page.azure_pat,
             &page.azure_url,
@@ -1096,15 +1083,11 @@ impl SettingsPage {
             self.flow_watch_all,
         );
         let snapit_auto_start = self.snapit_auto_start;
-        let snapit_exe = Self::value(&self.snapit_executable, cx);
         let clipboard_password_enabled = self.clipboard_password_enabled;
         let warp_enabled = self.warp_enabled;
-        let warp_exe = Self::value(&self.warp_executable, cx);
         let variant = Self::value(&self.variant, cx);
         let warp_notes_enabled = self.warp_notes_enabled;
-        let warp_notes_exe = Self::value(&self.warp_notes_executable, cx);
         let pomodoro_enabled = self.pomodoro_enabled;
-        let pomodoro_exe = Self::value(&self.pomodoro_executable, cx);
         let branch_prefix = Self::value(&self.branch_name_prefix, cx);
         let group_by_root = self.group_by_root;
         let group_depth = self.group_depth;
@@ -1158,13 +1141,10 @@ impl SettingsPage {
                 s.opencode.enable_opencode = flags.6;
                 s.deepseek.enable_deepseek = flags.9;
                 s.warp_agent.enable_warp_agent = warp_enabled;
-                s.warp_agent.executable = warp_exe;
                 s.warp_agent.harness = harness;
                 s.warp_agent.variant = (!variant.trim().is_empty()).then_some(variant);
                 s.warp_notes.enable_warp_notes = warp_notes_enabled;
-                s.warp_notes.executable = warp_notes_exe;
                 s.pomodoro.enable_pomodoro = pomodoro_enabled;
-                s.pomodoro.executable = pomodoro_exe;
                 s.opencode.model = model;
                 s.repos.enable_github = flags.7;
                 s.repos.github_executable = github_exe;
@@ -1172,7 +1152,6 @@ impl SettingsPage {
                 s.repos.azure_devops_pat = azure_pat;
                 s.repos.azure_devops_url = azure_url;
                 s.snapit.auto_start = snapit_auto_start;
-                s.snapit.executable = snapit_exe;
                 s.clipboard_password.enable_clipboard_password = clipboard_password_enabled;
                 s.notifications.enabled = notifications.0;
                 s.notifications.only_when_unfocused = notifications.1;
@@ -2007,16 +1986,6 @@ impl SettingsPage {
                         cx.notify();
                     }),
                 );
-                rows.children(
-                    vec![field_row(
-                        "warp-agent executable",
-                        &self.warp_executable,
-                        false,
-                        window,
-                        cx,
-                    )],
-                    !self.warp_enabled,
-                );
                 rows.topic("Defaults");
                 rows.children(
                     vec![
@@ -2064,22 +2033,13 @@ impl SettingsPage {
                     }),
                 );
                 rows.children(
-                    vec![
-                        field_row(
-                            "warp-notes executable",
-                            &self.warp_notes_executable,
-                            false,
-                            window,
-                            cx,
-                        ),
-                        field_row(
-                            "Notes store path",
-                            &self.notes_store_path,
-                            false,
-                            window,
-                            cx,
-                        ),
-                    ],
+                    vec![field_row(
+                        "Notes store path",
+                        &self.notes_store_path,
+                        false,
+                        window,
+                        cx,
+                    )],
                     !self.warp_notes_enabled,
                 );
                 rows.switch_row(
@@ -2094,16 +2054,6 @@ impl SettingsPage {
                         cx.notify();
                     }),
                 );
-                rows.children(
-                    vec![field_row(
-                        "warp-pomodoro executable",
-                        &self.pomodoro_executable,
-                        false,
-                        window,
-                        cx,
-                    )],
-                    !self.pomodoro_enabled,
-                );
                 if cfg!(windows) {
                     rows.switch_row(
                         "set-snapit",
@@ -2116,16 +2066,6 @@ impl SettingsPage {
                             this.save(cx);
                             cx.notify();
                         }),
-                    );
-                    rows.children(
-                        vec![field_row(
-                            "SnapIt executable",
-                            &self.snapit_executable,
-                            false,
-                            window,
-                            cx,
-                        )],
-                        !self.snapit_auto_start,
                     );
                 }
             }

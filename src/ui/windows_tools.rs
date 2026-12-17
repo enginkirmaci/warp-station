@@ -60,14 +60,10 @@ impl SnapItPage {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        let executable = self
-            .store
-            .read(cx)
-            .settings_with(|settings| settings.snapit.executable.clone());
         let result = if snapit::is_running() {
             snapit::stop()
         } else {
-            snapit::start(&executable)
+            snapit::start()
         };
         if let Err(err) = result {
             self.store.update(cx, |s, cx| {

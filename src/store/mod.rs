@@ -3073,7 +3073,7 @@ impl Store {
     }
 
     /// Resolves the warp-agent binary when the AI surface is enabled; None =
-    /// the features are off (not installed or toggled off). The warp-agent
+    /// the features are off (not registered or toggled off). The warp-agent
     /// switch stands alone: runs go through its door, so the OpenCode CLI
     /// switch — which only arms the repo row's launch button — never gates
     /// them.
@@ -3082,7 +3082,18 @@ impl Store {
         if !ai_enabled(&settings) {
             return None;
         }
-        warp_station_core::exe::locate(&settings.warp_agent.executable)
+        warpui_kit_platform::sibling::binary("warp-agent")
+    }
+
+    /// Resolves warp-agent for an event-handler launch: a missing registry
+    /// entry may ask the bundle helper to repair it. Never call this from a
+    /// render path.
+    fn warp_launch(&self) -> Option<std::path::PathBuf> {
+        let settings = self.settings();
+        if !ai_enabled(&settings) {
+            return None;
+        }
+        warpui_kit_platform::sibling::launch_path("warp-agent")
     }
 
     /// Kicks the yesterday-summary wand across every tracked repo.
@@ -3101,8 +3112,10 @@ impl Store {
             cx.notify();
             return;
         }
-        let Some(exe) = warp_station_core::exe::locate(&settings.warp_agent.executable) else {
-            self.notify_error("warp-agent executable not found");
+        let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
+            self.notify_error(
+                "warp-agent is not registered — run the suite installer or `warp-suite register`",
+            );
             cx.notify();
             return;
         };
@@ -3414,8 +3427,11 @@ impl Store {
                 "Could not generate — warp-agent integration is disabled in settings".to_string(),
             );
         }
-        let Some(exe) = warp_station_core::exe::locate(&settings.warp_agent.executable) else {
-            return Err("Could not generate — warp-agent executable not found".to_string());
+        let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
+            return Err(
+                "Could not generate — warp-agent is not registered; run the suite installer or `warp-suite register`"
+                    .to_string(),
+            );
         };
         Ok((
             exe,
@@ -3605,7 +3621,7 @@ impl Store {
     /// Starts a chat inside a worktree through warp-agent's door, which opens
     /// that checkout as a workspace and creates the chat there.
     pub fn worktree_new_chat(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(exe) = self.warp_ready() else {
+        let Some(exe) = self.warp_launch() else {
             self.notify_error("warp-agent is not available");
             cx.notify();
             return;
@@ -3664,7 +3680,7 @@ impl Store {
     }
 
     pub fn open_in_warp(&mut self, folder: String, cx: &mut Context<Self>) {
-        let Some(exe) = self.warp_ready() else {
+        let Some(exe) = self.warp_launch() else {
             self.notify_error("warp-agent is not available");
             cx.notify();
             return;

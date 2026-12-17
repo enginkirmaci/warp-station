@@ -2527,20 +2527,17 @@ impl MainWindow {
     /// always opens the notes root whatever repo is selected; only the repo
     /// launchers pin a folder. Fire-and-forget — the window outlives Station.
     fn launch_notes(&mut self, note: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let (enabled, executable, notes_store_path) =
-            self.store.read(cx).settings_with(|settings| {
-                (
-                    settings.warp_notes.enable_warp_notes,
-                    settings.warp_notes.executable.clone(),
-                    settings.general.notes_store_path.clone(),
-                )
-            });
+        let (enabled, notes_store_path) = self.store.read(cx).settings_with(|settings| {
+            (
+                settings.warp_notes.enable_warp_notes,
+                settings.general.notes_store_path.clone(),
+            )
+        });
         if !enabled {
             return;
         }
         let store_root = warp_station_core::notes::resolve_store_root(&notes_store_path);
         if let Err(err) = warp_station_core::warp_notes::launch(
-            &executable,
             &store_root,
             warp_station_core::warp_notes::NotesScope::WholeStore,
             note.as_deref(),

@@ -36,7 +36,6 @@ fn app_dir() -> PathBuf {
 }
 
 pub struct PomodoroPage {
-    store: Entity<Store>,
     /// `~/.warp/pomodoro` (or the probe's stand-in), read once.
     dir: PathBuf,
     /// The last snapshot read; `None` until the first poll answers.
@@ -62,7 +61,6 @@ impl PomodoroPage {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         Self {
-            store,
             dir: app_dir(),
             status: None,
             section_active: false,
@@ -232,28 +230,21 @@ impl PomodoroPage {
     }
 
     /// A detached launch: `start` asks the app for `--start`, false only opens
-    /// its window. A missing binary shows the page's hint, never a toast.
+    /// its window. A missing registry entry shows the page's hint, never a
+    /// toast.
     fn launch(&mut self, start: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
         cx.notify();
-        let executable = self
-            .store
-            .read(cx)
-            .settings_with(|settings| settings.pomodoro.executable.clone());
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let _ = cx
                 .background_executor()
-                .spawn(async move { pomodoro::launch(&executable, start) })
+                .spawn(async move { pomodoro::launch(start) })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 page.busy = false;
-                if result.is_err() {
-                    // the hint row already names the executable; no toast
-                    warp_station_core::exe::invalidate();
-                }
                 cx.notify();
             });
         })
@@ -263,12 +254,7 @@ impl PomodoroPage {
 
 impl Render for PomodoroPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let executable = self
-            .store
-            .read(cx)
-            .settings_with(|settings| settings.pomodoro.executable.clone());
-        let executable = executable.trim().to_string();
-        let installed = warp_station_core::exe::locate(&executable).is_some();
+        let installed = warpui_kit_platform::sibling::installed("warp-pomodoro");
         let snapshot = self.status.as_ref().map(|status| status.snapshot.clone());
         let live = self.live();
         let running = self.running();
@@ -493,9 +479,9 @@ impl Render for PomodoroPage {
                     .debug_selector(|| "pomodoro-missing-exe".into())
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child(format!(
-                        "{executable} was not found — set the Pomodoro executable in Settings."
-                    )),
+                    .child(
+                        "warp-pomodoro is not registered — run the suite installer or `warp-suite register`."
+                    ),
             );
         }
 

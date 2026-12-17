@@ -759,12 +759,20 @@ fn the_model_refresh_asks_the_door_for_a_fresh_catalog(cx: &mut TestAppContext) 
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     }
 
-    // warp_ready() locates this path; the test binary is a real file, so the
-    // probe exercises the door path instead of the disabled/failed branch
-    let exe = std::env::current_exe()
-        .expect("the test binary path")
-        .to_string_lossy()
-        .to_string();
+    // warp_ready() reads the suite's app registry; the test binary is a real
+    // executable, so the probe exercises the door path instead of the
+    // disabled/failed branch
+    let exe = std::env::current_exe().expect("the test binary path");
+    let registry = home.join(".warp").join("apps.json");
+    std::fs::write(
+        &registry,
+        serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": exe }
+        })
+        .to_string(),
+    )
+    .expect("scratch registry");
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(
         &scratch,
@@ -772,7 +780,6 @@ fn the_model_refresh_asks_the_door_for_a_fresh_catalog(cx: &mut TestAppContext) 
             "schema_version": 1,
             "warp_agent": {
                 "enable_warp_agent": true,
-                "executable": exe,
                 "harness": "opencode"
             }
         })
@@ -1235,7 +1242,7 @@ fn opencode_cli_and_warp_agent_switches_are_separate(cx: &mut TestAppContext) {
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(
         &scratch,
-        r#"{"schema_version":1,"opencode":{"enable_opencode":true},"deepseek":{"enable_deepseek":true},"warp_agent":{"enable_warp_agent":false,"executable":"warp-agent"}}"#,
+        r#"{"schema_version":1,"opencode":{"enable_opencode":true},"deepseek":{"enable_deepseek":true},"warp_agent":{"enable_warp_agent":false}}"#,
     )
     .expect("scratch settings");
 
@@ -1829,6 +1836,11 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
             .is_some(),
         "the templates have their own topic"
     );
+    assert!(
+        wcx.debug_bounds("settings-field-warp-agent executable")
+            .is_none(),
+        "the warp-agent path comes from the app registry, not Settings"
+    );
 
     // Suite apps: the notes store path and SnapIt moved here
     click(&mut wcx, "settings-apps");
@@ -1843,10 +1855,19 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
                 .is_some(),
             "SnapIt is a suite app"
         );
+    }
+    // The suite-app binary paths come from the app registry now: the section
+    // may not offer an executable field for them.
+    for removed in [
+        "warp-notes executable",
+        "warp-pomodoro executable",
+        "SnapIt executable",
+    ] {
+        let selector: &'static str =
+            Box::leak(format!("settings-field-{removed}").into_boxed_str());
         assert!(
-            wcx.debug_bounds("settings-field-SnapIt executable")
-                .is_some(),
-            "its executable sits in Suite apps"
+            wcx.debug_bounds(selector).is_none(),
+            "{removed} is no longer a setting"
         );
     }
 

@@ -9,7 +9,6 @@
 //! endpoint means the app is not running, not that anything failed: callers
 //! fall back to the state file and never raise a toast over a closed app.
 
-use crate::exe;
 use crate::process::{DetachedSpawn, hide_console};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +18,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use warpui_kit_platform::door::{self, MAX_LINE};
+use warpui_kit_platform::sibling;
 
 /// The app's own folder under the suite root, `~/.warp/pomodoro`.
 pub fn pomodoro_dir() -> PathBuf {
@@ -273,13 +273,14 @@ fn read_frame(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
 
 /// Launches warp-pomodoro detached from Warp Station's lifetime: the window
 /// outlives this app. `start` asks for `--start` (§1.3), the Start verb when
-/// the door is down; a plain launch opens the app paused.
-pub fn launch(executable: &str, start: bool) -> Result<(), String> {
-    let Some(path) = exe::locate(executable.trim()) else {
-        return Err(format!(
-            "warp-pomodoro executable not found: {}",
-            executable.trim()
-        ));
+/// the door is down; a plain launch opens the app paused. The binary comes
+/// from the suite's app registry.
+pub fn launch(start: bool) -> Result<(), String> {
+    let Some(path) = sibling::launch_path("warp-pomodoro") else {
+        return Err(
+            "warp-pomodoro is not registered; run the suite installer or `warp-suite register`"
+                .to_string(),
+        );
     };
     let mut command = std::process::Command::new(&path);
     command.args(launch_args(start));
@@ -521,9 +522,38 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_executable_names_the_setting() {
-        let err = launch("warp-station-definitely-missing-warp-pomodoro", true).unwrap_err();
-        assert!(err.contains("not found"), "{err}");
+    fn a_missing_registry_entry_names_the_repair() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // A regular file as HOME makes both the registry read and the
+        // bundle helper's `ensure` fail, so no built sibling can be found.
+        let blocked = home.path().join("not-a-directory");
+        std::fs::write(&blocked, b"").expect("blocked home");
+        let original = std::env::var("HOME").ok();
+        #[cfg(windows)]
+        let original_userprofile = std::env::var("USERPROFILE").ok();
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps a sibling HOME reader from seeing this scratch root
+        unsafe { std::env::set_var("HOME", &blocked) };
+        #[cfg(windows)]
+        unsafe {
+            std::env::set_var("USERPROFILE", &blocked)
+        };
+
+        let err = launch(true).unwrap_err();
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        #[cfg(windows)]
+        match original_userprofile {
+            Some(home) => unsafe { std::env::set_var("USERPROFILE", home) },
+            None => unsafe { std::env::remove_var("USERPROFILE") },
+        }
+        assert!(err.contains("not registered"), "{err}");
     }
 
     #[test]
