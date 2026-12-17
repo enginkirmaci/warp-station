@@ -6,6 +6,7 @@
 use gpui::prelude::*;
 use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, point, px};
 use std::path::PathBuf;
+use std::sync::Arc;
 use warp_station::store::{Pane, Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
 use warp_station_core::github::{
@@ -164,7 +165,7 @@ fn open_workbench<'a>(
     cx.update_entity(&store, |store, cx| {
         let commits = vec![commit(0), commit(1)];
         let files = vec![patch("src/a.rs"), patch("src/b.rs")];
-        let open = store.open_pull.as_mut().expect("the row opened");
+        let open = Arc::make_mut(store.open_pull.as_mut().expect("the row opened"));
         open.pull = Some(GitHubPull {
             number: 1,
             files: files.clone(),

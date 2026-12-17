@@ -5,6 +5,7 @@
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::path::PathBuf;
+use std::sync::Arc;
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
 use warp_station_core::github::{
@@ -134,7 +135,7 @@ fn open_commits_window<'a>(
     draw(cx);
     click(cx, "PR-gh-1");
     cx.update_entity(&store, |store, cx| {
-        let open = store.open_pull.as_mut().expect("the row opened");
+        let open = Arc::make_mut(store.open_pull.as_mut().expect("the row opened"));
         open.pull = Some(GitHubPull {
             number: 1,
             commits: commits.clone(),

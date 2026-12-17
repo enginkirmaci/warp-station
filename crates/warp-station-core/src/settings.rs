@@ -644,6 +644,13 @@ impl SettingsService {
         self.state.lock().unwrap().clone()
     }
 
+    /// Read the current settings graph without cloning the whole document.
+    /// Hot paths that only need one flag should use this instead of [`get`].
+    pub fn with<R>(&self, read: impl FnOnce(&AppSettings) -> R) -> R {
+        let guard = self.state.lock().unwrap();
+        read(&guard)
+    }
+
     /// Apply `mutate` to a clone of the current settings and persist the whole
     /// graph as one transition, so concurrent section updates stack instead of
     /// racing.

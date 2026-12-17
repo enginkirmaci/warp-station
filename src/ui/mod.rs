@@ -33,7 +33,10 @@ pub mod worktrees;
 pub use warpui_kit_core::{A11y, icon};
 
 use gpui::prelude::*;
-use gpui::{FontWeight, IntoElement, SharedString, Styled, Window, div, px};
+use gpui::{
+    Animation, AnimationExt as _, Div, FontWeight, IntoElement, SharedString, Styled, Window, div,
+    px,
+};
 
 /// The destructive action: `danger` fill with `on-danger` text, so it never
 /// reads as the surface's ordinary primary. `id` is the element id and the
@@ -68,6 +71,66 @@ pub fn danger_button(
 
 use crate::theme;
 use warpui_kit_core::controls;
+
+/// The frame cap for status motion that stays on screen while work runs:
+/// running checks, pipeline stages, repo scans and jobs, the titlebar activity
+/// chip and list loading. Capping a long-lived spinner keeps it from repainting
+/// its window at the display's rate; short-lived button and dialog spinners
+/// keep the kit's default.
+pub const STATUS_SPINNER_FPS: f32 = 24.;
+
+/// A running-status spinner capped at [`STATUS_SPINNER_FPS`]. Use it for the
+/// indicator that stays for as long as the work does, not for a button's own
+/// transient busy state. Reduced motion still draws the glyph without turning.
+pub fn status_spinner(
+    id: impl Into<gpui::ElementId>,
+    path: &str,
+    size: gpui::Pixels,
+    color: impl Into<gpui::Hsla>,
+) -> gpui::AnyElement {
+    warpui_kit_core::motion::spinner_at(id, path, size, color, Some(STATUS_SPINNER_FPS))
+}
+
+/// The kit's 2 px running progress line, capped at [`STATUS_SPINNER_FPS`].
+/// `motion::progress_line` sweeps at the display's rate; this draws the same
+/// track and pass with the status frame cap. Reduced motion draws the still,
+/// full-width line the kit draws.
+pub fn status_progress_line(
+    id: impl Into<gpui::ElementId>,
+    color: impl Into<gpui::Hsla>,
+) -> gpui::AnyElement {
+    let color = color.into();
+    let track = div().absolute().left_0().bottom_0().h(px(2.));
+    if warpui_kit_core::motion::reduced() {
+        return track.w_full().bg(color).into_any_element();
+    }
+    // The share of the track the line covers, as `motion::progress_line`
+    // draws it; the track clips the overhang so the line enters from nothing.
+    const PROGRESS_SHARE: f32 = 0.3;
+    track
+        .right_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(gpui::relative(PROGRESS_SHARE))
+                .bg(color)
+                .with_animation(
+                    id,
+                    Animation::new(warpui_kit_core::motion::PROGRESS)
+                        .repeat()
+                        .with_max_fps(STATUS_SPINNER_FPS),
+                    |line: Div, delta| {
+                        line.left(gpui::relative(
+                            delta * (1.0 + PROGRESS_SHARE) - PROGRESS_SHARE,
+                        ))
+                    },
+                ),
+        )
+        .into_any_element()
+}
 
 // ---- tooltips --------------------------------------------------------------
 // The kit's tooltip is the family's: `popup` on a `hairline` edge, 8/4 padding,
@@ -511,5 +574,12 @@ mod tests {
             trim_branch_label("a-very-long-branch-name-without-slashes", chars_fit(10)),
             "…t-slashes"
         );
+    }
+
+    /// Long-lived status motion is capped at 24 fps; the value is part of the
+    /// performance contract, so a silent change to it fails here.
+    #[test]
+    fn status_spinner_is_capped_at_24_fps() {
+        assert_eq!(STATUS_SPINNER_FPS, 24.);
     }
 }

@@ -112,7 +112,7 @@ fn open_files_view<'a>(
         store
     });
     store.update(cx, |store, _| {
-        store.open_pull = Some(OpenPull {
+        store.open_pull = Some(Arc::new(OpenPull {
             folder: "/probe/alpha".into(),
             item: GitHubItem {
                 number: 7,
@@ -128,7 +128,7 @@ fn open_files_view<'a>(
             failed: false,
             merging: false,
             merge_armed: false,
-        });
+        }));
         store
             .pull_diff
             .insert(("/probe/alpha".into(), 7), Some(files));

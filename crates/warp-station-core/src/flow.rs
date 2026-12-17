@@ -305,8 +305,13 @@ mod tests {
     fn a_record_round_trips_through_the_cache_file() {
         let path = temp_path("roundtrip");
         let mut cache = FlowCacheFile::default();
-        let record = cache.record("/work/alpha", "feat/flow", "2026-11-13T10:00:00+03:00");
-        record.pushed_at = Some("2026-11-13T09:50:00+03:00".into());
+        // Relative to now: the cache's TTL is 30 days, and a hardcoded
+        // fixture date would eventually be pruned before the round trip.
+        let now = chrono::Local::now();
+        let at = |minutes: i64| (now + chrono::Duration::minutes(minutes)).to_rfc3339();
+        let updated = at(0);
+        let record = cache.record("/work/alpha", "feat/flow", updated.clone());
+        record.pushed_at = Some(at(-10));
         record.pull = Some(FlowPull {
             source: ActivitySource::GitHub,
             number: 42,
@@ -315,7 +320,7 @@ mod tests {
             head: "feat/flow".into(),
             target: "main".into(),
             url: Some("https://github.com/o/alpha/pull/42".into()),
-            merged_at: Some("2026-11-13T10:02:00+03:00".into()),
+            merged_at: Some(at(2)),
         });
         record.run = Some(FlowRun {
             source: ActivitySource::GitHub,
@@ -325,7 +330,7 @@ mod tests {
             state: RunState::Succeeded,
             branch: Some("main".into()),
             url: None,
-            at: Some("2026-11-13T10:00:00+03:00".into()),
+            at: Some(updated),
         });
         save_to(&path, &cache).expect("save");
         let back = load_from(&path);

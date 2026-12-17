@@ -31,9 +31,9 @@ once-a-second beat and the window.
   closed one is launched on demand.
 - **Pomodoro.** The rail section is a live view of the warp-pomodoro door
   (`status`, `start`, `pause`, `reset`, `skip`, `focus`), polled once a second
-  only while its section is on screen, falling back to `state.json`; a closed
-  app reads as "Not running" with no error toast. Durations and the cycle live
-  in that app's settings, never here.
+  only while its section is on screen and the window is active and visible,
+  falling back to `state.json`; a closed app reads as "Not running" with no
+  error toast. Durations and the cycle live in that app's settings, never here.
 - **Notes.** Launch warp-notes with `--store` and an explicit scope: the
   titlebar, the summary and the search hits ask for `--root`, a repo's launcher
   pins `--repo <name>`, a hit adds `--note`.
@@ -51,7 +51,14 @@ once-a-second beat and the window.
 - **Automatic refresh.** `repos.auto_refresh_on_focus` and
   `repos.auto_refresh_minutes` run only while a window is focused, through the
   once-a-second beat. Each pass is the local scan plus `refresh_active_tab` and
-  never runs a `git fetch`. A hidden tab reloads when it is selected.
+  never runs a `git fetch`. A hidden tab reloads when it is selected; platform
+  tabs still honor the activity freshness TTL. The full 15-minute GitHub/Azure
+  sweep is focus-gated, deferred to the first focused tick, and single-flight.
+- **Worktrees.** The hidden Worktrees tab asks only for the cheap listing
+  (paths and labels, no per-checkout status probe), reused for 30 seconds and
+  forced by an explicit refresh. A burst of selection changes coalesces to the
+  newest repository's listing. Selecting the tab asks for the full probed rows.
+  Merge actions and worktree removals/prunes take the repository lock.
 - **Pipelines follow.** `Store::check_run_follow` re-reads the open run every
   13 s on GitHub and 20 s on Azure, and the run list every 90 s. The measured
   costs and rate-limit reserve are in the commit that set the cadence: **do not
@@ -65,9 +72,11 @@ once-a-second beat and the window.
 
 ## Tests
 
-`cargo test -p warp-station -p warp-station-core` runs the probes and the
-service crate's tests. `changes_probe` and `git_parity` read this repository's
-own history, so run them from a full clone. Probes that write settings use a
+`cargo test -p warp-station` runs the app's probes. The service crate is not a
+workspace member of the root package; run its tests with
+`cargo test --manifest-path crates/warp-station-core/Cargo.toml` (or from that
+directory). `changes_probe` and `git_parity` read this repository's own
+history, so run them from a full clone. Probes that write settings use a
 scratch `HOME`/`USERPROFILE` and a lock; `WARP_STATION_IPC_DIR` redirects the
 single-instance endpoint. The env hooks are read once at window construction
 and are listed in [`../warp-suite/docs/agents/testing-and-captures.md`](../warp-suite/docs/agents/testing-and-captures.md).

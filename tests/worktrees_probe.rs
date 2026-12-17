@@ -453,9 +453,9 @@ fn refresh_on_an_empty_listing_shows_the_tab_and_the_empty_state(cx: &mut gpui::
     assert!(
         commands.iter().any(|command| matches!(
             command,
-            NetCommand::Worktrees { folder } if folder == Path::new("/probe/repo")
+            NetCommand::WorktreesList { folder } if folder == Path::new("/probe/repo")
         )),
-        "the toolbar Refresh asks for the worktrees again"
+        "the toolbar Refresh re-asks the hidden tab's cheap worktree listing"
     );
 
     store.update(cx, |store, cx| {
@@ -513,7 +513,9 @@ fn a_reload_keeps_a_drawn_worktrees_tab(cx: &mut gpui::TestAppContext) {
         store
     });
     // the re-read is in flight when the strip draws
-    store.update(cx, |store, cx| store.load_worktrees(cx));
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx)
+    });
 
     let (_window, cx) = cx.add_window_view(|window, cx| {
         warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
@@ -704,7 +706,7 @@ fn selecting_a_repo_asks_for_its_worktrees(cx: &mut gpui::TestAppContext) {
     let take_asks = |net_rx: &async_channel::Receiver<NetCommand>| {
         let mut asks = Vec::new();
         while let Ok(command) = net_rx.try_recv() {
-            if let NetCommand::Worktrees { folder } = command {
+            if let NetCommand::WorktreesList { folder } = command {
                 asks.push(folder);
             }
         }
@@ -714,13 +716,62 @@ fn selecting_a_repo_asks_for_its_worktrees(cx: &mut gpui::TestAppContext) {
     assert_eq!(
         take_asks(&net_rx),
         vec![PathBuf::from("/probe/repo")],
-        "the selection asks for the repository's worktrees with no tab open"
+        "the selection asks for the repository's cheap worktree listing with no tab open"
     );
 
     store.update(cx, |store, cx| store.load_worktrees(cx));
     assert!(
         take_asks(&net_rx).is_empty(),
         "a re-read while the first ask is in flight does not queue a duplicate"
+    );
+}
+
+/// Rapid selection leaves only the newest repository's hidden listing in
+/// flight; the superseded repository's flag is cleared so coming back to it
+/// later asks again instead of waiting on an answer that was dropped.
+#[gpui_kit::gpui::test]
+fn a_rapid_switch_leaves_only_the_newest_hidden_listing_in_flight(cx: &mut gpui::TestAppContext) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        store.replace_repos(vec![
+            entry("alpha", "/probe/alpha"),
+            entry("beta", "/probe/beta"),
+        ]);
+        store.select_repo("/probe/alpha", cx);
+        store.select_repo("/probe/beta", cx);
+        store
+    });
+
+    let mut asks = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::WorktreesList { folder } = command {
+            asks.push(folder);
+        }
+    }
+    assert_eq!(
+        asks.last(),
+        Some(&PathBuf::from("/probe/beta")),
+        "the newest selection is the last listing asked for"
+    );
+    assert!(
+        !store.read_with(cx, |store, _| {
+            store
+                .worktree_load("/probe/alpha")
+                .is_some_and(|load| load.listing)
+        }),
+        "the superseded repository's listing flag is no longer in flight"
+    );
+    assert!(
+        store.read_with(cx, |store, _| {
+            store
+                .worktree_load("/probe/beta")
+                .is_some_and(|load| load.listing)
+        }),
+        "the newest repository's listing is in flight"
     );
 }
 
@@ -767,9 +818,9 @@ fn refresh_asks_for_worktrees_with_another_tab_showing(cx: &mut gpui::TestAppCon
     assert!(
         commands.iter().any(|command| matches!(
             command,
-            NetCommand::Worktrees { folder } if folder == Path::new("/probe/repo")
+            NetCommand::WorktreesList { folder } if folder == Path::new("/probe/repo")
         )),
-        "Refresh re-checks the worktrees while Changes is on screen"
+        "Refresh re-asks the cheap worktree listing while Changes is on screen"
     );
     assert!(
         store.read_with(cx, |store, _| store.panel_refreshing()),
@@ -784,7 +835,6 @@ fn refresh_asks_for_worktrees_with_another_tab_showing(cx: &mut gpui::TestAppCon
                 snapshot: None,
                 branches: Vec::new(),
                 recent: Vec::new(),
-                unpushed: None,
                 stashes: Vec::new(),
             },
             cx,
@@ -808,6 +858,7 @@ fn a_retry_keeps_the_old_error_until_the_new_answer(cx: &mut gpui::TestAppContex
         store.group_by_root = false;
         store.replace_repos(vec![entry("repo", "/probe/repo")]);
         store.select_repo("/probe/repo", cx);
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
         store
     });
 

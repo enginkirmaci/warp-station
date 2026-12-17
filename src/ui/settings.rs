@@ -1006,11 +1006,7 @@ impl SettingsPage {
         let live = self
             .store
             .read(cx)
-            .settings()
-            .repos
-            .repo_scan_folders
-            .clone()
-            .unwrap_or_default();
+            .settings_with(|settings| settings.repos.repo_scan_folders.clone().unwrap_or_default());
         let Some(roots) = scan_folders_to_adopt(&self.scan_folders_seed, &live, &current, focused)
         else {
             return;
@@ -1030,11 +1026,7 @@ impl SettingsPage {
         let live_roots = self
             .store
             .read(cx)
-            .settings()
-            .repos
-            .repo_scan_folders
-            .clone()
-            .unwrap_or_default();
+            .settings_with(|settings| settings.repos.repo_scan_folders.clone().unwrap_or_default());
         let scan_folders =
             merge_scan_folder_edits(&self.scan_folders_seed, &live_roots, &edited_roots);
         let excluded = Self::lines(&self.excluded_folders, cx);
@@ -1575,7 +1567,10 @@ impl SettingsPage {
                     rows.is_empty(),
                 );
                 rows.topic("Motion");
-                let reduced = self.store.read(cx).settings().general.reduce_motion;
+                let reduced = self
+                    .store
+                    .read(cx)
+                    .settings_with(|settings| settings.general.reduce_motion);
                 let store = self.store.clone();
                 rows.switch_row_with_desc(
                     "set-reduce-motion",
@@ -2908,7 +2903,9 @@ fn model_data(
         footer: None,
         fonts: theme::active_tokens(),
         accent: theme::accent_ink(),
-        show_tooltips: store.read(cx).settings().general.show_tooltips,
+        show_tooltips: store
+            .read(cx)
+            .settings_with(|settings| settings.general.show_tooltips),
         refreshing,
     }
 }
@@ -2985,7 +2982,9 @@ fn variant_data(
         footer: None,
         fonts: theme::active_tokens(),
         accent: theme::accent_ink(),
-        show_tooltips: store.read(cx).settings().general.show_tooltips,
+        show_tooltips: store
+            .read(cx)
+            .settings_with(|settings| settings.general.show_tooltips),
         refreshing: false,
     }
 }

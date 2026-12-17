@@ -18,9 +18,7 @@ impl NugetDrawer {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let folder = store
             .read(cx)
-            .settings()
-            .nuget_local
-            .watch_folder
+            .settings_with(|settings| settings.nuget_local.watch_folder.clone())
             .unwrap_or_default();
         let watch_input = cx.new(|cx| {
             InputState::new(window, cx)

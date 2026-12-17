@@ -13,6 +13,8 @@ use crate::ui::icon;
 use crate::ui::overview::HeadTriggers;
 use crate::ui::overview::RepoMenu;
 use crate::ui::resize;
+use crate::ui::status_progress_line;
+use crate::ui::status_spinner;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, ScrollHandle,
@@ -571,7 +573,10 @@ impl ReposPage {
         dialog.scanning = true;
         dialog.scanned = false;
         dialog.found.clear();
-        let settings = self.store.read(cx).settings();
+        let repos_settings = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.repos.clone());
         let _ = self
             .store
             .read(cx)
@@ -579,7 +584,7 @@ impl ReposPage {
             .send_blocking(crate::net::NetCommand::DeepScan {
                 root: root.trim().to_string(),
                 depth,
-                settings: settings.repos.clone(),
+                settings: repos_settings,
             });
         cx.notify();
     }
@@ -957,7 +962,7 @@ impl ReposPage {
                     let selector = format!("repo-strip-job-{ix}");
                     tab.debug_selector(move || selector.clone())
                         .tooltip(crate::ui::tooltip_text(crate::net::git_working_word(job)))
-                        .child(motion::spinner(
+                        .child(status_spinner(
                             SharedString::from(format!("repo-strip-spinner-{ix}")),
                             "icons/icon-spinner.svg",
                             px(theme::icon_tiny()),
@@ -1382,7 +1387,10 @@ impl ReposPage {
                 "icons/icon-plus.svg",
                 false,
                 cx.listener(|this, _, window, cx| {
-                    let depth = this.store.read(cx).settings().repos.max_scan_depth;
+                    let depth = this
+                        .store
+                        .read(cx)
+                        .settings_with(|settings| settings.repos.max_scan_depth);
                     this.dialog = Some(Dialog::AddRepo(AddRepoDialog::new(window, depth, cx)));
                     cx.notify();
                 }),
@@ -1610,7 +1618,7 @@ impl ReposPage {
                 theme::hairline()
             })
             .when(scanning, |head| {
-                head.child(motion::progress_line("list-progress", theme::accent()))
+                head.child(status_progress_line("list-progress", theme::accent()))
             })
             .child(
                 div()
@@ -1733,7 +1741,7 @@ impl ReposPage {
             (
                 store.sort_mode,
                 store.sort_ascending,
-                store.settings().repos.enable_github,
+                store.settings_with(|settings| settings.repos.enable_github),
             )
         };
         let mut menu = div()
@@ -1878,7 +1886,7 @@ fn icon_action(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(motion::spinner(
+                .child(status_spinner(
                     SharedString::from(format!("{id}-spin")),
                     icon_path,
                     px(theme::icon_medium()),

@@ -41,7 +41,15 @@ pub struct PomodoroPage {
     dir: PathBuf,
     /// The last snapshot read; `None` until the first poll answers.
     status: Option<PomodoroStatus>,
-    /// The section is on screen. The poll loop runs only while this is true.
+    /// The section is selected on screen.
+    section_active: bool,
+    /// The window is focused by the OS, from the window's activation observer.
+    window_active: bool,
+    /// The platform is presenting the window, from the window's visibility
+    /// observer (false while minimized or hidden).
+    window_visible: bool,
+    /// The poll loop runs: the section is selected and the window is both
+    /// active and visible.
     active: bool,
     /// Bumped whenever the loop is parked, so an in-flight lap stops instead
     /// of overwriting a newer one.
@@ -57,6 +65,11 @@ impl PomodoroPage {
             store,
             dir: app_dir(),
             status: None,
+            section_active: false,
+            // wired to the real window state when the window builds the page;
+            // a page that is never wired keeps the old select-means-poll rule
+            window_active: true,
+            window_visible: true,
             active: false,
             generation: 0,
             busy: false,
@@ -66,7 +79,22 @@ impl PomodoroPage {
     /// The window tells the page when its section is on screen: the poll loop
     /// starts on the rising edge and parks on the falling one. Called from the
     /// window's render, so it is a no-op unless the state actually changed.
-    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+    pub fn set_section_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.section_active = active;
+        self.refresh_active(cx);
+    }
+
+    /// The window reports its focus and visibility from the compositor's
+    /// activation/visibility observers, not a per-frame poll: a minimized or
+    /// unfocused window parks the loop, and regaining focus resumes it at once.
+    pub fn set_window_state(&mut self, active: bool, visible: bool, cx: &mut Context<Self>) {
+        self.window_active = active;
+        self.window_visible = visible;
+        self.refresh_active(cx);
+    }
+
+    fn refresh_active(&mut self, cx: &mut Context<Self>) {
+        let active = self.section_active && self.window_active && self.window_visible;
         if self.active == active {
             return;
         }
@@ -80,6 +108,14 @@ impl PomodoroPage {
         let dir = self.dir.clone();
         cx.spawn(async move |this, cx| {
             loop {
+                // the section or the window may have been left while this
+                // lap waited on its timer: stop before touching the door/file
+                let alive = this
+                    .update(cx, |page, _| page.active && page.generation == generation)
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
                 // the door (or the file) is read on the background executor:
                 // a 400 ms connect timeout must never run on the UI thread
                 let read_dir = dir.clone();
@@ -203,7 +239,10 @@ impl PomodoroPage {
         }
         self.busy = true;
         cx.notify();
-        let executable = self.store.read(cx).settings().pomodoro.executable;
+        let executable = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.pomodoro.executable.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -224,7 +263,10 @@ impl PomodoroPage {
 
 impl Render for PomodoroPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let executable = self.store.read(cx).settings().pomodoro.executable;
+        let executable = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.pomodoro.executable.clone());
         let executable = executable.trim().to_string();
         let installed = warp_station_core::exe::locate(&executable).is_some();
         let snapshot = self.status.as_ref().map(|status| status.snapshot.clone());

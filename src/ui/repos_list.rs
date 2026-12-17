@@ -9,6 +9,7 @@ use crate::theme;
 use crate::ui::A11y;
 use crate::ui::icon;
 use crate::ui::launchers::{self, Launcher};
+use crate::ui::status_spinner;
 use gpui::prelude::*;
 use gpui::{Entity, FontWeight, Rgba, ScrollHandle, SharedString, div, px};
 use warp_station_core::azure::AzureSnapshot;
@@ -67,7 +68,7 @@ fn cloning_row(ix: usize, name: &str) -> impl IntoElement + use<> {
                 .tooltip(crate::ui::tooltip_text("Cloning repository"))
                 .flex()
                 .items_center()
-                .child(motion::spinner(
+                .child(status_spinner(
                     SharedString::from(format!("repo-cloning-spinner-{ix}")),
                     "icons/icon-spinner.svg",
                     px(theme::icon_tiny()),
@@ -107,7 +108,13 @@ pub fn render(
         list = list.child(cloning_row(ix, name));
     }
 
-    let settings = store.settings();
+    let (enable_github, enable_azure, show_tooltips) = store.settings_with(|settings| {
+        (
+            settings.repos.enable_github,
+            settings.repos.enable_azure_devops,
+            settings.general.show_tooltips,
+        )
+    });
     let soloed = store.group_filter.as_deref();
     // one set for the whole list: a per-row `repo_tabs` scan is O(tabs) each
     let tabbed: std::collections::HashSet<&str> = store
@@ -141,7 +148,7 @@ pub fn render(
                     let azure = store
                         .azure_by_folder
                         .get(folder.as_ref())
-                        .filter(|_| settings.repos.enable_azure_devops)
+                        .filter(|_| enable_azure)
                         .map(|snapshot| snapshot.as_ref());
                     let warp_titles = store
                         .warp_running
@@ -149,10 +156,10 @@ pub fn render(
                         .filter(|status| !status.running.is_empty())
                         .map(|status| status.running.join(", "));
                     let facts = RowFacts {
-                        github: settings.repos.enable_github,
+                        github: enable_github,
                         azure,
                         warp_titles,
-                        show_tooltips: settings.general.show_tooltips,
+                        show_tooltips,
                         tabbed: tabbed.contains(folder.as_ref()),
                         job: store.git_jobs.get(folder.as_ref()).copied(),
                         star_press: store
@@ -160,7 +167,9 @@ pub fn render(
                             .as_ref()
                             .filter(|(pressed, _)| pressed == folder.as_ref())
                             .map(|(_, presses)| *presses),
-                        primary: Some(launchers::primary(&settings, repo)),
+                        primary: Some(
+                            store.settings_with(|settings| launchers::primary(settings, repo)),
+                        ),
                     };
                     list = list.child(repo_row(repo, row_ix, selected, &facts, store_entity, page));
                 }
@@ -175,11 +184,13 @@ pub fn render(
 fn empty_list(store: &Store) -> gpui::AnyElement {
     let filtered =
         !store.tag_filters.is_empty() || store.group_filter.is_some() || store.attention_only;
-    let has_folders = store
-        .settings()
-        .repos
-        .repo_scan_folders
-        .is_some_and(|folders| !folders.is_empty());
+    let has_folders = store.settings_with(|settings| {
+        settings
+            .repos
+            .repo_scan_folders
+            .as_ref()
+            .is_some_and(|folders| !folders.is_empty())
+    });
     let text = if store.scanning {
         "Scanning folders…"
     } else if filtered {
@@ -699,7 +710,7 @@ fn repo_row(
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(motion::spinner(
+                            .child(status_spinner(
                                 SharedString::from(format!("repo-row-spinner-{row_ix}")),
                                 "icons/icon-spinner.svg",
                                 px(theme::icon_tiny()),

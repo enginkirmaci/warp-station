@@ -16,6 +16,7 @@ use crate::ui::pr_issues::ItemListView;
 use crate::ui::pull_request::PullRequestView;
 use crate::ui::readme::ReadmeView;
 use crate::ui::repos::ReposPage;
+use crate::ui::status_progress_line;
 use crate::ui::worktrees::WorktreesView;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, px};
@@ -144,8 +145,13 @@ pub fn render(
     };
 
     let folder = repo.folder_path.to_string_lossy().to_string();
-    let settings = store.settings();
-    let launchers = launchers::launchers(&settings, repo);
+    let (launchers, enable_github, enable_azure) = store.settings_with(|settings| {
+        (
+            launchers::launchers(settings, repo),
+            settings.repos.enable_github,
+            settings.repos.enable_azure_devops,
+        )
+    });
     let active = store.active_detail_tab();
     let head_state = HeadState {
         filled: matches!(active, WorkspaceTab::Overview),
@@ -201,8 +207,8 @@ pub fn render(
         )
         .child(crate::ui::repos_list::stats(
             repo,
-            settings.repos.enable_github,
-            settings.repos.enable_azure_devops,
+            enable_github,
+            enable_azure,
             None,
         ));
 
@@ -225,7 +231,7 @@ pub fn render(
         .child(sub)
         .child(strip)
         .when(store.git_jobs.contains_key(&folder), |head| {
-            head.child(motion::progress_line("detail-progress", theme::accent()))
+            head.child(status_progress_line("detail-progress", theme::accent()))
         });
 
     // the merge editor is a mode of the detail, not a tab: it opens from the

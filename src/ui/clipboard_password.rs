@@ -33,13 +33,18 @@ pub fn stored_password(settings: &warp_station_core::settings::AppSettings) -> O
 
 /// Copies the stored password and returns the toast text.
 pub fn copy_stored_password(store: &Entity<Store>, cx: &mut App) -> &'static str {
-    let settings = store.read(cx).settings();
+    let (enabled, stored) = store.read(cx).settings_with(|settings| {
+        (
+            settings.clipboard_password.enable_clipboard_password,
+            stored_password(settings),
+        )
+    });
     // the Settings switch is the master: with it off the key copies nothing,
     // even when a password from an earlier session is still in the file
-    if !settings.clipboard_password.enable_clipboard_password {
+    if !enabled {
         return "Clipboard Password is off";
     }
-    match stored_password(&settings) {
+    match stored {
         Some(password) => {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(password));
             "Password copied to clipboard"
@@ -58,7 +63,9 @@ fn status_line(has_stored: bool) -> &'static str {
 
 impl ClipboardPasswordDrawer {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let has_stored = stored_password(&store.read(cx).settings()).is_some();
+        let has_stored = store
+            .read(cx)
+            .settings_with(|settings| stored_password(settings).is_some());
         let password = cx.new(|cx| {
             let state = InputState::new(window, cx).masked(true);
             if has_stored {
@@ -133,7 +140,10 @@ impl Render for ClipboardPasswordDrawer {
             self.password
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
-        let stored = stored_password(&self.store.read(cx).settings()).is_some();
+        let stored = self
+            .store
+            .read(cx)
+            .settings_with(|settings| stored_password(settings).is_some());
         // the confirm state auto-expires so the page never sits in a
         // destructive "armed" look after the user has moved on
         let clear_armed = self
@@ -259,10 +269,9 @@ impl Render for ClipboardPasswordDrawer {
                                         let _ = this.update(cx, |this, cx| {
                                             if this.clear_armed == Some(armed_at) {
                                                 this.clear_armed = None;
-                                                let stored = stored_password(
-                                                    &this.store.read(cx).settings(),
-                                                )
-                                                .is_some();
+                                                let stored = this.store.read(cx).settings_with(
+                                                    |settings| stored_password(settings).is_some(),
+                                                );
                                                 this.status = status_line(stored).to_string();
                                                 cx.notify();
                                             }

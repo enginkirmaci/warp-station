@@ -104,6 +104,13 @@ impl FakeDoor {
     fn commands(&self) -> Vec<String> {
         self.log.lock().expect("log").clone()
     }
+
+    fn status_polls(&self) -> usize {
+        self.commands()
+            .iter()
+            .filter(|cmd| *cmd == "status")
+            .count()
+    }
 }
 
 impl Drop for FakeDoor {
@@ -210,6 +217,10 @@ fn open_window<'a>(
     let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service(name, settings_json)));
     let handle = store.clone();
     let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
+    // a probe window opens focused like the running app; the poll follows the
+    // window's activation, not the test harness's default inactive window
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     (store, cx)
 }
 
@@ -385,6 +396,127 @@ fn a_closed_app_reads_as_not_running_without_a_toast(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("toast-stack").is_none(),
         "a closed app never toasts"
+    );
+}
+
+/// The poll parks while the window is unfocused and resumes when it is
+/// activated again; leaving the section parks it too. The last snapshot stays
+/// on screen while parked.
+#[gpui_kit::gpui::test]
+fn polling_parks_while_unfocused_and_resumes_on_activation(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let door = FakeDoor::start();
+    // SAFETY: see the live-snapshot probe
+    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
+    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
+    let (_store, cx) = open_window(cx, "unfocused", "{}");
+    match original {
+        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
+        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    }
+
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    cx.debug_bounds("pomodoro-status-Running")
+        .expect("the focused window polls the live door");
+    let polls_while_focused = door.status_polls();
+    assert!(polls_while_focused >= 1, "the focused page polls");
+
+    // blur the window: the loop parks and stops opening the door
+    cx.deactivate_window();
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        door.status_polls(),
+        polls_while_focused,
+        "an unfocused window makes no poll laps"
+    );
+    cx.debug_bounds("pomodoro-status-Running")
+        .expect("the last known status stays on screen");
+    assert!(
+        cx.debug_bounds("toast-stack").is_none(),
+        "parking the poll raises no toast"
+    );
+
+    // focus it again: the loop resumes at once
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    draw(cx);
+    draw(cx);
+    assert!(
+        door.status_polls() > polls_while_focused,
+        "reactivation resumes polling: {:?}",
+        door.commands()
+    );
+    cx.debug_bounds("pomodoro-status-Running")
+        .expect("the resumed poll renders the live snapshot");
+
+    // leaving the section parks the loop even while the window is focused
+    click(cx, "rail-summary");
+    let polls_when_left = door.status_polls();
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        door.status_polls(),
+        polls_when_left,
+        "the hidden section makes no poll laps"
+    );
+}
+
+/// A minimized/occluded window reports hidden visibility: the poll parks and
+/// resumes when the platform shows it again.
+#[gpui_kit::gpui::test]
+fn polling_parks_while_the_window_is_hidden(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let door = FakeDoor::start();
+    // SAFETY: see the live-snapshot probe
+    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
+    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
+    let (_store, cx) = open_window(cx, "hidden", "{}");
+    match original {
+        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
+        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    }
+
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    let visible_polls = door.status_polls();
+    assert!(visible_polls >= 1, "the visible page polls");
+
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        door.status_polls(),
+        visible_polls,
+        "a hidden (minimized) window makes no poll laps"
+    );
+    cx.debug_bounds("pomodoro-status-Running")
+        .expect("the last known status stays on screen");
+
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    draw(cx);
+    draw(cx);
+    assert!(
+        door.status_polls() > visible_polls,
+        "becoming visible again resumes polling: {:?}",
+        door.commands()
     );
 }
 

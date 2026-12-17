@@ -7,13 +7,18 @@ use crate::git::read;
 use crate::model::WorktreeRow;
 use std::path::Path;
 
+fn entries(folder: &Path) -> Result<Vec<warpui_kit_worktree::Worktree>, String> {
+    warpui_kit_worktree::list(folder)
+        .map(|entries| entries.into_iter().filter(|entry| !entry.main).collect())
+        .map_err(|err| format!("{err:#}"))
+}
+
 /// The repository's linked worktrees, its own checkout excluded, each with its
-/// uncommitted count and its distance from upstream.
+/// uncommitted count and its distance from upstream. This probes every
+/// checkout; the hidden-tab listing uses [`listing`] instead.
 pub fn rows(folder: &Path) -> Result<Vec<WorktreeRow>, String> {
-    let entries = warpui_kit_worktree::list(folder).map_err(|err| format!("{err:#}"))?;
-    Ok(entries
+    Ok(entries(folder)?
         .into_iter()
-        .filter(|entry| !entry.main)
         .map(|entry| {
             // the same probe the repository row runs, so a worktree's numbers
             // read the same way its repository's do
@@ -25,6 +30,22 @@ pub fn rows(folder: &Path) -> Result<Vec<WorktreeRow>, String> {
                 ahead: probe.as_ref().map_or(0, |probe| probe.ahead_count),
                 behind: probe.as_ref().map_or(0, |probe| probe.behind_count),
             }
+        })
+        .collect())
+}
+
+/// The cheap worktree listing: paths and labels only, no status or
+/// ahead/behind probe per checkout. Used while the Worktrees tab is hidden;
+/// opening the tab asks for [`rows`] instead.
+pub fn listing(folder: &Path) -> Result<Vec<WorktreeRow>, String> {
+    Ok(entries(folder)?
+        .into_iter()
+        .map(|entry| WorktreeRow {
+            path: entry.path.to_string_lossy().to_string(),
+            branch: entry.label(),
+            dirty: 0,
+            ahead: 0,
+            behind: 0,
         })
         .collect())
 }
