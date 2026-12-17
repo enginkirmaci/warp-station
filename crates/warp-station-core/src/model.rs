@@ -90,6 +90,26 @@ pub struct GitCommitDetails {
     pub hash: String,
     pub files: Vec<GitChangedFile>,
     pub body: Option<String>,
+    /// True when the diff had more deltas than the eager line-stat budget:
+    /// the rows past the budget carry `None` counts and the totals below
+    /// would be an undercount, so callers must not present them as exact.
+    pub stats_truncated: bool,
+}
+
+impl GitCommitDetails {
+    /// `+adds −dels` across the commit, or `None` when the line-stat cap
+    /// stopped before every changed file had counts.
+    pub fn line_counts(&self) -> Option<(u64, u64)> {
+        if self.stats_truncated {
+            return None;
+        }
+        Some(self.files.iter().fold((0, 0), |(adds, dels), file| {
+            (
+                adds + u64::from(file.additions.unwrap_or(0)),
+                dels + u64::from(file.deletions.unwrap_or(0)),
+            )
+        }))
+    }
 }
 
 /// One repo's parsed change probes: the status entries shaped for the flat
@@ -237,6 +257,10 @@ impl CompareCommit {
 pub struct ComparePreview {
     pub files: Vec<GitChangedFile>,
     pub commits: Vec<CompareCommit>,
+    /// True when more deltas existed than the eager line-stat budget: files
+    /// past the budget keep their row with `None` counts, and the totals are
+    /// not exact.
+    pub stats_truncated: bool,
 }
 
 impl ComparePreview {
@@ -244,14 +268,18 @@ impl ComparePreview {
         self.files.is_empty() && self.commits.is_empty()
     }
 
-    /// `+adds −dels` across the preview.
-    pub fn line_counts(&self) -> (u64, u64) {
-        self.files.iter().fold((0, 0), |(adds, dels), file| {
+    /// `+adds −dels` across the preview, or `None` when the line-stat cap
+    /// stopped before every file had counts.
+    pub fn line_counts(&self) -> Option<(u64, u64)> {
+        if self.stats_truncated {
+            return None;
+        }
+        Some(self.files.iter().fold((0, 0), |(adds, dels), file| {
             (
                 adds + u64::from(file.additions.unwrap_or(0)),
                 dels + u64::from(file.deletions.unwrap_or(0)),
             )
-        })
+        }))
     }
 }
 

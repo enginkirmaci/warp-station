@@ -80,7 +80,19 @@ pub async fn run_code_search(
     })
     .await;
     let output = match result {
-        Ok(out) => out.stdout,
+        Ok(out) => {
+            if !output_is_complete(&out) {
+                tracing::warn!(
+                    "code search did not complete (timed_out={}, cancelled={}, incomplete={}); \
+                     dropping partial output",
+                    out.timed_out,
+                    out.cancelled,
+                    out.incomplete
+                );
+                return Vec::new();
+            }
+            out.stdout
+        }
         Err(err) => {
             tracing::warn!("code search spawn failed: {err:#}");
             return Vec::new();
@@ -97,6 +109,13 @@ pub async fn run_code_search(
         }
     }
     hits
+}
+
+/// Whether a finished ripgrep run may be parsed. A timeout, cancel, or a
+/// drain that timed out leaves only part of the `--json` stream; the popup
+/// keeps its other results instead of showing half a sweep.
+fn output_is_complete(result: &process::ProcessRunResult) -> bool {
+    !(result.timed_out || result.cancelled || result.incomplete)
 }
 
 /// Parses one rg `--json` line; only `type == "match"` events produce hits.
@@ -332,6 +351,28 @@ mod tests {
         let at = utf8.find("needle").unwrap();
         let (excerpt, start, end) = excerpt_around(utf8, at, at + 6).unwrap();
         assert_eq!(&excerpt[start..end], "needle");
+    }
+
+    /// A stopped or short sweep is not a complete answer: parsing its partial
+    /// stdout would show half the popup's results as if the search had ended.
+    #[test]
+    fn a_stopped_or_partial_sweep_is_not_parsed() {
+        let result = |timed_out, cancelled, incomplete| process::ProcessRunResult {
+            exit_code: None,
+            stdout: "{\"type\":\"match\"}\n".to_string(),
+            stderr: String::new(),
+            timed_out,
+            cancelled,
+            truncated: false,
+            incomplete,
+        };
+        assert!(!output_is_complete(&result(true, false, false)));
+        assert!(!output_is_complete(&result(false, true, false)));
+        assert!(!output_is_complete(&result(false, false, true)));
+        assert!(
+            output_is_complete(&result(false, false, false)),
+            "a complete run is still parsed"
+        );
     }
 
     #[tokio::test]

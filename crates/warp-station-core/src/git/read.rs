@@ -19,13 +19,61 @@ pub const COMMIT_BODY_READ_CAP: usize = 16 * 1024;
 /// Prompt cap for the commit-message wand's staged patch head.
 pub const COMMIT_PROMPT_PATCH_CAP: usize = 8000;
 
-/// Upper bound on commits examined for one day's activity.
+/// Upper bound on commits visited when computing unpushed hashes. History
+/// lists at most 200 commits, so the first 2,000 commits reachable from the
+/// local tips cover the visible rows; unpushed history deeper than the cap is
+/// left unflagged instead of walking an unbounded revwalk.
+pub const UNPUSHED_WALK_CAP: usize = 2000;
+
+/// Upper bound on commits examined for one day's activity. Commit timestamps
+/// are not monotonic across merges, rebases or clock skew, so the walk cannot
+/// stop early when it sees an older commit; instead it keeps this fixed bound
+/// and only builds a diff for commits whose date is the target day.
 const MAX_DAY_SCAN_COMMITS: usize = 2000;
 
-/// Per-commit file entries fed to the daily-summary prompt.
+/// Per-commit file entries fed to the daily-summary prompt. Line stats are
+/// computed only for these leading deltas; the rest of the commit's files are
+/// never patched and are not listed.
 const MAX_DAY_COMMIT_FILE_ENTRIES: usize = 40;
 
 const PATCH_TRUNCATION_SUFFIX: &str = "\n… (patch truncated)";
+
+// Test-only probe counters so the bounds tests can assert that skipped rows
+// and non-matching days do no patch/diff work without relying on timing.
+// They are per-thread because Rust runs unit tests in parallel.
+#[cfg(test)]
+thread_local! {
+    static PATCH_LINE_STAT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DAY_DIFF_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_patch_line_stat_work() {
+    PATCH_LINE_STAT_WORK.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_patch_line_stat_work() {}
+
+#[cfg(test)]
+fn take_patch_line_stat_work() -> usize {
+    PATCH_LINE_STAT_WORK.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn note_day_diff_work() {
+    DAY_DIFF_WORK.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_day_diff_work() {}
+
+#[cfg(test)]
+fn take_day_diff_work() -> usize {
+    DAY_DIFF_WORK.with(|count| count.replace(0))
+}
 
 /// One repo's status probe: branch, change count, ahead/behind vs the upstream
 /// as of the last fetch, the last commit's committer time, whether any remote
@@ -52,60 +100,83 @@ pub fn probe(folder: &Path) -> Option<Probe> {
         let mut opts = StatusOptions::new();
         status_options(&mut opts);
         let statuses = repo.statuses(Some(&mut opts)).ok()?;
-        let modified = statuses.len() as u32;
-
-        let head = repo.find_reference("HEAD").ok()?;
-        // git2 returns Ok(None) for a direct (detached) HEAD; `is_err()`
-        // would miss it and report the literal "HEAD"
-        let detached = head.symbolic_target().ok().flatten().is_none();
-        let resolved = head.resolve().ok()?;
-        let branch_name = if detached {
-            "(detached)".to_string()
-        } else {
-            resolved.shorthand().ok().unwrap_or("HEAD").to_string()
-        };
-
-        let has_remote = repo.remotes().map(|r| !r.is_empty()).unwrap_or(false);
-        let branch_on_remote = has_remote
-            && !detached
-            && repo
-                .branches(Some(git2::BranchType::Remote))
-                .ok()
-                .is_some_and(|mut branches| {
-                    branches.any(|b| {
-                        b.ok()
-                            .and_then(|(b, _)| b.name().ok().flatten().map(str::to_string))
-                            .is_some_and(|name| name.ends_with(&format!("/{branch_name}")))
-                    })
-                });
-
-        let (ahead, behind) = if detached {
-            (0, 0)
-        } else {
-            ahead_behind(repo, &resolved)
-        };
-
-        let github_web_url = repo
-            .find_remote("origin")
-            .ok()
-            .and_then(|remote| remote.url().ok().and_then(github_web_url_from_remote));
-
-        Some(Probe {
-            branch_name: Some(branch_name),
-            modified_count: modified,
-            ahead_count: ahead,
-            behind_count: behind,
-            last_commit_at: resolved.peel_to_commit().ok().map(|c| to_local(c.time())),
-            has_remote,
-            branch_on_remote,
-            github_web_url,
-            // the operation, not the unmerged index: once every path is
-            // staged the operation is still stopped and only Continue or
-            // Abort ends it, so the Merge page has to stay reachable
-            merge: MergeOperation::of_state(repo.state()),
-        })
+        probe_from_statuses(repo, &statuses)
     })
     .flatten()
+}
+
+/// The status walk is already done: build the row probe from it, so the
+/// combined workspace read does not scan the same repository twice.
+fn probe_from_statuses(repo: &Repository, statuses: &git2::Statuses<'_>) -> Option<Probe> {
+    let modified = statuses.len() as u32;
+
+    let head = repo.find_reference("HEAD").ok()?;
+    // git2 returns Ok(None) for a direct (detached) HEAD; `is_err()`
+    // would miss it and report the literal "HEAD"
+    let detached = head.symbolic_target().ok().flatten().is_none();
+    let resolved = head.resolve().ok()?;
+    let branch_name = if detached {
+        "(detached)".to_string()
+    } else {
+        resolved.shorthand().ok().unwrap_or("HEAD").to_string()
+    };
+
+    let remotes: Vec<String> = repo
+        .remotes()
+        .map(|r| {
+            r.iter()
+                .filter_map(|name| name.ok().flatten().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_remote = !remotes.is_empty();
+    let branch_on_remote = has_remote
+        && !detached
+        && repo
+            .branches(Some(git2::BranchType::Remote))
+            .ok()
+            .is_some_and(|mut branches| {
+                branches.any(|b| {
+                    let Ok((b, _)) = b else { return false };
+                    let Some(name) = b.name().ok().flatten() else {
+                        return false;
+                    };
+                    // A remote-tracking branch is named `<remote>/<branch>`;
+                    // compare the whole remainder so local `main` is not
+                    // published by an unrelated `origin/release/main`.
+                    remotes.iter().any(|remote| {
+                        name.strip_prefix(remote)
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .is_some_and(|branch| branch == branch_name)
+                    })
+                })
+            });
+
+    let (ahead, behind) = if detached {
+        (0, 0)
+    } else {
+        ahead_behind(repo, &resolved)
+    };
+
+    let github_web_url = repo
+        .find_remote("origin")
+        .ok()
+        .and_then(|remote| remote.url().ok().and_then(github_web_url_from_remote));
+
+    Some(Probe {
+        branch_name: Some(branch_name),
+        modified_count: modified,
+        ahead_count: ahead,
+        behind_count: behind,
+        last_commit_at: resolved.peel_to_commit().ok().map(|c| to_local(c.time())),
+        has_remote,
+        branch_on_remote,
+        github_web_url,
+        // the operation, not the unmerged index: once every path is
+        // staged the operation is still stopped and only Continue or
+        // Abort ends it, so the Merge page has to stay reachable
+        merge: MergeOperation::of_state(repo.state()),
+    })
 }
 
 /// A repository's GitHub web page, derived from its `remote.origin.url`.
@@ -209,68 +280,93 @@ pub fn change_snapshot(folder: &Path) -> Option<GitChangeSnapshot> {
         let mut opts = StatusOptions::new();
         status_options(&mut opts);
         let statuses = repo.statuses(Some(&mut opts)).ok()?;
-        let mut snapshot = GitChangeSnapshot::default();
-        if statuses.is_empty() {
-            return Some(snapshot);
-        }
-        // Per-side sizes while shaping the rows: each side earns its line
-        // counts on its own (a ten-file index under a 10k-file worktree still
-        // shows gutters), and past the cap the counts are decoration — see
-        // MAX_EAGER_COUNTS. Building the diff is most of it: with untracked
-        // content libgit2 reads every untracked file to count it.
-        let mut index_side = 0usize;
-        let mut worktree_side = 0usize;
-        for entry in statuses.iter() {
-            let state = entry.status();
-            if state.intersects(
-                git2::Status::INDEX_NEW
-                    | git2::Status::INDEX_MODIFIED
-                    | git2::Status::INDEX_DELETED
-                    | git2::Status::INDEX_RENAMED
-                    | git2::Status::INDEX_TYPECHANGE,
-            ) {
-                index_side += 1;
-            }
-            if state.intersects(
-                git2::Status::WT_NEW
-                    | git2::Status::WT_MODIFIED
-                    | git2::Status::WT_DELETED
-                    | git2::Status::WT_RENAMED
-                    | git2::Status::WT_TYPECHANGE
-                    | git2::Status::CONFLICTED,
-            ) {
-                worktree_side += 1;
-            }
-            describe_status_entry(entry, &mut snapshot);
-        }
+        change_snapshot_from_statuses(repo, &statuses)
+    })
+    .flatten()
+}
 
-        // Worktree diff = index vs worktree (git diff); cached = HEAD vs index
-        // (git diff --cached). Untracked rows join the worktree side so their
-        // gutters carry the file's line count, like the staged view's.
-        let index = repo.index().ok()?;
-        if worktree_side <= MAX_EAGER_COUNTS {
-            let mut diff_opts = diff_options(repo);
-            diff_opts
-                .include_untracked(true)
-                .recurse_untracked_dirs(true)
-                .show_untracked_content(true);
-            if let Ok(mut diff) = repo.diff_index_to_workdir(Some(&index), Some(&mut diff_opts)) {
-                let _ = find_renames(&mut diff);
-                snapshot.worktree_counts = numstat_counts(&diff);
-            }
+fn change_snapshot_from_statuses(
+    repo: &Repository,
+    statuses: &git2::Statuses<'_>,
+) -> Option<GitChangeSnapshot> {
+    let mut snapshot = GitChangeSnapshot::default();
+    if statuses.is_empty() {
+        return Some(snapshot);
+    }
+    // Per-side sizes while shaping the rows: each side earns its line
+    // counts on its own (a ten-file index under a 10k-file worktree still
+    // shows gutters), and past the cap the counts are decoration — see
+    // MAX_EAGER_COUNTS. Building the diff is most of it: with untracked
+    // content libgit2 reads every untracked file to count it.
+    let mut index_side = 0usize;
+    let mut worktree_side = 0usize;
+    for entry in statuses.iter() {
+        let state = entry.status();
+        if state.intersects(
+            git2::Status::INDEX_NEW
+                | git2::Status::INDEX_MODIFIED
+                | git2::Status::INDEX_DELETED
+                | git2::Status::INDEX_RENAMED
+                | git2::Status::INDEX_TYPECHANGE,
+        ) {
+            index_side += 1;
         }
+        if state.intersects(
+            git2::Status::WT_NEW
+                | git2::Status::WT_MODIFIED
+                | git2::Status::WT_DELETED
+                | git2::Status::WT_RENAMED
+                | git2::Status::WT_TYPECHANGE
+                | git2::Status::CONFLICTED,
+        ) {
+            worktree_side += 1;
+        }
+        describe_status_entry(entry, &mut snapshot);
+    }
 
-        if index_side <= MAX_EAGER_COUNTS {
-            let head_tree = head_tree(repo);
-            let mut diff_opts = diff_options(repo);
-            if let Ok(mut diff) =
-                repo.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut diff_opts))
-            {
-                let _ = find_renames(&mut diff);
-                snapshot.cached_counts = numstat_counts(&diff);
-            }
+    // Worktree diff = index vs worktree (git diff); cached = HEAD vs index
+    // (git diff --cached). Untracked rows join the worktree side so their
+    // gutters carry the file's line count, like the staged view's.
+    let index = repo.index().ok()?;
+    if worktree_side <= MAX_EAGER_COUNTS {
+        let mut diff_opts = diff_options(repo);
+        diff_opts
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        if let Ok(mut diff) = repo.diff_index_to_workdir(Some(&index), Some(&mut diff_opts)) {
+            let _ = find_renames(&mut diff);
+            snapshot.worktree_counts = numstat_counts(&diff);
         }
-        Some(snapshot)
+    }
+
+    if index_side <= MAX_EAGER_COUNTS {
+        let head_tree = head_tree(repo);
+        let mut diff_opts = diff_options(repo);
+        if let Ok(mut diff) =
+            repo.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut diff_opts))
+        {
+            let _ = find_renames(&mut diff);
+            snapshot.cached_counts = numstat_counts(&diff);
+        }
+    }
+    Some(snapshot)
+}
+
+/// The combined workspace read: one status walk feeds both the row probe and
+/// the Changes snapshot, so selecting or refreshing a repository does not pay
+/// two full worktree scans.
+pub fn probe_and_change_snapshot(
+    folder: &Path,
+) -> Option<(Option<Probe>, Option<GitChangeSnapshot>)> {
+    with_repo(folder, |repo| {
+        let mut opts = StatusOptions::new();
+        status_options(&mut opts);
+        let statuses = repo.statuses(Some(&mut opts)).ok()?;
+        Some((
+            probe_from_statuses(repo, &statuses),
+            change_snapshot_from_statuses(repo, &statuses),
+        ))
     })
     .flatten()
 }
@@ -282,6 +378,12 @@ pub fn change_snapshot(folder: &Path) -> Option<GitChangeSnapshot> {
 /// status letter and the diff pane still builds one file's patch when it is
 /// picked.
 const MAX_EAGER_COUNTS: usize = 500;
+
+/// Upper bound on deltas in one diff that earn per-file patch line counts in
+/// [`files_from_diff`]. Same 500-file budget as [`MAX_EAGER_COUNTS`]: every
+/// delta still lists a row, but past the cap `additions`/`deletions` stay
+/// `None` so a huge commit or compare does not build a patch for every file.
+pub const MAX_DIFF_LINE_STAT_FILES: usize = MAX_EAGER_COUNTS;
 
 /// Local then remote-tracking branches, each group name-sorted, HEAD aliases
 /// dropped.
@@ -348,6 +450,7 @@ pub fn compare(folder: &Path, base: &str, head: &str) -> Option<ComparePreview> 
             .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut options))
             .ok()?;
         find_renames(&mut diff).ok();
+        let stats_truncated = diff.deltas().len() > MAX_DIFF_LINE_STAT_FILES;
         let mut files = files_from_diff(&diff);
         for (file, delta) in files.iter_mut().zip(diff.deltas()) {
             file.status_code = delta_letter(delta.status()).to_string();
@@ -355,6 +458,7 @@ pub fn compare(folder: &Path, base: &str, head: &str) -> Option<ComparePreview> 
         Some(ComparePreview {
             files,
             commits: compare_commits(repo, head_oid, merge_base),
+            stats_truncated,
         })
     })
     .flatten()
@@ -469,6 +573,7 @@ pub fn commit_details(folder: &Path, hash: &str) -> Option<GitCommitDetails> {
     with_repo(folder, |repo| {
         let commit = find_commit(repo, hash)?;
         let mut files = Vec::new();
+        let mut stats_truncated = false;
         if commit.parent_count() <= 1 {
             let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
             let tree = commit.tree().ok()?;
@@ -477,6 +582,7 @@ pub fn commit_details(folder: &Path, hash: &str) -> Option<GitCommitDetails> {
                 repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
                 && find_renames(&mut diff).is_ok()
             {
+                stats_truncated = diff.deltas().len() > MAX_DIFF_LINE_STAT_FILES;
                 files = files_from_diff(&diff);
             }
         }
@@ -484,6 +590,7 @@ pub fn commit_details(folder: &Path, hash: &str) -> Option<GitCommitDetails> {
             hash: hash.to_string(),
             files,
             body: message_body(commit.message().unwrap_or_default()),
+            stats_truncated,
         })
     })
     .flatten()
@@ -540,15 +647,15 @@ pub fn commit_file_patch(folder: &Path, hash: &str, path: &str) -> Option<String
         let tree = commit.tree().ok()?;
         let mut opts = diff_options(repo);
         opts.pathspec(path);
-        let mut diff = repo
+        let diff = repo
             .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
             .ok()?;
-        let patch = patch_for_path(&mut diff, path)?;
-        Some(cap(
-            normalize_patch_prefixes(&patch),
+        Some(patch_for_path(
+            &diff,
+            path,
             FILE_PATCH_READ_CAP,
             PATCH_TRUNCATION_SUFFIX,
-        ))
+        )?)
     })
     .flatten()
 }
@@ -563,10 +670,10 @@ pub fn change_file_patch(folder: &Path, path: &str, staged: bool) -> Option<Stri
             let index = repo.index().ok()?;
             let mut opts = diff_options(repo);
             opts.pathspec(path);
-            let mut diff = repo
+            let diff = repo
                 .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
                 .ok()?;
-            patch_for_path(&mut diff, path)?
+            patch_for_path(&diff, path, FILE_PATCH_READ_CAP, PATCH_TRUNCATION_SUFFIX)?
         } else {
             let index = repo.index().ok()?;
             let mut opts = diff_options(repo);
@@ -578,16 +685,12 @@ pub fn change_file_patch(folder: &Path, path: &str, staged: bool) -> Option<Stri
                 .recurse_untracked_dirs(true)
                 .show_untracked_content(true);
             opts.pathspec(path);
-            let mut diff = repo
+            let diff = repo
                 .diff_index_to_workdir(Some(&index), Some(&mut opts))
                 .ok()?;
-            patch_for_path(&mut diff, path)?
+            patch_for_path(&diff, path, FILE_PATCH_READ_CAP, PATCH_TRUNCATION_SUFFIX)?
         };
-        Some(cap(
-            normalize_patch_prefixes(&patch),
-            FILE_PATCH_READ_CAP,
-            PATCH_TRUNCATION_SUFFIX,
-        ))
+        Some(patch)
     })
     .flatten()
 }
@@ -631,8 +734,16 @@ pub fn commit_pushed(folder: &Path, hash: &str) -> bool {
 
 /// Every hash reachable from a local branch but from no remote-tracking ref.
 /// None when there is no remote or the repo is unreadable (cannot be answered
-/// honestly); an empty set means everything is pushed.
+/// honestly); an empty set means everything is pushed. The walk stops after
+/// [`UNPUSHED_WALK_CAP`] commits and returns the hashes found so far, so a
+/// long unpushed branch cannot make this read unbounded.
 pub fn unpushed_hashes(folder: &Path) -> Option<HashSet<String>> {
+    unpushed_hashes_bounded(folder, UNPUSHED_WALK_CAP)
+}
+
+/// [`unpushed_hashes`] with an injectable commit cap, so tests can prove the
+/// bound without creating 2,000 commits.
+fn unpushed_hashes_bounded(folder: &Path, cap: usize) -> Option<HashSet<String>> {
     with_repo(folder, |repo| {
         if repo.remotes().map(|r| r.is_empty()).unwrap_or(true) {
             return None;
@@ -649,6 +760,13 @@ pub fn unpushed_hashes(folder: &Path) -> Option<HashSet<String>> {
                 git2::BranchType::Remote => remote_tips.push(target),
             }
         }
+        // A detached HEAD is still this repository's work; history reads
+        // from HEAD, so its commits must be in the unpushed set too.
+        if let Some(head) = repo.head().ok().and_then(|head| head.target())
+            && !local_tips.contains(&head)
+        {
+            local_tips.push(head);
+        }
         if local_tips.is_empty() {
             return Some(HashSet::new());
         }
@@ -659,7 +777,13 @@ pub fn unpushed_hashes(folder: &Path) -> Option<HashSet<String>> {
         for tip in &remote_tips {
             walker.hide(*tip).ok()?;
         }
-        Some(walker.flatten().map(|oid| oid.to_string()).collect())
+        Some(
+            walker
+                .flatten()
+                .take(cap)
+                .map(|oid| oid.to_string())
+                .collect(),
+        )
     })
     .flatten()
 }
@@ -691,11 +815,7 @@ pub fn commit_prompt_context(folder: &Path) -> Option<(String, Vec<String>, Vec<
                 files.push(path);
             }
         }
-        let patch = cap(
-            normalize_patch_prefixes(&patch_text(&diff)),
-            COMMIT_PROMPT_PATCH_CAP,
-            PATCH_TRUNCATION_SUFFIX,
-        );
+        let patch = patch_text(&diff, COMMIT_PROMPT_PATCH_CAP, PATCH_TRUNCATION_SUFFIX);
 
         let mut subjects = Vec::new();
         let mut walker = repo.revwalk().ok()?;
@@ -852,6 +972,10 @@ pub fn day_activity(folder: &Path, day: chrono::NaiveDate) -> Option<GitDayActiv
             let Ok(commit) = repo.find_commit(oid.ok()?) else {
                 continue;
             };
+            // Timestamps are not monotonic across merges/rebase/clock skew, so
+            // an older commit is not a safe stop signal: keep walking (bounded
+            // by MAX_DAY_SCAN_COMMITS) and skip the diff entirely for commits
+            // outside the target day.
             if to_local(commit.time()).date_naive() != day {
                 continue;
             }
@@ -860,14 +984,16 @@ pub fn day_activity(folder: &Path, day: chrono::NaiveDate) -> Option<GitDayActiv
                 let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
                 let tree = commit.tree().ok()?;
                 let mut opts = diff_options(repo);
+                note_day_diff_work();
                 if let Ok(mut diff) =
                     repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
                     && find_renames(&mut diff).is_ok()
                 {
-                    files = files_from_diff(&diff)
-                        .into_iter()
-                        .take(MAX_DAY_COMMIT_FILE_ENTRIES)
-                        .collect();
+                    files = files_from_diff_bounded(
+                        &diff,
+                        MAX_DAY_COMMIT_FILE_ENTRIES,
+                        MAX_DAY_COMMIT_FILE_ENTRIES,
+                    );
                 }
             }
             commits.push(GitDayCommit {
@@ -1151,9 +1277,19 @@ fn describe_status_entry(entry: git2::StatusEntry<'_>, snapshot: &mut GitChangeS
     )));
 }
 
-/// git hands status paths back with forward slashes on every platform.
+/// git hands status paths back with forward slashes on every platform. On
+/// Windows the UI vocabulary still wants `/`, but on Unix a backslash is an
+/// ordinary filename character and must be preserved.
 fn path_text(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let text = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
 }
 
 fn index_code(state: Status) -> Option<char> {
@@ -1196,19 +1332,28 @@ fn delta_path(delta: &git2::DiffDelta<'_>) -> String {
 }
 
 fn files_from_diff(diff: &git2::Diff<'_>) -> Vec<GitChangedFile> {
-    let mut files = Vec::new();
+    files_from_diff_bounded(diff, MAX_DIFF_LINE_STAT_FILES, usize::MAX)
+}
+
+/// Every delta as a row (up to `max_rows`), with patch line stats computed
+/// for at most the first `max_stats` rows. Deltas past the stats cap keep
+/// their row with `None` counts, the same shape as a binary or mode-only
+/// delta, so a wide diff still lists every file without building a patch for
+/// each one.
+fn files_from_diff_bounded(
+    diff: &git2::Diff<'_>,
+    max_stats: usize,
+    max_rows: usize,
+) -> Vec<GitChangedFile> {
+    let mut files = Vec::with_capacity(diff.deltas().len().min(max_rows));
     for (idx, delta) in diff.deltas().enumerate() {
-        let (additions, deletions) = git2::Patch::from_diff(diff, idx)
-            .ok()
-            .flatten()
-            .and_then(|patch| patch.line_stats().ok())
-            .map(|(_, additions, deletions)| (additions as u32, deletions as u32))
-            .unwrap_or((0, 0));
-        // Zero on both sides = binary or mode-only: the UI shows no counts.
-        let counts = if additions == 0 && deletions == 0 {
-            (None, None)
+        if idx >= max_rows {
+            break;
+        }
+        let counts = if idx < max_stats {
+            line_counts_for_delta(diff, idx)
         } else {
-            (Some(additions), Some(deletions))
+            (None, None)
         };
         files.push(GitChangedFile {
             path: delta_path(&delta),
@@ -1220,51 +1365,212 @@ fn files_from_diff(diff: &git2::Diff<'_>) -> Vec<GitChangedFile> {
     files
 }
 
+/// One delta's patch line counts. Zero on both sides means binary or
+/// mode-only (the UI shows no counts), and a missing patch fails the same way.
+fn line_counts_for_delta(diff: &git2::Diff<'_>, idx: usize) -> (Option<u32>, Option<u32>) {
+    note_patch_line_stat_work();
+    let (additions, deletions) = git2::Patch::from_diff(diff, idx)
+        .ok()
+        .flatten()
+        .and_then(|patch| patch.line_stats().ok())
+        .map(|(_, additions, deletions)| (additions as u32, deletions as u32))
+        .unwrap_or((0, 0));
+    if additions == 0 && deletions == 0 {
+        (None, None)
+    } else {
+        (Some(additions), Some(deletions))
+    }
+}
+
 fn numstat_counts(diff: &git2::Diff<'_>) -> HashMap<String, (Option<u32>, Option<u32>)> {
     let mut counts = HashMap::new();
     for (idx, delta) in diff.deltas().enumerate() {
-        let (additions, deletions) = git2::Patch::from_diff(diff, idx)
-            .ok()
-            .flatten()
-            .and_then(|patch| patch.line_stats().ok())
-            .map(|(_, additions, deletions)| (additions as u32, deletions as u32))
-            .unwrap_or((0, 0));
-        counts.insert(
-            delta_path(&delta),
-            if additions == 0 && deletions == 0 {
-                (None, None)
-            } else {
-                (Some(additions), Some(deletions))
-            },
-        );
+        counts.insert(delta_path(&delta), line_counts_for_delta(diff, idx));
     }
     counts
 }
 
-fn patch_text(diff: &git2::Diff<'_>) -> String {
-    let mut text = String::new();
+fn patch_text(diff: &git2::Diff<'_>, cap: usize, suffix: &'static str) -> String {
+    let mut collector = CappedPatch::new(cap, suffix);
     for idx in 0..diff.deltas().len() {
-        if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx)
-            && let Ok(buf) = patch.to_buf()
-        {
-            text.push_str(buf.as_str().unwrap_or_default());
+        if collector.is_full() {
+            break;
+        }
+        if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx) {
+            let checkpoint = collector.checkpoint();
+            if collect_bounded_patch(&mut patch, &mut collector).is_err() {
+                collector.restore(checkpoint);
+            }
         }
     }
-    text
+    collector.finish()
 }
 
-fn patch_for_path(diff: &mut git2::Diff<'_>, path: &str) -> Option<String> {
+fn patch_for_path(
+    diff: &git2::Diff<'_>,
+    path: &str,
+    cap: usize,
+    suffix: &'static str,
+) -> Option<String> {
     for (idx, delta) in diff.deltas().enumerate() {
         if delta_path(&delta) == path {
-            if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx)
-                && let Ok(buf) = patch.to_buf()
-            {
-                return Some(buf.as_str().unwrap_or_default().to_string());
+            if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx) {
+                let mut collector = CappedPatch::new(cap, suffix);
+                if collect_bounded_patch(&mut patch, &mut collector).is_ok() {
+                    return Some(collector.finish());
+                }
             }
             return Some(String::new());
         }
     }
     Some(String::new())
+}
+
+/// Collects normalized patch text up to `cap` characters. Mirrors the old
+/// normalize-then-cap behavior: once `cap` characters are reached, the result
+/// is those characters plus `suffix`; callers stop the patch callback there
+/// instead of materializing, normalizing and counting the whole patch.
+struct CappedPatch {
+    text: String,
+    chars: usize,
+    cap: usize,
+    suffix: &'static str,
+    truncated: bool,
+}
+
+impl CappedPatch {
+    fn new(cap: usize, suffix: &'static str) -> Self {
+        Self {
+            text: String::new(),
+            chars: 0,
+            cap,
+            suffix,
+            truncated: cap == 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.truncated
+    }
+
+    fn checkpoint(&self) -> (usize, usize) {
+        (self.text.len(), self.chars)
+    }
+
+    fn restore(&mut self, checkpoint: (usize, usize)) {
+        let (len, chars) = checkpoint;
+        self.text.truncate(len);
+        self.chars = chars;
+        self.truncated = self.chars >= self.cap;
+    }
+
+    fn push_char(&mut self, ch: char) -> bool {
+        if self.truncated {
+            return false;
+        }
+        self.text.push(ch);
+        self.chars += 1;
+        if self.chars >= self.cap {
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
+
+    fn push(&mut self, piece: &str) -> bool {
+        if self.truncated {
+            return false;
+        }
+        let remaining = self.cap.saturating_sub(self.chars);
+        if remaining == 0 {
+            self.truncated = true;
+            return false;
+        }
+        // Stop at the cap-th character without walking or copying the rest of
+        // a huge line.
+        if let Some((cut, _)) = piece.char_indices().nth(remaining) {
+            self.text.push_str(&piece[..cut]);
+            self.chars = self.cap;
+            self.truncated = true;
+            false
+        } else {
+            self.text.push_str(piece);
+            self.chars += piece.chars().count();
+            if self.chars >= self.cap {
+                self.truncated = true;
+                return false;
+            }
+            true
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.truncated {
+            self.text.push_str(self.suffix);
+        }
+        self.text
+    }
+}
+
+/// Feeds a patch to the collector, reconstructing `Patch::to_buf`'s text
+/// (content lines carry their origin sigil, EOF/binary/header lines do not)
+/// and normalizing each line before appending it. Returns `Err` when the
+/// patch cannot be printed or is not UTF-8, so callers can match the old
+/// empty/skip behavior.
+fn collect_bounded_patch(
+    patch: &mut git2::Patch<'_>,
+    collector: &mut CappedPatch,
+) -> Result<(), ()> {
+    let result = patch.print(&mut |_delta, _hunk, line| push_patch_callback_line(collector, &line));
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if collector.is_full() => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+fn push_patch_callback_line(collector: &mut CappedPatch, line: &git2::DiffLine<'_>) -> bool {
+    let Ok(content) = std::str::from_utf8(line.content()) else {
+        return false;
+    };
+    match line.origin() {
+        '+' | '-' | ' ' => {
+            let origin = line.origin();
+            // A content line is the origin byte then its text. Only a
+            // deleted/added line whose own text starts with the rest of a
+            // mnemonic header can match the normalizer; every other line
+            // streams through without being copied first.
+            let mimics_header = match origin {
+                '-' => content.starts_with("-- c/") || content.starts_with("-- i/"),
+                '+' => {
+                    content.starts_with("++ c/")
+                        || content.starts_with("++ i/")
+                        || content.starts_with("++ w/")
+                }
+                _ => false,
+            };
+            if mimics_header {
+                let mut line = String::with_capacity(content.len() + 1);
+                line.push(origin);
+                line.push_str(content);
+                line.split_inclusive('\n')
+                    .all(|part| push_patch_line(collector, part))
+            } else {
+                collector.push_char(origin) && collector.push(content)
+            }
+        }
+        _ => content
+            .split_inclusive('\n')
+            .all(|part| push_patch_line(collector, part)),
+    }
+}
+
+/// Appends one normalized patch line; returns whether more input is wanted.
+fn push_patch_line(collector: &mut CappedPatch, line: &str) -> bool {
+    match normalized_patch_line(line) {
+        Some(normalized) => collector.push(&normalized),
+        None => collector.push(line),
+    }
 }
 
 /// The %b semantics: everything after the subject block, trimmed and capped; a
@@ -1280,46 +1586,53 @@ fn message_body(message: &str) -> Option<String> {
     Some(body.chars().take(COMMIT_BODY_READ_CAP).collect())
 }
 
+/// The normalized form of one patch line, or `None` when the line passes
+/// through unchanged.
+///
 /// Normalizes the mnemonic diff prefixes a user's diff.mnemonicPrefix makes
 /// libgit2 emit back to the a/ b/ convention plain git diff prints (the old
 /// side reads c/ or i/, the new side c/, i/ or w/). Anchored to the three
 /// header forms, so a path genuinely starting with c/, i/ or w/ is never
-/// touched.
+/// touched. Kept per line so the bounded patch writer can normalize while it
+/// writes instead of normalizing a whole patch before capping it.
+fn normalized_patch_line(line: &str) -> Option<String> {
+    // Keep the terminator: these are header lines and the next line must
+    // start on a new row. Dropping it merged `--- a/` into the `+++ b/`
+    // line, which in turn hid the `@@` hunk header and reset the diff
+    // line numbers to zero.
+    let (body, ending) = match line.strip_suffix('\n') {
+        Some(body) => (body, "\n"),
+        None => (line, ""),
+    };
+    if let Some(rest) = body.strip_prefix("diff --git ") {
+        if let Some((old, new)) = split_git_line(rest) {
+            return Some(format!("diff --git a/{old} b/{new}{ending}"));
+        }
+    } else if let Some(path) = body
+        .strip_prefix("--- c/")
+        .or_else(|| body.strip_prefix("--- i/"))
+    {
+        return Some(format!("--- a/{path}{ending}"));
+    } else if let Some(path) = body
+        .strip_prefix("+++ c/")
+        .or_else(|| body.strip_prefix("+++ i/"))
+        .or_else(|| body.strip_prefix("+++ w/"))
+    {
+        return Some(format!("+++ b/{path}{ending}"));
+    }
+    None
+}
+
+/// Whole-text form of [`normalized_patch_line`], kept for the prefix tests
+/// that pin header normalization.
+#[cfg(test)]
 fn normalize_patch_prefixes(patch: &str) -> String {
     let mut out = String::with_capacity(patch.len());
     for line in patch.split_inclusive('\n') {
-        // Keep the terminator: these are header lines and the next line must
-        // start on a new row. Dropping it merged `--- a/` into the `+++ b/`
-        // line, which in turn hid the `@@` hunk header and reset the diff
-        // line numbers to zero.
-        let (body, ending) = match line.strip_suffix('\n') {
-            Some(body) => (body, "\n"),
-            None => (line, ""),
-        };
-        if let Some(rest) = body.strip_prefix("diff --git ") {
-            if let Some((old, new)) = split_git_line(rest) {
-                out.push_str(&format!("diff --git a/{old} b/{new}{ending}"));
-                continue;
-            }
-        } else if let Some(path) = body
-            .strip_prefix("--- c/")
-            .or_else(|| body.strip_prefix("--- i/"))
-        {
-            out.push_str("--- a/");
-            out.push_str(path);
-            out.push_str(ending);
-            continue;
-        } else if let Some(path) = body
-            .strip_prefix("+++ c/")
-            .or_else(|| body.strip_prefix("+++ i/"))
-            .or_else(|| body.strip_prefix("+++ w/"))
-        {
-            out.push_str("+++ b/");
-            out.push_str(path);
-            out.push_str(ending);
-            continue;
+        match normalized_patch_line(line) {
+            Some(normalized) => out.push_str(&normalized),
+            None => out.push_str(line),
         }
-        out.push_str(line);
     }
     out
 }
@@ -1343,6 +1656,9 @@ fn split_git_line(rest: &str) -> Option<(String, String)> {
     Some((old, new))
 }
 
+/// The pre-streaming whole-string truncation rule, kept for tests that pin
+/// the cap semantics.
+#[cfg(test)]
 fn cap(content: String, cap: usize, suffix: &str) -> String {
     if content.chars().count() >= cap {
         let head: String = content.chars().take(cap).collect();
@@ -1492,6 +1808,539 @@ mod untracked_patch_tests {
         assert_eq!(counts.deletions, Some(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// On Unix a backslash is an ordinary filename character; it must survive
+    /// into the snapshot path instead of being rewritten to a separator.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_unix_filename_survives_the_snapshot() {
+        let dir = scratch_repo("backslash");
+        let name = "a\\b.txt";
+        std::fs::write(dir.join(name), "hello\n").unwrap();
+        let snapshot = change_snapshot(&dir).expect("snapshot");
+        assert!(
+            snapshot.status_files.iter().any(|file| file.path == name),
+            "the status path kept its backslash: {:?}",
+            snapshot.status_files
+        );
+        assert!(
+            snapshot.unstaged_files.iter().any(|file| file.path == name),
+            "the worktree row kept its backslash: {:?}",
+            snapshot.unstaged_files
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod read_bound_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ws-read-bound-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn signature(seconds: i64) -> git2::Signature<'static> {
+        git2::Signature::new("t", "t@example.com", &git2::Time::new(seconds, 0)).unwrap()
+    }
+
+    /// Writes each named file with `a\n` and commits it to `update_ref`.
+    fn commit_files(
+        repo: &git2::Repository,
+        dir: &Path,
+        names: &[String],
+        message: &str,
+        timestamp: i64,
+        update_ref: Option<&str>,
+        parent: Option<&git2::Commit<'_>>,
+    ) -> git2::Oid {
+        let mut index = repo.index().unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), "a\n").unwrap();
+            index.add_path(Path::new(name)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = signature(timestamp);
+        let parents: Vec<&git2::Commit<'_>> = parent.into_iter().collect();
+        repo.commit(update_ref, &sig, &sig, message, &tree, &parents)
+            .unwrap()
+    }
+
+    /// The old whole-patch path: `to_buf`, normalize, then cap.
+    fn legacy_patch_from_diff(diff: &git2::Diff<'_>, path: &str) -> String {
+        for (idx, delta) in diff.deltas().enumerate() {
+            if delta_path(&delta) == path {
+                let raw = match git2::Patch::from_diff(diff, idx) {
+                    Ok(Some(mut patch)) => patch
+                        .to_buf()
+                        .ok()
+                        .and_then(|buf| buf.as_str().ok().map(str::to_string))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                return cap(
+                    normalize_patch_prefixes(&raw),
+                    FILE_PATCH_READ_CAP,
+                    PATCH_TRUNCATION_SUFFIX,
+                );
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn commit_details_and_compare_bound_line_stats_but_keep_rows() {
+        let dir = scratch_dir("line-stat-cap");
+        let repo = git2::Repository::init(&dir).unwrap();
+        repo.set_head("refs/heads/main").ok();
+        let base = commit_files(
+            &repo,
+            &dir,
+            &["base.txt".to_string()],
+            "base",
+            1_770_000_000,
+            Some("refs/heads/main"),
+            None,
+        );
+        let base_commit = repo.find_commit(base).unwrap();
+        repo.branch("feat", &base_commit, false).unwrap();
+
+        let total = MAX_DIFF_LINE_STAT_FILES + 2;
+        let names: Vec<String> = (0..total).map(|ix| format!("f{ix:04}.txt")).collect();
+        let feat = commit_files(
+            &repo,
+            &dir,
+            &names,
+            "wide",
+            1_770_000_100,
+            Some("refs/heads/feat"),
+            Some(&base_commit),
+        );
+
+        let details = commit_details(&dir, &feat.to_string()).expect("commit details");
+        assert_eq!(details.files.len(), total, "every delta keeps a row");
+        assert!(
+            details.stats_truncated,
+            "totals must not be presented as exact past the stat cap"
+        );
+        assert_eq!(details.line_counts(), None);
+        for (ix, file) in details.files.iter().enumerate() {
+            assert_eq!(file.path, names[ix]);
+            if ix < MAX_DIFF_LINE_STAT_FILES {
+                assert_eq!(
+                    (file.additions, file.deletions),
+                    (Some(1), Some(0)),
+                    "{}",
+                    file.path
+                );
+            } else {
+                assert_eq!(
+                    (file.additions, file.deletions),
+                    (None, None),
+                    "{} past the stats cap has no counts",
+                    file.path
+                );
+            }
+        }
+
+        let preview = compare(&dir, "main", "feat").expect("compare preview");
+        assert_eq!(preview.files.len(), total, "compare lists every file");
+        assert_eq!(preview.files[0].status_code, "A");
+        assert!(preview.stats_truncated);
+        assert_eq!(preview.line_counts(), None);
+        for (ix, file) in preview.files.iter().enumerate() {
+            let counts = (file.additions, file.deletions);
+            if ix < MAX_DIFF_LINE_STAT_FILES {
+                assert_eq!(counts, (Some(1), Some(0)), "{}", file.path);
+            } else {
+                assert_eq!(
+                    counts,
+                    (None, None),
+                    "{} past the stats cap has no counts",
+                    file.path
+                );
+            }
+        }
+        assert_eq!(preview.commits.len(), 1);
+        assert_eq!(preview.commits[0].files, total);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_activity_stats_and_lists_only_the_leading_file_entries() {
+        let dir = scratch_dir("day-stats");
+        let repo = git2::Repository::init(&dir).unwrap();
+        let timestamp = 1_770_000_000;
+        let total = MAX_DAY_COMMIT_FILE_ENTRIES + 5;
+        let names: Vec<String> = (0..total).map(|ix| format!("d{ix:02}.txt")).collect();
+        commit_files(&repo, &dir, &names, "day", timestamp, Some("HEAD"), None);
+
+        let day = to_local(git2::Time::new(timestamp, 0)).date_naive();
+        let _ = take_patch_line_stat_work();
+        let _ = take_day_diff_work();
+        let activity = day_activity(&dir, day).expect("day activity");
+
+        assert_eq!(activity.commits.len(), 1);
+        assert_eq!(activity.commits[0].files.len(), MAX_DAY_COMMIT_FILE_ENTRIES);
+        assert!(
+            activity.commits[0]
+                .files
+                .iter()
+                .all(|file| (file.additions, file.deletions) == (Some(1), Some(0))),
+            "only the listed entries should carry counts"
+        );
+        assert_eq!(
+            take_patch_line_stat_work(),
+            MAX_DAY_COMMIT_FILE_ENTRIES,
+            "line stats run for the first 40 deltas only"
+        );
+        assert_eq!(take_day_diff_work(), 1, "one diff for the matching commit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_activity_skips_diff_work_for_other_days() {
+        let dir = scratch_dir("day-skip");
+        let repo = git2::Repository::init(&dir).unwrap();
+        let timestamp = 1_770_000_000;
+        let names: Vec<String> = (0..45).map(|ix| format!("d{ix:02}.txt")).collect();
+        commit_files(&repo, &dir, &names, "day", timestamp, Some("HEAD"), None);
+
+        let day = to_local(git2::Time::new(timestamp, 0)).date_naive();
+        let other_day = day.succ_opt().expect("a next day");
+        let _ = take_patch_line_stat_work();
+        let _ = take_day_diff_work();
+        let activity = day_activity(&dir, other_day).expect("day activity");
+
+        assert!(activity.commits.is_empty());
+        assert_eq!(
+            take_patch_line_stat_work(),
+            0,
+            "no line stats outside the target day"
+        );
+        assert_eq!(
+            take_day_diff_work(),
+            0,
+            "no commit diff outside the target day"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_patch_matches_normalize_then_cap() {
+        let dir = scratch_dir("patch-equivalence");
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = signature(1_770_000_000);
+        let original = "one\n-- c/old\n++ b/old\n";
+        std::fs::write(dir.join("a.txt"), original).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base = repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+
+        let edited = "one\ntwo\n-- c/old\n++ b/old\n";
+        std::fs::write(dir.join("a.txt"), edited).unwrap();
+
+        // Unstaged: index vs worktree.
+        let index = repo.index().unwrap();
+        let mut opts = diff_options(&repo);
+        opts.pathspec("a.txt");
+        let unstaged = repo
+            .diff_index_to_workdir(Some(&index), Some(&mut opts))
+            .unwrap();
+        let expected = legacy_patch_from_diff(&unstaged, "a.txt");
+        let live = change_file_patch(&dir, "a.txt", false).expect("unstaged patch");
+        assert_eq!(live, expected);
+        assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
+
+        // Staged: HEAD vs index.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let mut index = repo.index().unwrap();
+        let head_tree = head_tree(&repo);
+        let mut opts = diff_options(&repo);
+        opts.pathspec("a.txt");
+        let staged = repo
+            .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
+            .unwrap();
+        let expected = legacy_patch_from_diff(&staged, "a.txt");
+        let live = change_file_patch(&dir, "a.txt", true).expect("staged patch");
+        assert_eq!(live, expected);
+        assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
+
+        // Committed: parent tree vs commit tree.
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base_commit = repo.find_commit(base).unwrap();
+        let new_commit = repo
+            .commit(Some("HEAD"), &sig, &sig, "edit", &tree, &[&base_commit])
+            .unwrap();
+        let parent_tree = base_commit.tree().unwrap();
+        let commit_tree = repo.find_commit(new_commit).unwrap().tree().unwrap();
+        let mut opts = diff_options(&repo);
+        opts.pathspec("a.txt");
+        let committed = repo
+            .diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), Some(&mut opts))
+            .unwrap();
+        let expected = legacy_patch_from_diff(&committed, "a.txt");
+        let live = commit_file_patch(&dir, &new_commit.to_string(), "a.txt").expect("commit patch");
+        assert_eq!(live, expected);
+        assert!(!live.ends_with(PATCH_TRUNCATION_SUFFIX));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_single_file_patch_is_capped_without_changing_its_head() {
+        let dir = scratch_dir("patch-large");
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = signature(1_770_000_000);
+        let line = "x".repeat(80);
+        let original: String = (0..2000).map(|_| format!("{line}\n")).collect();
+        std::fs::write(dir.join("big.txt"), &original).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("big.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base = repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+
+        let changed_line = "y".repeat(80);
+        let edited: String = (0..2000).map(|_| format!("{changed_line}\n")).collect();
+        std::fs::write(dir.join("big.txt"), &edited).unwrap();
+        let index = repo.index().unwrap();
+        let mut opts = diff_options(&repo);
+        opts.pathspec("big.txt");
+        let unstaged = repo
+            .diff_index_to_workdir(Some(&index), Some(&mut opts))
+            .unwrap();
+        let expected = legacy_patch_from_diff(&unstaged, "big.txt");
+        let live = change_file_patch(&dir, "big.txt", false).expect("large patch");
+        assert_eq!(live, expected, "the capped output keeps old semantics");
+        assert_eq!(
+            live.chars().count(),
+            FILE_PATCH_READ_CAP + PATCH_TRUNCATION_SUFFIX.chars().count()
+        );
+        assert!(live.ends_with(PATCH_TRUNCATION_SUFFIX));
+        assert!(live.starts_with("diff --git a/big.txt b/big.txt\n"));
+        assert!(live.contains("--- a/big.txt\n+++ b/big.txt\n"));
+
+        // Commit the edit and check the commit-detail patch path too.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("big.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base_commit = repo.find_commit(base).unwrap();
+        let new_commit = repo
+            .commit(Some("HEAD"), &sig, &sig, "edit", &tree, &[&base_commit])
+            .unwrap();
+        let parent_tree = base_commit.tree().unwrap();
+        let commit_tree = repo.find_commit(new_commit).unwrap().tree().unwrap();
+        let mut opts = diff_options(&repo);
+        opts.pathspec("big.txt");
+        let committed = repo
+            .diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), Some(&mut opts))
+            .unwrap();
+        let expected = legacy_patch_from_diff(&committed, "big.txt");
+        let live =
+            commit_file_patch(&dir, &new_commit.to_string(), "big.txt").expect("commit patch");
+        assert_eq!(live, expected);
+        assert_eq!(
+            live.chars().count(),
+            FILE_PATCH_READ_CAP + PATCH_TRUNCATION_SUFFIX.chars().count()
+        );
+
+        // The prompt patch path is bounded by its own smaller cap.
+        let staged: String = (0..200).map(|_| format!("{}\n", "z".repeat(80))).collect();
+        std::fs::write(dir.join("staged.txt"), &staged).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+        let index = repo.index().unwrap();
+        let head_tree = head_tree(&repo);
+        let mut opts = diff_options(&repo);
+        let mut staged_diff = repo
+            .diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))
+            .unwrap();
+        let _ = find_renames(&mut staged_diff);
+        let mut raw = String::new();
+        for idx in 0..staged_diff.deltas().len() {
+            if let Ok(Some(mut patch)) = git2::Patch::from_diff(&staged_diff, idx)
+                && let Ok(buf) = patch.to_buf()
+            {
+                raw.push_str(buf.as_str().unwrap_or_default());
+            }
+        }
+        let expected = cap(
+            normalize_patch_prefixes(&raw),
+            COMMIT_PROMPT_PATCH_CAP,
+            PATCH_TRUNCATION_SUFFIX,
+        );
+        let (patch, _files, _subjects) = commit_prompt_context(&dir).expect("prompt context");
+        assert_eq!(patch, expected);
+        assert_eq!(
+            patch.chars().count(),
+            COMMIT_PROMPT_PATCH_CAP + PATCH_TRUNCATION_SUFFIX.chars().count()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A remote branch under a different remote-side path (`origin/release/
+    /// main`) must not make local `main` look published on the remote.
+    #[test]
+    fn branch_on_remote_matches_the_whole_branch_name_after_the_remote() {
+        let dir = scratch_dir("remote-branch-suffix");
+        let repo = git2::Repository::init(&dir).unwrap();
+        repo.set_head("refs/heads/main").ok();
+        repo.remote("origin", "https://example.com/example.git")
+            .unwrap();
+        let base = commit_files(
+            &repo,
+            &dir,
+            &["base.txt".to_string()],
+            "base",
+            1_770_000_000,
+            Some("refs/heads/main"),
+            None,
+        );
+        repo.reference("refs/remotes/origin/release/main", base, false, "test")
+            .unwrap();
+        let found = probe(&dir).expect("probe");
+        assert!(
+            !found.branch_on_remote,
+            "origin/release/main is not local main published on origin"
+        );
+
+        repo.reference("refs/remotes/origin/main", base, false, "test")
+            .unwrap();
+        let found = probe(&dir).expect("probe");
+        assert!(
+            found.branch_on_remote,
+            "a real origin/main still marks the branch published"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unpushed_cap_tests {
+    use super::*;
+
+    /// A repo with `origin` configured, a remote-tracking `origin/main` at the
+    /// base commit, and `count` local commits on `main` ahead of it.
+    fn repo_ahead_of_origin(name: &str, count: usize) -> (std::path::PathBuf, Vec<String>, String) {
+        let dir =
+            std::env::temp_dir().join(format!("ws-read-unpushed-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        repo.set_head("refs/heads/main").ok();
+        repo.remote("origin", "https://example.com/example.git")
+            .unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("base.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let base = repo
+            .commit(Some("refs/heads/main"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", base, false, "test")
+            .unwrap();
+
+        let mut hashes = Vec::new();
+        let mut parent = repo.find_commit(base).unwrap();
+        for ix in 0..count {
+            let name = format!("c{ix:02}.txt");
+            std::fs::write(dir.join(&name), format!("{ix}\n")).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new(&name)).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let oid = repo
+                .commit(
+                    Some("refs/heads/main"),
+                    &sig,
+                    &sig,
+                    &format!("c{ix}"),
+                    &tree,
+                    &[&parent],
+                )
+                .unwrap();
+            hashes.push(oid.to_string());
+            parent = repo.find_commit(oid).unwrap();
+        }
+        (dir, hashes, base.to_string())
+    }
+
+    #[test]
+    fn unpushed_hashes_keeps_every_hash_below_the_cap() {
+        let (dir, hashes, base) = repo_ahead_of_origin("normal", 3);
+        let found = unpushed_hashes(&dir).expect("unpushed hashes");
+        let expected: HashSet<String> = hashes.iter().cloned().collect();
+        assert_eq!(found, expected);
+        assert!(!found.contains(&base), "the pushed base is hidden");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpushed_hashes_stops_at_the_injected_cap() {
+        assert_eq!(UNPUSHED_WALK_CAP, 2000, "documented walk bound");
+        let (dir, hashes, base) = repo_ahead_of_origin("cap", 5);
+        let all: HashSet<String> = hashes.iter().cloned().collect();
+        let full = unpushed_hashes(&dir).expect("full walk");
+        assert_eq!(full, all);
+
+        let capped = unpushed_hashes_bounded(&dir, 3).expect("capped walk");
+        assert_eq!(capped.len(), 3, "the walk stops at the cap");
+        assert!(capped.is_subset(&all));
+        assert!(!capped.contains(&base));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// History walks HEAD, so a commit made on a detached HEAD must be in the
+    /// unpushed set even though no local branch points at it.
+    #[test]
+    fn unpushed_hashes_includes_a_detached_head_commit() {
+        let (dir, _hashes, base) = repo_ahead_of_origin("detached", 0);
+        let repo = git2::Repository::open(&dir).unwrap();
+        let base_oid = git2::Oid::from_str(&base).unwrap();
+        repo.set_head_detached(base_oid).unwrap();
+
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        std::fs::write(dir.join("detached.txt"), "detached\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("detached.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.find_commit(base_oid).unwrap();
+        let detached = repo
+            .commit(Some("HEAD"), &sig, &sig, "detached", &tree, &[&parent])
+            .unwrap();
+
+        let found = unpushed_hashes(&dir).expect("unpushed hashes");
+        assert!(
+            found.contains(&detached.to_string()),
+            "a commit only on a detached HEAD is unpushed: {found:?}"
+        );
+        assert!(!found.contains(&base), "the pushed base is hidden");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The stopped merge the Changes band reads: the snapshot carries the source
@@ -1602,7 +2451,8 @@ mod compare_tests {
         assert_eq!(preview.commits[0].subject, "add the feature");
         assert_eq!(preview.commits[0].files, 1);
         assert!(preview.commits[0].committed_at.is_some());
-        assert_eq!(preview.line_counts(), (3, 0));
+        assert_eq!(preview.line_counts(), Some((3, 0)));
+        assert!(!preview.stats_truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,9 +12,23 @@ use crate::process::{self, ProcessRunOptions};
 use std::path::Path;
 use std::time::Duration;
 
-/// Upper bound for a single local git invocation.
+/// Bound for a quick local git call that only touches metadata (branch
+/// create/delete, soft undo, stash drop). It keeps a wedged helper from
+/// stalling the UI for long.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound for fetch/pull/push — network transfers grow with the payload.
+/// Bound for local worktree/index writes whose cost scales with the checkout:
+/// stage/add (including `add -A` and folder adds), checkout, discard/clean,
+/// unstage/reset paths, commit/amend (hooks, gpg signing),
+/// merge/continue/abort, revert and stash push/pop. Large repositories
+/// legitimately spend minutes rewriting the index, so these get more room
+/// than [`PROCESS_TIMEOUT`] while staying bounded; the runner stops them
+/// gracefully first (SIGTERM, grace, then tree kill), which gives git a
+/// chance to drop `.git/index.lock` cleanly.
+pub const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound for network sync transfers (fetch/pull/push/publish): the transfer
+/// grows with the payload on the wire, so it keeps its own class, distinct
+/// from quick local metadata calls and long local writes. Still stopped
+/// gracefully first.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct GitOutcome {
@@ -25,12 +39,21 @@ pub struct GitOutcome {
 
 impl GitOutcome {
     fn from(result: &process::ProcessRunResult) -> Self {
-        if result.timed_out {
-            // the timeout path discards stderr, so the generic summarizer
-            // would report "failed" with no reason at all
+        if result.timed_out || result.cancelled {
+            // keep the distinct stop reason and any actionable line the
+            // child wrote before it was stopped
+            let reason = if result.cancelled {
+                "cancelled"
+            } else {
+                "timed out"
+            };
+            let detail = summarize_sync_error(&result.stderr);
             Self {
                 ok: false,
-                error: Some("timed out".into()),
+                error: Some(match detail {
+                    Some(line) => format!("{reason}: {line}"),
+                    None => reason.to_string(),
+                }),
             }
         } else if result.succeeded() || result.truncated {
             Self {
@@ -91,10 +114,16 @@ async fn run_git_with_env(
     if !result.succeeded() && !result.truncated {
         let stderr = result.stderr.trim();
         let head: String = stderr.chars().take(500).collect();
+        let ending = if result.timed_out {
+            "timed out".to_string()
+        } else if result.cancelled {
+            "was cancelled".to_string()
+        } else {
+            format!("exited {:?}", result.exit_code)
+        };
         tracing::error!(
-            "git {} exited {:?} in {}: {head}",
+            "git {} {ending} in {}: {head}",
             args.join(" "),
-            result.exit_code,
             working_dir.display()
         );
     }
@@ -179,7 +208,7 @@ async fn checkout_ref(folder: &Path, target: &str) -> GitOutcome {
 }
 
 async fn run_checkout(folder: &Path, args: &[String]) -> GitOutcome {
-    match run_git(folder, args, PROCESS_TIMEOUT, None).await {
+    match run_git(folder, args, LOCAL_WRITE_TIMEOUT, None).await {
         Ok(r) => GitOutcome::from(&r),
         Err(err) => GitOutcome {
             ok: false,
@@ -202,7 +231,12 @@ pub async fn create_branch(
     if let Some(start) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(start.to_string());
     }
-    match run_git(folder, &args, PROCESS_TIMEOUT, None).await {
+    let timeout = if checkout {
+        LOCAL_WRITE_TIMEOUT
+    } else {
+        PROCESS_TIMEOUT
+    };
+    match run_git(folder, &args, timeout, None).await {
         Ok(r) => GitOutcome::from(&r).into_sync_result(),
         Err(err) => GitSyncResult::err(Some(err.to_string())),
     }
@@ -340,25 +374,33 @@ fn unmerged_count(folder: &Path) -> usize {
     conflicts.flatten().count()
 }
 
+/// The outcome of a merge-shaped verb (`merge`, `--continue`, and their
+/// siblings): a stopped operation is a state, not a failure, but a run that
+/// was stopped by its timeout or cancel flag is a failure even though the
+/// state it left behind is still stopped. Check the stop reason first so a
+/// killed operation is never reported as finished.
+fn merge_outcome(result: &process::ProcessRunResult, folder: &Path) -> GitOutcome {
+    if result.timed_out || result.cancelled {
+        return GitOutcome::from(result);
+    }
+    if result.succeeded() || result.truncated || merge_stopped(folder) {
+        GitOutcome {
+            ok: true,
+            error: None,
+        }
+    } else {
+        GitOutcome::from(result)
+    }
+}
+
 /// `git merge --no-edit <branch>` into the checked-out branch. A merge that
 /// stops on conflicts is a state, not a failure: the index carries them and
 /// the merge editor takes over, so the outcome is ok either way, and only a
 /// refused merge (unknown branch, unrelated histories) reports git's line.
 pub async fn merge_branch(folder: &Path, branch: &str) -> GitOutcome {
     let args = ["merge".into(), "--no-edit".into(), branch.into()];
-    match run_git(folder, &args, SYNC_TIMEOUT, None).await {
-        Ok(result) => {
-            // the command reports a stopped merge through a non-zero exit;
-            // ask the repository, not git's wording, whether it stopped
-            if result.succeeded() || result.truncated || merge_stopped(folder) {
-                GitOutcome {
-                    ok: true,
-                    error: None,
-                }
-            } else {
-                GitOutcome::from(&result)
-            }
-        }
+    match run_git(folder, &args, LOCAL_WRITE_TIMEOUT, None).await {
+        Ok(result) => merge_outcome(&result, folder),
         Err(err) => GitOutcome {
             ok: false,
             error: Some(err.to_string()),
@@ -399,20 +441,16 @@ pub async fn continue_operation(folder: &Path, operation: MergeOperation) -> Git
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-    match run_git_with_env(folder, &args, SYNC_TIMEOUT, None, &[("GIT_EDITOR", ":")]).await {
-        Ok(result) => {
-            // a rebase that stops again on the next commit is a state, not a
-            // failure: the editor shows the remaining paths either way, and
-            // only an operation that ended with nothing left is done
-            if result.succeeded() || result.truncated || merge_stopped(folder) {
-                GitOutcome {
-                    ok: true,
-                    error: None,
-                }
-            } else {
-                GitOutcome::from(&result)
-            }
-        }
+    match run_git_with_env(
+        folder,
+        &args,
+        LOCAL_WRITE_TIMEOUT,
+        None,
+        &[("GIT_EDITOR", ":")],
+    )
+    .await
+    {
+        Ok(result) => merge_outcome(&result, folder),
         Err(err) => GitOutcome {
             ok: false,
             error: Some(err.to_string()),
@@ -428,7 +466,7 @@ pub async fn abort_operation(folder: &Path, operation: MergeOperation) -> GitOut
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-    simple(folder, &args).await
+    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
 }
 
 async fn sync(folder: &Path, args: &[String]) -> GitOutcome {
@@ -445,7 +483,7 @@ pub async fn stage(folder: &Path, path: &str) -> GitOutcome {
     let result = run_git(
         folder,
         &["add".into(), "--".into(), path.into()],
-        PROCESS_TIMEOUT,
+        LOCAL_WRITE_TIMEOUT,
         None,
     )
     .await;
@@ -466,6 +504,7 @@ pub async fn take_side(folder: &Path, path: &str, side: MergeSide) -> GitOutcome
         return simple(
             folder,
             &["rm".into(), "-f".into(), "--".into(), path.into()],
+            LOCAL_WRITE_TIMEOUT,
         )
         .await;
     }
@@ -478,12 +517,18 @@ pub async fn take_side(folder: &Path, path: &str, side: MergeSide) -> GitOutcome
     let checked = simple(
         folder,
         &["checkout".into(), flag.into(), "--".into(), path.into()],
+        LOCAL_WRITE_TIMEOUT,
     )
     .await;
     if !checked.ok {
         return checked;
     }
-    simple(folder, &["add".into(), "--".into(), path.into()]).await
+    simple(
+        folder,
+        &["add".into(), "--".into(), path.into()],
+        LOCAL_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 /// Whether the index holds that side's stage for the path; a missing stage is
@@ -503,7 +548,7 @@ fn side_present(folder: &Path, path: &str, side: MergeSide) -> bool {
 }
 
 pub async fn stage_all(folder: &Path) -> GitOutcome {
-    simple(folder, &["add".into(), "-A".into()]).await
+    simple(folder, &["add".into(), "-A".into()], LOCAL_WRITE_TIMEOUT).await
 }
 
 pub async fn unstage(folder: &Path, path: &str) -> GitOutcome {
@@ -516,12 +561,18 @@ pub async fn unstage(folder: &Path, path: &str) -> GitOutcome {
             "--".into(),
             path.into(),
         ],
+        LOCAL_WRITE_TIMEOUT,
     )
     .await
 }
 
 pub async fn unstage_all(folder: &Path) -> GitOutcome {
-    simple(folder, &["reset".into(), "-q".into(), "HEAD".into()]).await
+    simple(
+        folder,
+        &["reset".into(), "-q".into(), "HEAD".into()],
+        LOCAL_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 /// Stage several paths in one `git add`: a folder row acts on its whole
@@ -529,7 +580,7 @@ pub async fn unstage_all(folder: &Path) -> GitOutcome {
 pub async fn stage_paths(folder: &Path, paths: &[String]) -> GitOutcome {
     let mut args = vec!["add".to_string(), "--".to_string()];
     args.extend(paths.iter().cloned());
-    simple(folder, &args).await
+    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
 }
 
 /// Unstage several paths in one `git reset`.
@@ -541,11 +592,11 @@ pub async fn unstage_paths(folder: &Path, paths: &[String]) -> GitOutcome {
         "--".to_string(),
     ];
     args.extend(paths.iter().cloned());
-    simple(folder, &args).await
+    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
 }
 
-async fn simple(folder: &Path, args: &[String]) -> GitOutcome {
-    match run_git(folder, args, PROCESS_TIMEOUT, None).await {
+async fn simple(folder: &Path, args: &[String], timeout: Duration) -> GitOutcome {
+    match run_git(folder, args, timeout, None).await {
         Ok(r) => GitOutcome::from(&r),
         Err(err) => GitOutcome {
             ok: false,
@@ -565,7 +616,7 @@ pub async fn discard_paths(folder: &Path, paths: &[String], reset_first: bool) -
     if reset_first {
         let mut args = vec!["reset".into(), "-q".into(), "HEAD".into(), "--".into()];
         args.extend(paths.iter().cloned());
-        if !simple(folder, &args).await.ok {
+        if !simple(folder, &args, LOCAL_WRITE_TIMEOUT).await.ok {
             return false;
         }
     }
@@ -577,14 +628,14 @@ pub async fn discard_paths(folder: &Path, paths: &[String], reset_first: bool) -
     if !tracked.is_empty() {
         let mut args = vec!["checkout".into(), "--".into()];
         args.extend(tracked.into_iter().cloned());
-        if !simple(folder, &args).await.ok {
+        if !simple(folder, &args, LOCAL_WRITE_TIMEOUT).await.ok {
             return false;
         }
     }
     if !untracked.is_empty() {
         let mut args = vec!["clean".into(), "-f".into(), "--".into()];
         args.extend(untracked.into_iter().cloned());
-        if !simple(folder, &args).await.ok {
+        if !simple(folder, &args, LOCAL_WRITE_TIMEOUT).await.ok {
             return false;
         }
     }
@@ -604,7 +655,7 @@ pub async fn discard_file(folder: &Path, path: &str, is_staged: bool) -> bool {
     } else {
         vec!["clean".into(), "-f".into(), "--".into(), path.into()]
     };
-    simple(folder, &args).await.ok
+    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await.ok
 }
 
 /// Commits with `-F` (the message may carry quotes, newlines or anything a
@@ -635,9 +686,19 @@ async fn commit_with_args(folder: &Path, message: &str, extra: &[&str]) -> Optio
     args.extend(extra.iter().map(|flag| flag.to_string()));
     args.push("-F".into());
     args.push(message_file.to_string_lossy().to_string());
-    let outcome = run_git(folder, &args, PROCESS_TIMEOUT, None).await;
+    let outcome = run_git(folder, &args, LOCAL_WRITE_TIMEOUT, None).await;
     let _ = std::fs::remove_file(&message_file);
     let result = outcome.ok()?;
+    if !result.succeeded() {
+        let stderr = result.stderr.trim();
+        let head: String = stderr.chars().take(500).collect();
+        tracing::warn!(
+            "git commit in {} exited {:?} without committing: {head}",
+            folder.display(),
+            result.exit_code
+        );
+        return None;
+    }
     // A grandchild holding the pipes (a hook daemon, a credential helper) can
     // cut stdout short after the commit really landed. The short answer is
     // still the child's first line when it arrived; when it did not, say so
@@ -657,11 +718,24 @@ async fn commit_with_args(folder: &Path, message: &str, extra: &[&str]) -> Optio
         .and_then(|rest| rest.split_once(']'))
         .and_then(|(inside, _)| inside.rsplit(' ').next())
         .unwrap_or("");
+    if hash.is_empty() {
+        tracing::warn!(
+            "git commit in {} succeeded but its output carried no hash: {:?}",
+            folder.display(),
+            first_line
+        );
+        return None;
+    }
     Some(hash.chars().take(7).collect())
 }
 
 pub async fn revert_commit(folder: &Path, hash: &str) -> GitOutcome {
-    simple(folder, &["revert".into(), "--no-edit".into(), hash.into()]).await
+    simple(
+        folder,
+        &["revert".into(), "--no-edit".into(), hash.into()],
+        LOCAL_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 /// `git commit --amend -F`: the same message-file path a plain commit takes,
@@ -677,7 +751,9 @@ pub async fn amend_commit(folder: &Path, message: &str) -> Option<String> {
 /// read git refused; the caller treats both as "nothing to amend".
 pub fn last_commit_message(folder: &Path) -> Option<String> {
     let mut command = std::process::Command::new("git");
-    command.args(["log", "-1", "--format=%B"]).current_dir(folder);
+    command
+        .args(["log", "-1", "--format=%B"])
+        .current_dir(folder);
     process::hide_console(&mut command);
     let output = command.output().ok()?;
     if !output.status.success() {
@@ -694,7 +770,12 @@ pub fn last_commit_message(folder: &Path) -> Option<String> {
 /// on the History drill-down rather than a toolbar, because it is a rewrite
 /// and deserves the confirmation the drill-down's verbs already carry.
 pub async fn undo_last_commit(folder: &Path) -> GitOutcome {
-    simple(folder, &["reset".into(), "--soft".into(), "HEAD~1".into()]).await
+    simple(
+        folder,
+        &["reset".into(), "--soft".into(), "HEAD~1".into()],
+        PROCESS_TIMEOUT,
+    )
+    .await
 }
 
 /// `git stash push -m <message>`: parks every tracked change and returns the
@@ -708,18 +789,28 @@ pub async fn stash_push(folder: &Path, message: &str) -> GitOutcome {
         args.push("-m".into());
         args.push(message.trim().to_string());
     }
-    simple(folder, &args).await
+    simple(folder, &args, LOCAL_WRITE_TIMEOUT).await
 }
 
 /// `git stash pop <ref>`: apply the entry and drop it. A conflict leaves the
 /// entry in place and the working tree stopped, which is git's own rule.
 pub async fn stash_pop(folder: &Path, reference: &str) -> GitOutcome {
-    simple(folder, &["stash".into(), "pop".into(), reference.into()]).await
+    simple(
+        folder,
+        &["stash".into(), "pop".into(), reference.into()],
+        LOCAL_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 /// `git stash drop <ref>`: throw one entry away without touching the tree.
 pub async fn stash_drop(folder: &Path, reference: &str) -> GitOutcome {
-    simple(folder, &["stash".into(), "drop".into(), reference.into()]).await
+    simple(
+        folder,
+        &["stash".into(), "drop".into(), reference.into()],
+        PROCESS_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -814,6 +905,42 @@ mod tests {
             last_commit_message(&dir).as_deref(),
             Some("first, reworded")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit git refuses (nothing staged, or a failing hook) must read as a
+    /// failure, not as a commit with an empty hash: the caller would otherwise
+    /// report success and Commit and Push would still push.
+    #[tokio::test]
+    async fn a_refused_commit_or_amend_returns_none() {
+        let dir = repo("commit-refused");
+        assert!(
+            commit(&dir, "nothing to commit").await.is_none(),
+            "nothing staged is not a commit"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let hook = dir.join(".git").join("hooks").join("pre-commit");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\necho 'pre-commit refused' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                commit(&dir, "hook refuses the commit").await.is_none(),
+                "a failing pre-commit hook is not a commit"
+            );
+            assert!(
+                amend_commit(&dir, "hook refuses the amend").await.is_none(),
+                "a failing pre-commit hook is not an amend"
+            );
+            assert_eq!(
+                last_commit_message(&dir).as_deref(),
+                Some("first"),
+                "the tip commit was left alone"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -975,5 +1102,107 @@ mod tests {
             summarize_sync_error("From origin\nfatal: unable to access\n"),
             Some("fatal: unable to access".to_string())
         );
+    }
+
+    /// The timeout classes stay ordered and pinned: quick metadata calls are
+    /// short, sync transfers get their own bound, and long local writes get
+    /// enough room that a large index/worktree update is not killed at 10s.
+    #[test]
+    fn timeout_classes_keep_long_local_writes_on_a_larger_bound() {
+        assert_eq!(PROCESS_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(SYNC_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(LOCAL_WRITE_TIMEOUT, Duration::from_secs(120));
+        assert!(PROCESS_TIMEOUT < SYNC_TIMEOUT);
+        assert!(SYNC_TIMEOUT < LOCAL_WRITE_TIMEOUT);
+    }
+
+    fn stopped_result(timed_out: bool, cancelled: bool, stderr: &str) -> process::ProcessRunResult {
+        process::ProcessRunResult {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            timed_out,
+            cancelled,
+            truncated: false,
+            incomplete: false,
+        }
+    }
+
+    /// A timed-out or cancelled write still fails distinctively, and the
+    /// first actionable stderr line written before the stop survives in the
+    /// reported error instead of disappearing with the old empty-output path.
+    #[test]
+    fn a_stopped_write_reports_its_reason_and_actionable_stderr() {
+        let timed_out = GitOutcome::from(&stopped_result(
+            true,
+            false,
+            "From origin\nfatal: unable to write new index file\n",
+        ));
+        assert!(!timed_out.ok);
+        assert_eq!(
+            timed_out.error.as_deref(),
+            Some("timed out: fatal: unable to write new index file")
+        );
+
+        let cancelled = GitOutcome::from(&stopped_result(
+            false,
+            true,
+            "error: interrupted while staging\n",
+        ));
+        assert!(!cancelled.ok);
+        assert_eq!(
+            cancelled.error.as_deref(),
+            Some("cancelled: error: interrupted while staging")
+        );
+
+        // with no stderr the reason still stands on its own
+        assert_eq!(
+            GitOutcome::from(&stopped_result(true, false, ""))
+                .error
+                .as_deref(),
+            Some("timed out")
+        );
+        assert_eq!(
+            GitOutcome::from(&stopped_result(false, true, "  \n"))
+                .error
+                .as_deref(),
+            Some("cancelled")
+        );
+    }
+
+    /// A timeout or cancel is a failure even when the repository is still
+    /// stopped in the merge/rebase the command was working on: the stopped
+    /// state is what the killed command left behind, not a finished
+    /// operation.
+    #[test]
+    fn a_stopped_merge_verb_never_reports_success_while_the_repository_is_stopped() {
+        let dir = conflicted("merge-timeout");
+        assert!(merge_stopped(&dir), "the fixture is a stopped merge");
+
+        for (result, reason) in [
+            (stopped_result(true, false, ""), "timed out"),
+            (stopped_result(false, true, ""), "cancelled"),
+        ] {
+            let outcome = merge_outcome(&result, &dir);
+            assert!(!outcome.ok, "a stopped verb is not a finished merge");
+            assert_eq!(outcome.error.as_deref(), Some(reason));
+        }
+
+        // A normal conflict stop is still a state, not a failure.
+        let stopped = process::ProcessRunResult {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: false,
+            truncated: false,
+            incomplete: false,
+        };
+        assert!(
+            merge_outcome(&stopped, &dir).ok,
+            "a conflicted merge that exited normally is a stopped state"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
