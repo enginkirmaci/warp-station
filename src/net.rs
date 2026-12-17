@@ -8,12 +8,25 @@
 use async_channel::{Receiver, Sender};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use warp_station_core::git::merge::MergeSide;
 use warp_station_core::repo_store::{self, StatusProbe};
 use warp_station_core::scan;
 use warp_station_core::settings::ReposSettings;
 use warp_station_core::warp::ModelChoice;
 use warpui_kit_platform::door;
+
+/// The order in which status reads are started. A background pass records the
+/// epoch it starts at; the store records the epoch a mutation or an
+/// authoritative workspace read has reached for each repository, so a pass
+/// that began before that point cannot land stale values on top of it.
+static STATUS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Claim the next status epoch. Called for each background pass and by the
+/// store when an authoritative read or a mutation moves a repo's floor.
+pub(crate) fn advance_status_epoch() -> u64 {
+    STATUS_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 /// The mutations the Merge page asks the net thread for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +342,11 @@ pub enum NetCommand {
     Worktrees {
         folder: PathBuf,
     },
+    /// The cheap worktree listing (paths and labels only) used while the
+    /// Worktrees tab is hidden: no per-checkout status probe runs.
+    WorktreesList {
+        folder: PathBuf,
+    },
     /// A new chat inside a worktree through the warp-agent door.
     WorktreeNewChat {
         folder: String,
@@ -552,22 +570,6 @@ impl GitAction {
             _ => None,
         }
     }
-
-    /// Whether the action waits on the network. A fetch, pull, push, publish
-    /// or sync can take minutes, so the net loop hands it to the background
-    /// lane instead of holding every read and local mutation in the command
-    /// queue behind it.
-    fn talks_to_remote(&self) -> bool {
-        matches!(
-            self,
-            GitAction::CommitAndPush(_)
-                | GitAction::Fetch
-                | GitAction::Pull
-                | GitAction::Push
-                | GitAction::Publish { .. }
-                | GitAction::Sync
-        )
-    }
 }
 
 /// One warp-agent workspace as the repo rows see it: the running chats'
@@ -631,6 +633,12 @@ pub enum UiEvent {
     StatusSettled {
         probes: Vec<StatusProbe>,
     },
+    /// One background status pass's probes, each with the epoch the pass
+    /// started at. The store drops a probe that predates the folder's latest
+    /// mutation or authoritative workspace read.
+    StatusProbed {
+        probes: Vec<(StatusProbe, u64)>,
+    },
     DeepScanSettled {
         root: String,
         found: Vec<warp_station_core::scan::ScannedRepo>,
@@ -646,7 +654,6 @@ pub enum UiEvent {
         snapshot: Option<warp_station_core::model::GitChangeSnapshot>,
         branches: Vec<warp_station_core::model::GitBranchRef>,
         recent: Vec<warp_station_core::model::GitCommitInfo>,
-        unpushed: Option<std::collections::HashSet<String>>,
         /// The repository's stash entries, newest first: the `refs/stash`
         /// reflog rides the same in-process read, so a stash verb's settle
         /// shows the new list without a second round trip.
@@ -887,6 +894,11 @@ pub enum UiEvent {
         folder: String,
         result: Result<Vec<warp_station_core::model::WorktreeRow>, String>,
     },
+    /// A cheap worktree listing settled: paths and labels only.
+    WorktreesListed {
+        folder: String,
+        result: Result<Vec<warp_station_core::model::WorktreeRow>, String>,
+    },
     /// A worktree chat the door started, or the reason it could not.
     WarpChatStarted {
         folder: String,
@@ -966,6 +978,7 @@ impl UiEvent {
         match self {
             UiEvent::ScanSettled { .. }
             | UiEvent::StatusSettled { .. }
+            | UiEvent::StatusProbed { .. }
             | UiEvent::DeepScanSettled { .. }
             | UiEvent::CloneSettled { .. }
             | UiEvent::FolderPicked { .. } => UiEventGroup::Scan,
@@ -1017,6 +1030,7 @@ impl UiEvent {
             UiEvent::WarpAvailability { .. }
             | UiEvent::WarpStatus { .. }
             | UiEvent::WorktreesLoaded { .. }
+            | UiEvent::WorktreesListed { .. }
             | UiEvent::WarpChatStarted { .. }
             | UiEvent::FolderOpened { .. }
             | UiEvent::WorktreeRemoved { .. }
@@ -1119,31 +1133,54 @@ async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>) {
     }
 }
 
-/// Reads a repo's workspace off the async threads, as the event the views
-/// take it from.
-async fn workspace_loaded(folder: PathBuf) -> UiEvent {
-    let (snapshot, branches, recent, unpushed, stashes) = tokio::task::spawn_blocking({
+/// Reads a repo's workspace off the async threads, as the events the views
+/// take it from. The status walk is shared with the row's status probe, so a
+/// selection or refresh pays one full worktree scan, not two.
+async fn workspace_loaded(folder: PathBuf) -> Vec<UiEvent> {
+    let (probe, snapshot, branches, recent, stashes) = tokio::task::spawn_blocking({
         let folder = folder.clone();
         move || {
+            let fetch_seed = repo_store::read_last_fetch_seed(&folder);
+            let (probe, snapshot) =
+                warp_station_core::git::read::probe_and_change_snapshot(&folder)
+                    .map(|(probe, snapshot)| {
+                        (
+                            probe.map(|probe| status_probe_from(&folder, Some(probe), fetch_seed)),
+                            snapshot,
+                        )
+                    })
+                    .unwrap_or((None, None));
             (
-                warp_station_core::git::read::change_snapshot(&folder),
+                probe,
+                snapshot,
                 warp_station_core::git::read::branches(&folder).unwrap_or_default(),
                 warp_station_core::git::read::recent_commits(&folder).unwrap_or_default(),
-                warp_station_core::git::read::unpushed_hashes(&folder),
                 warp_station_core::git::read::stash_entries(&folder),
             )
         }
     })
     .await
-    .unwrap_or((None, Vec::new(), Vec::new(), None, Vec::new()));
-    UiEvent::ChangesLoaded {
+    .unwrap_or((None, None, Vec::new(), Vec::new(), Vec::new()));
+    // The row must settle even when the repository cannot be probed (an
+    // unborn HEAD, a deleted folder, a failed status walk): the old full
+    // pass always reported a zeroed probe, and the selection/refresh paths
+    // now rely on this read for their only status answer.
+    let probe = probe.unwrap_or_else(|| StatusProbe {
+        folder_path: folder.to_string_lossy().to_string(),
+        ..Default::default()
+    });
+    let mut events = Vec::with_capacity(2);
+    events.push(UiEvent::StatusSettled {
+        probes: vec![probe],
+    });
+    events.push(UiEvent::ChangesLoaded {
         folder: folder.to_string_lossy().to_string(),
         snapshot,
         branches,
         recent,
-        unpushed,
         stashes,
-    }
+    });
+    events
 }
 
 /// Arrow-key browsing asks for one workspace per row; a short trailing wait
@@ -1207,6 +1244,10 @@ fn spawn_read_intake(
     tokio::spawn(async move {
         let details_reads = Arc::new(AtomicU64::new(0));
         let compare_reads = Arc::new(AtomicU64::new(0));
+        // Hidden Worktrees listings coalesce across the selected repository:
+        // only the newest selection's cheap `git worktree list` starts after
+        // the debounce, and an older answer cannot land behind it.
+        let worktree_list_seq = Arc::new(AtomicU64::new(0));
         while let Ok(cmd) = cmd_rx.recv().await {
             match cmd {
                 NetCommand::LoadChanges { folder } => {
@@ -1224,7 +1265,32 @@ fn spawn_read_intake(
                         }
                         let loaded = workspace_loaded(folder.clone()).await;
                         if reads.is_newest(&folder, read) {
-                            let _ = evt_tx.send_blocking(loaded);
+                            for event in loaded {
+                                let _ = evt_tx.send_blocking(event);
+                            }
+                        }
+                    });
+                }
+                NetCommand::WorktreesList { folder } => {
+                    let seq = worktree_list_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let seqs = worktree_list_seq.clone();
+                    let evt_tx = evt_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SELECTION_DEBOUNCE).await;
+                        if seqs.load(Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        let task_folder = folder.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            warp_station_core::worktree::listing(&task_folder)
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(format!("worktree listing task failed: {err}")));
+                        if seqs.load(Ordering::SeqCst) == seq {
+                            let _ = evt_tx.send_blocking(UiEvent::WorktreesListed {
+                                folder: folder.to_string_lossy().to_string(),
+                                result,
+                            });
                         }
                     });
                 }
@@ -1706,17 +1772,10 @@ fn spawn_read_intake(
     queue_rx
 }
 
-/// The background lane: repo scans, the activity passes and the actions that
-/// wait on the network run one at a time, off the command loop, so a
-/// minutes-long `git fetch` or `gh` sweep never holds a read or a local
-/// mutation (stage, history, a chat send) behind it (audit B1). The repo's own
-/// lock keeps a local mutation of the same repository ordered behind it.
-async fn background_loop(
-    rx: Receiver<NetCommand>,
-    evt_tx: Sender<UiEvent>,
-    workspace_reads: WorkspaceReads,
-    repo_locks: RepoLocks,
-) {
+/// The background lane: repo scans and the activity passes run one at a time,
+/// off the command loop and off the git-action lane, so a minutes-long `gh`
+/// sweep never holds a read or a commit behind it (audit B1).
+async fn background_loop(rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
     while let Ok(cmd) = rx.recv().await {
         match cmd {
             NetCommand::Scan { settings } => {
@@ -1774,11 +1833,67 @@ async fn background_loop(
                 })
                 .await;
             }
-            NetCommand::Git { folder, action } => {
-                let _repo = repo_locks.lock(&folder).lock_owned().await;
-                settle_git_action(folder, action, &evt_tx, &workspace_reads).await;
-            }
             _ => {}
+        }
+    }
+}
+
+/// Git actions, local and remote, get their own per-repository FIFO lane:
+/// a fetch or push never waits behind a `gh` sweep, and two actions on the
+/// same repository still run in arrival order behind that repository's lock.
+#[derive(Clone)]
+struct RepoActions {
+    senders: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, async_channel::Sender<NetCommand>>>,
+    >,
+    evt_tx: Sender<UiEvent>,
+    workspace_reads: WorkspaceReads,
+    repo_locks: RepoLocks,
+}
+
+impl RepoActions {
+    fn new(
+        evt_tx: Sender<UiEvent>,
+        workspace_reads: WorkspaceReads,
+        repo_locks: RepoLocks,
+    ) -> Self {
+        Self {
+            senders: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            evt_tx,
+            workspace_reads,
+            repo_locks,
+        }
+    }
+
+    fn dispatch(&self, folder: PathBuf, command: NetCommand) {
+        let evt_tx = self.evt_tx.clone();
+        let workspace_reads = self.workspace_reads.clone();
+        let repo_locks = self.repo_locks.clone();
+        let mut senders = self.senders.lock().expect("repo action senders");
+        let sender = senders.entry(folder).or_insert_with(|| {
+            let (tx, rx) = async_channel::unbounded();
+            tokio::spawn(repo_action_loop(
+                rx,
+                evt_tx.clone(),
+                workspace_reads.clone(),
+                repo_locks.clone(),
+            ));
+            tx
+        });
+        let _ = sender.send_blocking(command);
+    }
+}
+
+async fn repo_action_loop(
+    rx: Receiver<NetCommand>,
+    evt_tx: Sender<UiEvent>,
+    workspace_reads: WorkspaceReads,
+    repo_locks: RepoLocks,
+) {
+    while let Ok(cmd) = rx.recv().await {
+        if let NetCommand::Git { folder, action } = cmd {
+            let _repo = repo_locks.lock(&folder).lock_owned().await;
+            settle_git_action(folder, action, &evt_tx, &workspace_reads).await;
         }
     }
 }
@@ -1834,28 +1949,31 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
         });
     }
 
-    // Scans, activity passes and the network git actions run on their own
-    // lane: a long gh sweep or fetch must not hold a read or a local mutation
-    // in this queue behind it (audit B1).
+    // Scans and activity passes run one at a time on the background lane;
+    // git actions get a per-repository FIFO lane so a long fetch never waits
+    // behind a gh sweep (audit B1).
     let repo_locks = RepoLocks::default();
+    let repo_actions =
+        RepoActions::new(evt_tx.clone(), workspace_reads.clone(), repo_locks.clone());
     let (background_tx, background_rx) = async_channel::unbounded::<NetCommand>();
     {
         let evt_tx = evt_tx.clone();
-        let workspace_reads = workspace_reads.clone();
-        let repo_locks = repo_locks.clone();
-        tokio::spawn(background_loop(
-            background_rx,
-            evt_tx,
-            workspace_reads,
-            repo_locks,
-        ));
+        tokio::spawn(background_loop(background_rx, evt_tx));
     }
 
     while let Ok(cmd) = cmd_rx.recv().await {
+        let git_folder = match &cmd {
+            NetCommand::Git { folder, .. } => Some(folder.clone()),
+            _ => None,
+        };
+        if let Some(folder) = git_folder {
+            repo_actions.dispatch(folder, cmd);
+            continue;
+        }
         let routed = matches!(
             &cmd,
             NetCommand::Scan { .. } | NetCommand::GitHubPass { .. } | NetCommand::AzurePass { .. }
-        ) || matches!(&cmd, NetCommand::Git { action, .. } if action.talks_to_remote());
+        );
         if routed {
             let _ = background_tx.send(cmd).await;
             continue;
@@ -1865,10 +1983,20 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             NetCommand::Scan { .. }
             | NetCommand::GitHubPass { .. }
             | NetCommand::AzurePass { .. } => {}
-            NetCommand::Git { action, .. } if action.talks_to_remote() => {}
+            // dispatched to its own per-repository lane above
+            NetCommand::Git { .. } => {}
+            // peeled by the read intake: cheap worktree listings coalesce
+            // there, like the workspace reads
+            NetCommand::WorktreesList { .. } => {}
             NetCommand::ProbeAll { folders } => {
-                let probes = probe_pass(folders).await;
-                let _ = evt_tx.send_blocking(UiEvent::StatusSettled { probes });
+                // A full status pass is filesystem-heavy: keep its blocking
+                // git2 work on the blocking pool and let this loop serve the
+                // commands queued behind it while the pass runs.
+                let evt_tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let probes = probe_pass(folders).await;
+                    let _ = evt_tx.send_blocking(UiEvent::StatusProbed { probes });
+                });
             }
             NetCommand::DeepScan {
                 root,
@@ -2337,12 +2465,20 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 force,
             } => {
                 let evt_tx = evt_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = warp_station_core::worktree::remove(
-                        &folder,
-                        std::path::Path::new(&path),
-                        force,
-                    );
+                let repo_locks = repo_locks.clone();
+                tokio::spawn(async move {
+                    let _repo = repo_locks.lock(&folder).lock_owned().await;
+                    let task_folder = folder.clone();
+                    let task_path = path.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        warp_station_core::worktree::remove(
+                            &task_folder,
+                            std::path::Path::new(&task_path),
+                            force,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("worktree removal task failed: {err}")));
                     let _ = evt_tx.send_blocking(UiEvent::WorktreeRemoved {
                         folder: folder.to_string_lossy().to_string(),
                         path,
@@ -2353,8 +2489,15 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             }
             NetCommand::WorktreePrune { folder } => {
                 let evt_tx = evt_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = warp_station_core::worktree::prune(&folder);
+                let repo_locks = repo_locks.clone();
+                tokio::spawn(async move {
+                    let _repo = repo_locks.lock(&folder).lock_owned().await;
+                    let task_folder = folder.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        warp_station_core::worktree::prune(&task_folder)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("worktree prune task failed: {err}")));
                     let _ = evt_tx.send_blocking(UiEvent::WorktreesPruned {
                         folder: folder.to_string_lossy().to_string(),
                         result,
@@ -2455,41 +2598,53 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 path,
                 action,
             } => {
-                // the whole-operation verbs end what they act on, so the name
-                // for the toast is read before the call, not after
-                let operation = match action {
-                    MergeActionKind::Continue | MergeActionKind::Abort => {
-                        warp_station_core::git::merge::operation(&folder)
-                    }
-                    MergeActionKind::Stage
-                    | MergeActionKind::TakeOurs
-                    | MergeActionKind::TakeTheirs => None,
-                };
-                let outcome = match action {
-                    MergeActionKind::Stage => {
-                        warp_station_core::git::cli::stage(&folder, &path).await
-                    }
-                    MergeActionKind::TakeOurs => {
-                        warp_station_core::git::cli::take_side(&folder, &path, MergeSide::Ours)
+                // A merge resolution is a git writer like any other: take the
+                // repository's lock and run it off the command loop, so it
+                // never races a background pull/checkout on the index.
+                let evt_tx = evt_tx.clone();
+                let repo_locks = repo_locks.clone();
+                tokio::spawn(async move {
+                    let _repo = repo_locks.lock(&folder).lock_owned().await;
+                    // the whole-operation verbs end what they act on, so the
+                    // name for the toast is read before the call, not after
+                    let operation = match action {
+                        MergeActionKind::Continue | MergeActionKind::Abort => {
+                            warp_station_core::git::merge::operation(&folder)
+                        }
+                        MergeActionKind::Stage
+                        | MergeActionKind::TakeOurs
+                        | MergeActionKind::TakeTheirs => None,
+                    };
+                    let outcome = match action {
+                        MergeActionKind::Stage => {
+                            warp_station_core::git::cli::stage(&folder, &path).await
+                        }
+                        MergeActionKind::TakeOurs => {
+                            warp_station_core::git::cli::take_side(&folder, &path, MergeSide::Ours)
+                                .await
+                        }
+                        MergeActionKind::TakeTheirs => {
+                            warp_station_core::git::cli::take_side(
+                                &folder,
+                                &path,
+                                MergeSide::Theirs,
+                            )
                             .await
-                    }
-                    MergeActionKind::TakeTheirs => {
-                        warp_station_core::git::cli::take_side(&folder, &path, MergeSide::Theirs)
-                            .await
-                    }
-                    // the two whole-operation verbs read the operation off the
-                    // repository itself: by the time they run the page may be
-                    // drawing a session another process already moved
-                    MergeActionKind::Continue | MergeActionKind::Abort => {
-                        operation_verb(&folder, action).await
-                    }
-                };
-                let _ = evt_tx.send_blocking(UiEvent::MergeActionDone {
-                    folder: folder.to_string_lossy().to_string(),
-                    path,
-                    error: outcome.error,
-                    action,
-                    operation,
+                        }
+                        // the two whole-operation verbs read the operation off
+                        // the repository itself: by the time they run the page
+                        // may be drawing a session another process already moved
+                        MergeActionKind::Continue | MergeActionKind::Abort => {
+                            operation_verb(&folder, action).await
+                        }
+                    };
+                    let _ = evt_tx.send_blocking(UiEvent::MergeActionDone {
+                        folder: folder.to_string_lossy().to_string(),
+                        path,
+                        error: outcome.error,
+                        action,
+                        operation,
+                    });
                 });
             }
             NetCommand::LoadHistory { folder } => {
@@ -2564,13 +2719,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     patch,
                 });
             }
-            NetCommand::Git { folder, action } => {
-                // a local mutation: the network actions were routed to the
-                // background lane above, and this lock is what keeps this
-                // mutation behind such an action of the same repo
-                let _repo = repo_locks.lock(&folder).lock_owned().await;
-                settle_git_action(folder, action, &evt_tx, &workspace_reads).await;
-            }
         }
     }
     if let Some(door) = &single_instance {
@@ -2607,25 +2755,79 @@ fn build_wand_prompt(kind: WandKind, folder: &Path) -> String {
 /// Watches the warp-agent door: availability changes and status pushes for
 /// the repo-row indicators. Passive — a missing warp-agent only reports
 /// "away"; the runs launch it themselves when they need it.
+const WARP_SETTINGS_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+const WARP_RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The warp-agent switch, cached across the status loop's five-second wakeups.
+/// The file's metadata is checked cheaply; a full re-read happens on a
+/// metadata change or at most once a minute.
+struct WarpSettingsCache {
+    path: std::path::PathBuf,
+    enabled: bool,
+    fingerprint: Option<(std::time::SystemTime, u64)>,
+    checked_at: std::time::Instant,
+}
+
+impl WarpSettingsCache {
+    fn new(path: std::path::PathBuf) -> Self {
+        let mut cache = Self {
+            path,
+            enabled: false,
+            fingerprint: None,
+            checked_at: std::time::Instant::now(),
+        };
+        cache.reload();
+        cache
+    }
+
+    fn fingerprint(&self) -> Option<(std::time::SystemTime, u64)> {
+        let metadata = std::fs::metadata(&self.path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    fn reload(&mut self) {
+        let service = warp_station_core::settings::SettingsService::at_readonly(self.path.clone());
+        self.enabled = service.with(|settings| settings.warp_agent.enable_warp_agent);
+        self.fingerprint = self.fingerprint();
+        self.checked_at = std::time::Instant::now();
+    }
+
+    fn enabled(&mut self) -> bool {
+        let fingerprint = self.fingerprint();
+        if fingerprint != self.fingerprint || self.checked_at.elapsed() >= WARP_SETTINGS_RECHECK {
+            self.reload();
+        }
+        self.enabled
+    }
+}
+
+fn warp_reconnect_delay(current: std::time::Duration) -> std::time::Duration {
+    (current * 2).min(WARP_RECONNECT_MAX)
+}
+
 async fn warp_status_loop(evt_tx: Sender<UiEvent>) {
     let mut announced = false;
+    let mut settings = WarpSettingsCache::new(warp_station_core::paths::AppPaths::settings_file());
+    let mut reconnect = std::time::Duration::from_secs(1);
     loop {
-        if !warp_station_core::settings::SettingsService::open_readonly()
-            .get()
-            .warp_agent
-            .enable_warp_agent
-        {
+        if !settings.enabled() {
             announce_warp(&evt_tx, &mut announced, false);
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             continue;
         }
-        warp_status_cycle(
+        let connected = warp_status_cycle(
             warp_station_core::warp::Client::connect,
             &evt_tx,
             &mut announced,
         )
         .await;
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if connected {
+            reconnect = std::time::Duration::from_secs(1);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } else {
+            tokio::time::sleep(reconnect).await;
+            reconnect = warp_reconnect_delay(reconnect);
+        }
     }
 }
 
@@ -2641,14 +2843,18 @@ fn announce_warp(evt_tx: &Sender<UiEvent>, announced: &mut bool, connected: bool
 /// One watcher cycle: connect, announce green, ride the push stream until the
 /// door drops, announce gray. `connect` is a seam so tests can point the cycle
 /// at endpoint files in a temp dir.
-async fn warp_status_cycle<F, Fut>(connect: F, evt_tx: &Sender<UiEvent>, announced: &mut bool)
+async fn warp_status_cycle<F, Fut>(
+    connect: F,
+    evt_tx: &Sender<UiEvent>,
+    announced: &mut bool,
+) -> bool
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<warp_station_core::warp::Client>>,
 {
     let Ok(mut client) = connect().await else {
         announce_warp(evt_tx, announced, false);
-        return;
+        return false;
     };
     announce_warp(evt_tx, announced, true);
     if let Ok(workspaces) = client.status().await {
@@ -2667,6 +2873,7 @@ where
         }
     }
     announce_warp(evt_tx, announced, false);
+    true
 }
 
 /// The two Merge page verbs that act on the whole stopped operation rather
@@ -2733,10 +2940,9 @@ async fn settle_git_action(
     // rebuilt changes snapshot land together, and any read still in flight
     // predates them
     workspace_reads.begin(&folder);
-    let _ = evt_tx.send_blocking(workspace_loaded(folder.clone()).await);
-    let _ = evt_tx.send_blocking(UiEvent::StatusSettled {
-        probes: probe_pass(vec![folder]).await,
-    });
+    for event in workspace_loaded(folder.clone()).await {
+        let _ = evt_tx.send_blocking(event);
+    }
 }
 
 async fn run_git_action(folder: &Path, action: &GitAction) -> GitRun {
@@ -2886,7 +3092,19 @@ fn probe_one_with_seed(
     folder: &Path,
     fetch_seed: Option<chrono::DateTime<chrono::Local>>,
 ) -> StatusProbe {
-    warp_station_core::git::read::probe(folder)
+    status_probe_from(
+        folder,
+        warp_station_core::git::read::probe(folder),
+        fetch_seed,
+    )
+}
+
+fn status_probe_from(
+    folder: &Path,
+    probe: Option<warp_station_core::git::read::Probe>,
+    fetch_seed: Option<chrono::DateTime<chrono::Local>>,
+) -> StatusProbe {
+    probe
         .map(|p| StatusProbe {
             folder_path: folder.to_string_lossy().to_string(),
             branch_name: p.branch_name,
@@ -2909,18 +3127,26 @@ fn probe_one_with_seed(
 /// One throttled status pass: git2 probes under a 4-way semaphore, every
 /// failure settling as a zeroed snapshot for its folder. Collected, then
 /// returned for one burst apply.
-async fn probe_pass(folders: Vec<PathBuf>) -> Vec<StatusProbe> {
+async fn probe_pass(folders: Vec<PathBuf>) -> Vec<(StatusProbe, u64)> {
     use std::sync::{Arc, Mutex};
+    let pass_epoch = advance_status_epoch();
     let collected = Arc::new(Mutex::new(Vec::with_capacity(folders.len())));
     let sink = collected.clone();
     warp_station_core::refresh::throttled_pass(folders, 4, move |folder| {
         let collected = sink.clone();
         async move {
-            let fetch_seed = repo_store::read_last_fetch_seed(&folder);
-            collected
-                .lock()
-                .unwrap()
-                .push(probe_one_with_seed(&folder, fetch_seed));
+            let folder_text = folder.to_string_lossy().to_string();
+            let probe_folder = folder.clone();
+            let probe = tokio::task::spawn_blocking(move || {
+                let fetch_seed = repo_store::read_last_fetch_seed(&probe_folder);
+                probe_one_with_seed(&probe_folder, fetch_seed)
+            })
+            .await
+            .unwrap_or_else(|_| StatusProbe {
+                folder_path: folder_text,
+                ..Default::default()
+            });
+            collected.lock().unwrap().push((probe, pass_epoch));
         }
     })
     .await;
@@ -2928,7 +3154,7 @@ async fn probe_pass(folders: Vec<PathBuf>) -> Vec<StatusProbe> {
         .map(|m| m.into_inner().unwrap())
         .unwrap_or_default();
     // keep the list's burst-apply order stable (by folder path)
-    probes.sort_by(|a, b| a.folder_path.cmp(&b.folder_path));
+    probes.sort_by(|a, b| a.0.folder_path.cmp(&b.0.folder_path));
     probes
 }
 
@@ -3061,6 +3287,39 @@ mod tests {
         ));
         assert_eq!(events.len(), 1);
         assert!(!announced);
+    }
+
+    #[test]
+    fn warp_settings_cache_rechecks_on_change_and_at_the_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let service = warp_station_core::settings::SettingsService::at(path.clone());
+        service
+            .update(|settings| settings.warp_agent.enable_warp_agent = false)
+            .unwrap();
+        let mut cache = WarpSettingsCache::new(path.clone());
+        assert!(!cache.enabled());
+
+        // a metadata change (a settings save) is noticed without waiting
+        service
+            .update(|settings| settings.warp_agent.enable_warp_agent = true)
+            .unwrap();
+        assert!(cache.enabled());
+
+        // even when metadata cannot tell, the minute bounds the stale value
+        cache.enabled = false;
+        cache.checked_at =
+            std::time::Instant::now() - WARP_SETTINGS_RECHECK - std::time::Duration::from_secs(1);
+        assert!(cache.enabled(), "the full recheck refreshes the switch");
+    }
+
+    #[test]
+    fn warp_reconnect_backoff_doubles_to_thirty_seconds() {
+        let mut delay = std::time::Duration::from_secs(1);
+        for expected in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(delay, std::time::Duration::from_secs(expected));
+            delay = warp_reconnect_delay(delay);
+        }
     }
 
     /// async_channel's receiver has no try_iter; drain what is queued.

@@ -114,12 +114,17 @@ pub fn project_scoped(
     // OR-tag filter first (as flat), then the solo filter: only the soloed
     // group's repos survive, the rest of the buckets come up empty.
     let solo = grouping.solo;
+    // Resolution is reused within this projection only: a symlink or mount
+    // alias can move while the app is up, and the next reproject must see the
+    // filesystem as it is then.
+    let mut resolved_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     // roots that resolve away from their lexical text (a symlink, a mount
     // alias) mean the repos need the same resolution before their parents
     // are compared: resolve once per projection, not per row on every list
     let resolve_aliases = grouping.roots.iter().any(|root| {
         let lexical = root.trim_end_matches(['/', '\\']);
-        let resolved = canonical_text(root);
+        let resolved = canonical_text(root, &mut resolved_cache);
         !same_folder_text(lexical, resolved.trim_end_matches(['/', '\\']))
     });
     let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
@@ -129,6 +134,7 @@ pub fn project_scoped(
             grouping.roots,
             grouping.depth,
             resolve_aliases,
+            &mut resolved_cache,
         );
         if solo.is_some_and(|solo| !keys_match(solo, &key)) {
             continue;
@@ -204,12 +210,13 @@ fn assign_group(
     roots: &[String],
     depth: usize,
     resolve_aliases: bool,
+    resolved_cache: &mut std::collections::HashMap<String, String>,
 ) -> (String, String) {
     if !roots.iter().any(|root| is_under(folder, root)) {
         return (OTHER_GROUP_KEY.to_string(), OTHER_GROUP_NAME.to_string());
     }
     let base = if resolve_aliases {
-        canonical_text(folder)
+        canonical_text(folder, resolved_cache)
     } else {
         folder.to_string()
     };
@@ -278,7 +285,19 @@ fn has_named_folder(path: &str) -> bool {
 /// missing tail is re-appended (so a stale scan root still resolves through
 /// its parent instead of splitting the shared tree). Falls back to the
 /// lexical path when nothing above it exists.
-fn canonical_text(folder: &str) -> String {
+fn canonical_text(
+    folder: &str,
+    resolved_cache: &mut std::collections::HashMap<String, String>,
+) -> String {
+    if let Some(hit) = resolved_cache.get(folder) {
+        return hit.clone();
+    }
+    let resolved = canonical_text_uncached(folder);
+    resolved_cache.insert(folder.to_string(), resolved.clone());
+    resolved
+}
+
+fn canonical_text_uncached(folder: &str) -> String {
     // Only an absolute path may resolve upward: Windows answers
     // canonicalize("/") with the current drive's root, so a drive-relative
     // spelling (`/work`, `/home/u`) would come back as `C:\work` and split
@@ -1733,6 +1752,64 @@ mod tests {
         assert!(
             key.ends_with("Developments"),
             "the shared folder survives the stale root (got {key})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink retargeted while the app is up must be seen by the next
+    /// projection; the resolution cache is scoped to one pass, not the
+    /// process.
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_root_is_picked_up_on_the_next_projection() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-station-group-retarget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir_all(first.join("repo")).unwrap();
+        std::fs::create_dir_all(second.join("repo")).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+
+        let all = vec![repo("repo", alias.join("repo").to_str().unwrap(), &[])];
+        let roots = vec![alias.to_string_lossy().to_string()];
+        let collapsed = std::collections::HashSet::new();
+        let group_key = |rows: &[ProjectedRow]| match &rows[0] {
+            ProjectedRow::Group { key, .. } => key.clone(),
+            other => panic!("expected a group header, got {other:?}"),
+        };
+        let rows = project(
+            &all,
+            &[],
+            RepoSortMode::Name,
+            true,
+            false,
+            Some(&grouping_at(&roots, &collapsed, 1)),
+        );
+        assert!(
+            group_key(&rows).ends_with("first"),
+            "the first target names the group (got {})",
+            group_key(&rows)
+        );
+
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        let rows = project(
+            &all,
+            &[],
+            RepoSortMode::Name,
+            true,
+            false,
+            Some(&grouping_at(&roots, &collapsed, 1)),
+        );
+        assert!(
+            group_key(&rows).ends_with("second"),
+            "the retargeted root names the group (got {})",
+            group_key(&rows)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

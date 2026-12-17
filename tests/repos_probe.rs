@@ -1406,9 +1406,9 @@ fn auto_refresh_reloads_the_active_tab(cx: &mut TestAppContext) {
     assert!(
         commands.iter().any(|command| matches!(
             command,
-            NetCommand::Worktrees { folder } if folder == Path::new("/probe/alpha")
+            NetCommand::WorktreesList { folder } if folder == Path::new("/probe/alpha")
         )),
-        "the worktree listing reloads while Changes is on screen"
+        "the hidden worktree listing reloads while Changes is on screen"
     );
     // the eager ask is in flight; its answer clears the gate so later passes
     // exercise their own unconditional kick rather than the dedupe
@@ -1494,12 +1494,87 @@ fn auto_refresh_reloads_the_active_tab(cx: &mut TestAppContext) {
         "the periodic tick reloads the active tab too"
     );
     assert!(
-        commands.iter().any(|command| matches!(
+        !commands.iter().any(|command| matches!(
             command,
-            NetCommand::Worktrees { folder } if folder == Path::new("/probe/alpha")
+            NetCommand::Worktrees { .. } | NetCommand::WorktreesList { .. }
         )),
-        "the periodic tick reloads the worktree listing too"
+        "within the 30s hidden-listing window the periodic tick asks nothing"
     );
+    let _ = std::fs::remove_file(&scratch);
+}
+
+/// The automatic pass re-probes only repos that have no status yet; the
+/// selected repo's status comes from its workspace read, so the scan settle
+/// does not scan it a second time.
+#[gpui::test]
+fn auto_refresh_probes_only_repos_without_a_status(cx: &mut TestAppContext) {
+    use warp_station::net::{NetCommand, UiEvent};
+
+    cx.update(gpui_kit::init);
+    scratch_home();
+
+    let scratch = std::env::temp_dir().join(format!(
+        "warp-station-auto-probe-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&scratch, "{}").expect("scratch settings");
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        );
+        store.scanning = false;
+        store.selected_repo = Some("/probe/alpha".into());
+        let mut beta = entry("beta", "/probe/beta", &[]);
+        beta.git_status_loaded = false;
+        store.replace_repos(vec![entry("alpha", "/probe/alpha", &[]), beta]);
+        store.update_settings(|settings| {
+            settings.repos.auto_refresh_on_focus = true;
+            settings.repos.auto_refresh_minutes = Some(1);
+        });
+        store
+    });
+    while net_rx.try_recv().is_ok() {}
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.record_focus(false, cx);
+        s.record_focus(true, cx);
+    });
+    let mut saw_scan = false;
+    while let Ok(command) = net_rx.try_recv() {
+        if matches!(command, NetCommand::Scan { .. }) {
+            saw_scan = true;
+        }
+    }
+    assert!(saw_scan, "the automatic pass starts its local scan");
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::ScanSettled {
+                scanned: vec![
+                    scanned("alpha", "/probe/alpha"),
+                    scanned("beta", "/probe/beta"),
+                ],
+            },
+            cx,
+        );
+    });
+    let mut probed: Option<Vec<PathBuf>> = None;
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::ProbeAll { folders } = command {
+            probed = Some(folders);
+        }
+    }
+    assert_eq!(
+        probed,
+        Some(vec![PathBuf::from("/probe/beta")]),
+        "only the never-probed repo is in the automatic settle's ProbeAll; \
+         the selected repo's status rides its workspace read"
+    );
+
     let _ = std::fs::remove_file(&scratch);
 }
 
@@ -1868,7 +1943,7 @@ fn fake_gh_executable(tag: &str) -> PathBuf {
 /// out at all.
 #[gpui::test]
 fn activity_passes_sweep_the_live_list_and_skip_archived(cx: &mut TestAppContext) {
-    use warp_station::net::NetCommand;
+    use warp_station::net::{NetCommand, UiEvent};
 
     cx.update(gpui_kit::init);
     scratch_home();
@@ -1907,6 +1982,18 @@ fn activity_passes_sweep_the_live_list_and_skip_archived(cx: &mut TestAppContext
     // the constructor's own startup scan and full activity pass are in flight
     while net_rx.try_recv().is_ok() {}
 
+    // Due but unfocused: the full sweep waits for a focused window.
+    cx.update_entity(&store, |s: &mut Store, cx| s.check_activity_refresh(cx));
+    while let Ok(command) = net_rx.try_recv() {
+        assert!(
+            !matches!(
+                command,
+                NetCommand::GitHubPass { .. } | NetCommand::AzurePass { .. }
+            ),
+            "an unfocused window starts no full sweep"
+        );
+    }
+    cx.update_entity(&store, |s: &mut Store, cx| s.record_focus(true, cx));
     cx.update_entity(&store, |s: &mut Store, cx| s.check_activity_refresh(cx));
 
     let mut github_folders: Option<Vec<PathBuf>> = None;
@@ -1931,8 +2018,53 @@ fn activity_passes_sweep_the_live_list_and_skip_archived(cx: &mut TestAppContext
     );
     cx.read_entity(&store, |s, _| {
         assert!(
-            s.next_activity_refresh.expect("each fire re-arms") > std::time::Instant::now(),
-            "the activity clock re-arms a cadence out"
+            s.next_activity_refresh.expect("the sweep clock stays set")
+                <= std::time::Instant::now(),
+            "the sweep clock waits for every folder to settle before re-arming"
+        );
+    });
+    // Even if the clock is forced due again, the in-flight sweep is
+    // single-flight: no second pass may be queued behind it.
+    cx.update_entity(&store, |s: &mut Store, _| {
+        s.next_activity_refresh =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    });
+    cx.update_entity(&store, |s: &mut Store, cx| s.check_activity_refresh(cx));
+    while let Ok(command) = net_rx.try_recv() {
+        assert!(
+            !matches!(
+                command,
+                NetCommand::GitHubPass { .. } | NetCommand::AzurePass { .. }
+            ),
+            "a running full sweep is not overlapped by a second one"
+        );
+    }
+    // Both platform answers settle: the sweep is no longer in flight and the
+    // clock re-arms a whole cadence out.
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::GitHubSettled {
+                items: vec![(
+                    "/probe/alpha".into(),
+                    warp_station_core::github::GitHubSnapshot::default(),
+                )],
+            },
+            cx,
+        );
+        s.on_net_event(
+            UiEvent::AzureSettled {
+                items: vec![(
+                    "/probe/alpha".into(),
+                    warp_station_core::azure::AzureSnapshot::default(),
+                )],
+            },
+            cx,
+        );
+    });
+    cx.read_entity(&store, |s, _| {
+        assert!(
+            s.next_activity_refresh.expect("the settled sweep re-arms") > std::time::Instant::now(),
+            "the activity clock re-arms a cadence out after the sweep settles"
         );
     });
 

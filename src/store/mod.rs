@@ -30,6 +30,9 @@ const FINISHED_HOLD: std::time::Duration = std::time::Duration::from_millis(1200
 /// the rail's PR/issue counts fresh without waiting for a user refresh (the
 /// per-refresh passes cover only the eager set below).
 const ACTIVITY_REFRESH_SECS: u64 = 15 * 60;
+/// A hidden Worktrees tab reuses its cheap listing for this long; opening the
+/// tab always asks for the full per-checkout probes.
+const WORKTREE_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a repo's GitHub/Azure snapshot stays trusted: opening the repo
 /// or a refresh's eager set re-asks once the snapshot is older.
 const ACTIVITY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -125,6 +128,48 @@ pub type PullDiffKey = (String, u64);
 /// when two repositories share a branch's history.
 pub type PullCommitKey = (String, String);
 
+/// An Arc-backed cache keyed like a `HashMap`: lookups hand out the shared
+/// pointer so a view clones the allocation's handle, not its payload, while
+/// writers still pass the owned value.
+#[derive(Clone, Debug)]
+pub struct SharedCache<K, V> {
+    inner: std::collections::HashMap<K, Arc<V>>,
+}
+
+impl<K, V> Default for SharedCache<K, V> {
+    fn default() -> Self {
+        Self {
+            inner: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> SharedCache<K, V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<Arc<V>> {
+        self.inner.insert(key, Arc::new(value))
+    }
+
+    pub fn get(&self, key: &K) -> Option<&Arc<V>> {
+        self.inner.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.inner.contains_key(key)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<Arc<V>> {
+        self.inner.remove(key)
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+}
+
 pub struct Store {
     pub net: async_channel::Sender<NetCommand>,
     settings: Arc<SettingsService>,
@@ -160,6 +205,10 @@ pub struct Store {
     /// Folder path of the repo the rail and the workspace sheet describe.
     pub selected_repo: Option<String>,
     pub scanning: bool,
+    /// The in-flight scan was started by the automatic refresh pass. Its
+    /// settle probes only repos with no loaded status (the selected repo's
+    /// probe comes from the workspace read), not the whole list.
+    scan_auto: bool,
     /// The panel refresh the selected repo's refresh buttons are waiting on:
     /// the folder, and how many reads it kicked (the workspace read, plus an
     /// activity pass per enabled platform). The spinner drops when it reaches
@@ -250,17 +299,17 @@ pub struct Store {
         Arc<Vec<warp_station_core::activity::ActivityItem>>,
     >,
     /// The pull request taking over the detail pane.
-    pub open_pull: Option<OpenPull>,
+    pub open_pull: Option<Arc<OpenPull>>,
     /// The issue selected in the Issues tab's workbench.
     pub open_issue: Option<OpenIssue>,
     /// The selected pull request's patch, cut per file, by (folder, number).
     /// `Some(None)` is a call that failed — the Files tab offers Retry instead
     /// of spinning.
-    pub pull_diff: std::collections::HashMap<PullDiffKey, PullPatchFiles>,
+    pub pull_diff: SharedCache<PullDiffKey, PullPatchFiles>,
     /// Requests whose patch was already asked for (in flight or answered).
     pull_diff_requested: std::collections::HashSet<PullDiffKey>,
     /// One commit's files by (folder, SHA), as the Commits tab asks for them.
-    pub pull_commit_files: std::collections::HashMap<PullCommitKey, PullPatchFiles>,
+    pub pull_commit_files: SharedCache<PullCommitKey, PullPatchFiles>,
     pull_commits_requested: std::collections::HashSet<PullCommitKey>,
     /// A verb is running: the head's buttons stay dead until it answers.
     pub pull_acting: bool,
@@ -294,7 +343,7 @@ pub struct Store {
     pending_pull_advance: Option<(String, std::time::Instant)>,
     /// The run open in the Pipelines tab: its lazy detail answers when the
     /// timeline and log array come back.
-    pub open_run: Option<OpenRun>,
+    pub open_run: Option<Arc<OpenRun>>,
     /// The live follow of that run, while it can still change.
     run_follow: Option<RunFollow>,
     /// The Pipelines tab's run-list cadence: the folder and when the next
@@ -449,9 +498,31 @@ pub struct Store {
     /// A Refresh press landed while a scan was already in flight: the
     /// settle runs that press instead of dropping the click.
     refresh_pending: bool,
-    /// When each repo's last GitHub/Azure snapshot landed, for the open and
-    /// eager passes' freshness gate ([Self::maybe_activity_kick]).
-    activity_landed_at: std::collections::HashMap<String, std::time::Instant>,
+    /// When each repo's last GitHub snapshot landed, for the open and eager
+    /// passes' freshness gate ([Self::maybe_activity_kick]). GitHub and Azure
+    /// are tracked separately: a successful pass on one must not make a
+    /// failed or never-asked pass on the other look fresh.
+    github_landed_at: std::collections::HashMap<String, std::time::Instant>,
+    azure_landed_at: std::collections::HashMap<String, std::time::Instant>,
+    /// Folders whose GitHub/Azure pass is in flight. A pass settles once per
+    /// folder; while it is out, another kick for that platform and folder is
+    /// dropped instead of queueing a duplicate network sweep.
+    github_in_flight: std::collections::HashSet<String>,
+    azure_in_flight: std::collections::HashSet<String>,
+    /// Folders a forced refresh asked for while a pass was already out. The
+    /// in-flight pass predates the ask, so its settle sends one more pass.
+    github_recheck: std::collections::HashSet<String>,
+    azure_recheck: std::collections::HashSet<String>,
+    /// The status capture epoch each folder has reached. A background probe
+    /// pass stamps its probes with the epoch it started at; a probe at or
+    /// below the folder's floor was captured before a mutation or a fresh
+    /// workspace read and must not overwrite it.
+    status_floor: std::collections::HashMap<String, u64>,
+    /// Folders of the currently running full-list sweep. The sweep is
+    /// single-flight and re-arms its clock only after every folder settles.
+    sweep_github_pending: std::collections::HashSet<String>,
+    sweep_azure_pending: std::collections::HashSet<String>,
+    activity_sweep_active: bool,
     /// The harness a user-driven catalog refresh is waiting on; the answer's
     /// `fresh` flag decides whether it becomes "updated" or a cache notice.
     pub models_refresh_requested: Option<String>,
@@ -560,6 +631,7 @@ impl Store {
             projected: Vec::new(),
             selected_repo: None,
             scanning: false,
+            scan_auto: false,
             panel_refresh: None,
             deep_scan_result: None,
             clone_result: None,
@@ -599,9 +671,9 @@ impl Store {
             closed: std::collections::HashMap::new(),
             open_pull: None,
             open_issue: None,
-            pull_diff: std::collections::HashMap::new(),
+            pull_diff: SharedCache::new(),
             pull_diff_requested: std::collections::HashSet::new(),
-            pull_commit_files: std::collections::HashMap::new(),
+            pull_commit_files: SharedCache::new(),
             pull_commits_requested: std::collections::HashSet::new(),
             pull_acting: false,
             pull_comment_sent: false,
@@ -675,7 +747,16 @@ impl Store {
             activity_order: std::collections::HashMap::new(),
             activity_seq: 0,
             refresh_pending: false,
-            activity_landed_at: std::collections::HashMap::new(),
+            github_landed_at: std::collections::HashMap::new(),
+            azure_landed_at: std::collections::HashMap::new(),
+            github_in_flight: std::collections::HashSet::new(),
+            azure_in_flight: std::collections::HashSet::new(),
+            github_recheck: std::collections::HashSet::new(),
+            azure_recheck: std::collections::HashSet::new(),
+            status_floor: std::collections::HashMap::new(),
+            sweep_github_pending: std::collections::HashSet::new(),
+            sweep_azure_pending: std::collections::HashSet::new(),
+            activity_sweep_active: false,
             models_refresh_requested: None,
             window_focused: None,
             next_auto_refresh: None,
@@ -750,26 +831,13 @@ impl Store {
             store.detail_tab = store.home_tab;
         }
         store.reproject();
-        // the launch just queued the full GitHub/Azure pass below, so the
-        // activity clock starts a whole cadence out
-        store.next_activity_refresh =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(ACTIVITY_REFRESH_SECS));
-
         // Cache first for instant labels. The scan is a filesystem walk
-        // (milliseconds) and goes out before the network-bound activity
-        // pass: its settle probes the merged list, so the launch never
-        // waits for `gh` to learn its own repos. Archived repos stay out of
-        // the activity pass; the scan still gets the full list so their
-        // tags survive the merge.
-        let folders: Vec<std::path::PathBuf> = store
-            .repos
-            .iter()
-            .filter(|repo| !repo.is_archived())
-            .map(|r| r.folder_path.clone())
-            .collect();
+        // (milliseconds) and goes out first. The first full GitHub/Azure
+        // sweep is due now but waits for a focused window: the beat runs it
+        // once a window is active, so a minimized launch sends no network
+        // fall pass before the user looks at it.
+        store.next_activity_refresh = Some(std::time::Instant::now());
         store.kick_scan(&app_settings);
-        store.kick_github_pass(&folders);
-        store.kick_azure_pass(&folders);
 
         // E2E hook: WARP_STATION_SELECT=<index-or-name-substring> picks the repo the
         // app opens on, so automation can verify the workspace surfaces
@@ -806,6 +874,13 @@ impl Store {
 
     pub fn settings(&self) -> AppSettings {
         self.settings.get()
+    }
+
+    /// Read one value out of the settings without cloning the whole graph.
+    /// Tick and render hot paths use this; mutations still go through
+    /// [`Self::update_settings`].
+    pub fn settings_with<R>(&self, read: impl FnOnce(&AppSettings) -> R) -> R {
+        self.settings.with(read)
     }
 
     /// Hands one command to the net worker. A closed channel means the worker
@@ -982,6 +1057,20 @@ impl Store {
     }
 
     pub fn kick_scan(&mut self, settings: &AppSettings) {
+        self.scan_auto = false;
+        self.scanning = true;
+        self.begin_activity("refresh");
+        self.send_net(NetCommand::Scan {
+            settings: settings.repos.clone(),
+        });
+    }
+
+    /// The automatic refresh pass's scan: its settle does not probe the whole
+    /// list. The selected repo's status rides the workspace read kicked by
+    /// `refresh_active_tab`; only repos that never had a status probe stay in
+    /// the settle's `ProbeAll`.
+    fn kick_auto_scan(&mut self, settings: &AppSettings) {
+        self.scan_auto = true;
         self.scanning = true;
         self.begin_activity("refresh");
         self.send_net(NetCommand::Scan {
@@ -1017,7 +1106,7 @@ impl Store {
         let settings = self.settings();
         self.kick_scan(&settings);
         if let Some(folder) = self.selected_repo.clone() {
-            self.kick_worktrees(&folder);
+            self.kick_worktrees_force(&folder);
         }
         self.kick_eager_activity(force_activity);
         cx.notify();
@@ -1051,6 +1140,8 @@ impl Store {
         debug_assert_eq!(event.group(), UiEventGroup::Scan);
         match event {
             UiEvent::ScanSettled { scanned } => {
+                let auto = self.scan_auto;
+                self.scan_auto = false;
                 // Merge into the live list, not into the snapshot the scan
                 // was queued with: a status probe or a GitHub snapshot can
                 // land while the scan waits behind a fetch or a `gh` sweep,
@@ -1062,12 +1153,25 @@ impl Store {
                 self.list_version += 1;
                 self.scanning = false;
                 self.reproject();
-                // every repo's status re-checks after a rescan; no background
-                // pass owns a folder any more, so the settle probes them all
+                // Explicit scans (launch, Refresh, registration) re-probe the
+                // whole list so every row's badges are current. The automatic
+                // pass already reloads the selected repo's status through its
+                // workspace read; it probes only repos that never had one.
+                let selected = self.selected_repo.clone();
                 let folders: Vec<std::path::PathBuf> = self
                     .repos
                     .iter()
-                    .filter(|repo| !repo.is_archived())
+                    .filter(|repo| {
+                        if repo.is_archived() {
+                            return false;
+                        }
+                        if !auto {
+                            return true;
+                        }
+                        let is_selected = selected.as_deref()
+                            == Some(repo.folder_path.to_string_lossy().as_ref());
+                        !is_selected && !repo.git_status_loaded
+                    })
                     .map(|r| r.folder_path.clone())
                     .collect();
                 if !folders.is_empty() {
@@ -1086,67 +1190,26 @@ impl Store {
                 cx.notify();
             }
             UiEvent::StatusSettled { probes } => {
-                let by_folder = self.repo_index_by_folder();
-                // the probes carry the stopped-operation flag; a pass may be
-                // one repository (a merge action re-probes its own), so each
-                // answer replaces only its folder and no other flag is lost
-                for probe in &probes {
-                    match probe.merge {
-                        Some(operation) => {
-                            self.merge_ops.insert(probe.folder_path.clone(), operation);
-                        }
-                        None => {
-                            self.merge_ops.remove(&probe.folder_path);
-                        }
+                self.apply_status_probes(probes, true, cx);
+            }
+            UiEvent::StatusProbed { probes } => {
+                // A probe pass captured its epoch when it started. Keep only
+                // probes newer than what the folder has already reached; an
+                // older pass landing late must not overwrite a mutation's
+                // fresh status or a newer pass's answer.
+                let mut accepted = Vec::with_capacity(probes.len());
+                for (probe, capture) in probes {
+                    let floor = self
+                        .status_floor
+                        .get(&probe.folder_path)
+                        .copied()
+                        .unwrap_or(0);
+                    if capture > floor {
+                        self.status_floor.insert(probe.folder_path.clone(), capture);
+                        accepted.push(probe);
                     }
                 }
-                // a repository that left the list (archived, removed) must not
-                // keep a rail item alive
-                self.merge_ops
-                    .retain(|folder, _| by_folder.contains_key(folder));
-                // a Merge action that stopped on the answer opens the editor
-                if let Some(folder) = self.merge_after.clone()
-                    && probes.iter().any(|probe| probe.folder_path == folder)
-                {
-                    self.merge_after = None;
-                    if self.selected_repo.as_deref() == Some(folder.as_str())
-                        && self.merge_ops.contains_key(&folder)
-                    {
-                        self.open_merge_editor(cx);
-                    }
-                }
-                // drop a loaded session whose operation ended (or vanished)
-                if let Some(folder) = self.merge_loaded_for.clone()
-                    && !self.merge_ops.contains_key(&folder)
-                {
-                    self.merge = None;
-                    self.merge_loaded_for = None;
-                    self.merge_folder = None;
-                    self.merge_loading = false;
-                    self.merge_editor_open = false;
-                    self.merge_generation = self.merge_generation.wrapping_add(1);
-                }
-                let mut applied = false;
-                for probe in &probes {
-                    // a user git action owns the truth until its own probe
-                    // lands: now that passes run off the command loop, a
-                    // background probe can have read mid-mutation (audit B1)
-                    if self.git_jobs.contains_key(&probe.folder_path) {
-                        continue;
-                    }
-                    if let Some(&ix) = by_folder.get(&probe.folder_path) {
-                        repo_store::apply_status_probe(&mut self.repos[ix], probe);
-                        applied = true;
-                    }
-                }
-                // the cache carries the last known counts: keep it in step
-                // with the probes so the next launch paints them at once
-                if applied {
-                    self.persist_cache_soon(cx);
-                    self.maybe_advance_pull_after_push(cx);
-                }
-                self.reproject();
-                cx.notify();
+                self.apply_status_probes(accepted, false, cx);
             }
             UiEvent::DeepScanSettled { found, .. } => {
                 self.deep_scan_result = Some(found);
@@ -1174,6 +1237,97 @@ impl Store {
         }
     }
 
+    /// Applies one batch of status probes. `authoritative` marks a workspace
+    /// read (selection, refresh, a git action's own settle): it always wins
+    /// and raises the folder's floor, so a background pass captured earlier
+    /// cannot overwrite it when that pass lands later. A user git action
+    /// still owns the truth while it is running, for either kind of probe.
+    fn apply_status_probes(
+        &mut self,
+        probes: Vec<warp_station_core::repo_store::StatusProbe>,
+        authoritative: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let by_folder = self.repo_index_by_folder();
+        // A user git action owns the truth until its own probe lands: now
+        // that passes run off the command loop, a background probe can have
+        // read mid-mutation (audit B1). The merge flags are guarded by the
+        // same rule so a stale probe cannot flip the rail item either.
+        let probes: Vec<&warp_station_core::repo_store::StatusProbe> = probes
+            .iter()
+            .filter(|probe| !self.git_jobs.contains_key(&probe.folder_path))
+            .collect();
+        // the probes carry the stopped-operation flag; a pass may be one
+        // repository (a merge action re-probes its own), so each answer
+        // replaces only its folder and no other flag is lost
+        for probe in &probes {
+            match probe.merge {
+                Some(operation) => {
+                    self.merge_ops.insert(probe.folder_path.clone(), operation);
+                }
+                None => {
+                    self.merge_ops.remove(&probe.folder_path);
+                }
+            }
+        }
+        // a repository that left the list (archived, removed) must not keep a
+        // rail item alive
+        self.merge_ops
+            .retain(|folder, _| by_folder.contains_key(folder));
+        // a Merge action that stopped on the answer opens the editor
+        if let Some(folder) = self.merge_after.clone()
+            && probes.iter().any(|probe| probe.folder_path == folder)
+        {
+            self.merge_after = None;
+            if self.selected_repo.as_deref() == Some(folder.as_str())
+                && self.merge_ops.contains_key(&folder)
+            {
+                self.open_merge_editor(cx);
+            }
+        }
+        // drop a loaded session whose operation ended (or vanished)
+        if let Some(folder) = self.merge_loaded_for.clone()
+            && !self.merge_ops.contains_key(&folder)
+        {
+            self.merge = None;
+            self.merge_loaded_for = None;
+            self.merge_folder = None;
+            self.merge_loading = false;
+            self.merge_editor_open = false;
+            self.merge_generation = self.merge_generation.wrapping_add(1);
+        }
+        let mut applied = false;
+        let mut applied_folders = Vec::new();
+        for probe in &probes {
+            if let Some(&ix) = by_folder.get(&probe.folder_path) {
+                repo_store::apply_status_probe(&mut self.repos[ix], probe);
+                applied = true;
+                applied_folders.push(probe.folder_path.clone());
+            }
+        }
+        if authoritative && !applied_folders.is_empty() {
+            let epoch = crate::net::advance_status_epoch();
+            for folder in applied_folders {
+                self.status_floor.insert(folder, epoch);
+            }
+        }
+        // the cache carries the last known counts: keep it in step with the
+        // probes so the next launch paints them at once
+        if applied {
+            self.persist_cache_soon(cx);
+            self.maybe_advance_pull_after_push(cx);
+        }
+        self.reproject();
+        cx.notify();
+    }
+
+    /// A mutation completed for `folder`: any background status pass that
+    /// started before this point predates it and must be dropped.
+    fn advance_status_floor(&mut self, folder: &str) {
+        let epoch = crate::net::advance_status_epoch();
+        self.status_floor.insert(folder.to_string(), epoch);
+    }
+
     /// The Changes and History tabs: the shared load, the patch reads and the git verbs' settle.
     fn on_changes_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         // the dispatcher routes only this domain here; a mismatch means
@@ -1186,7 +1340,6 @@ impl Store {
                 snapshot,
                 branches,
                 recent,
-                unpushed,
                 stashes,
             } => {
                 self.settle_panel_refresh(&folder);
@@ -1197,7 +1350,6 @@ impl Store {
                     if !recent.is_empty() {
                         self.recent_commits = recent;
                     }
-                    self.unpushed = unpushed;
                     self.stashes = stashes;
                 }
                 cx.notify();
@@ -1252,6 +1404,40 @@ impl Store {
             } => {
                 self.end_activity(&format!("git:{folder}"));
                 self.git_jobs.remove(&folder);
+                // The git action changed this repo: a probe pass that began
+                // before it settled must not land on top of the fresh read
+                // the action's own settle is about to send.
+                self.advance_status_floor(&folder);
+                // The History list and its unpushed markers are not part of
+                // the action's Changes reload: if History is on screen or
+                // already loaded, re-read it so a commit/push/fetch is
+                // reflected without waiting for a tab switch.
+                let history_may_change = matches!(
+                    label,
+                    "commit"
+                        | "amend"
+                        | "commit and push"
+                        | "undo commit"
+                        | "checkout"
+                        | "fetch"
+                        | "pull"
+                        | "push"
+                        | "publish"
+                        | "sync"
+                        | "revert"
+                        | "merge"
+                        | "create branch"
+                        | "delete branch"
+                );
+                if history_may_change
+                    && self.selected_repo.as_deref() == Some(folder.as_str())
+                    && (self.detail_tab == WorkspaceTab::History || self.history_loaded)
+                {
+                    self.start_history_pass();
+                    self.send_net(NetCommand::LoadHistory {
+                        folder: std::path::PathBuf::from(&folder),
+                    });
+                }
                 // the commit a Generate & Commit run fired, if this is its
                 // answer: its message must not be counted as a typed one
                 let wand_message = if label == "commit" {
@@ -1415,14 +1601,21 @@ impl Store {
         debug_assert_eq!(event.group(), UiEventGroup::Activity);
         match event {
             UiEvent::AzureSettled { items } => {
+                let rechecked: Vec<String> = items
+                    .iter()
+                    .filter(|(folder, _)| self.azure_recheck.contains(folder))
+                    .map(|(folder, _)| folder.clone())
+                    .collect();
                 self.settle_panel_refresh_for(&items);
                 let by_folder = self.repo_index_by_folder();
                 let mut counts_changed = false;
                 for (folder, snapshot) in items {
+                    self.azure_in_flight.remove(&folder);
+                    self.sweep_azure_pending.remove(&folder);
                     // the freshness gate for the eager and open passes: a
                     // failed probe must not count as a fresh answer
                     if snapshot.available {
-                        self.activity_landed_at
+                        self.azure_landed_at
                             .insert(folder.clone(), std::time::Instant::now());
                         if let Some(&ix) = by_folder.get(&folder) {
                             let entry = &mut self.repos[ix];
@@ -1439,22 +1632,44 @@ impl Store {
                     }
                     self.azure_by_folder.insert(folder, Arc::new(snapshot));
                 }
+                if self.activity_sweep_active
+                    && self.sweep_github_pending.is_empty()
+                    && self.sweep_azure_pending.is_empty()
+                {
+                    self.activity_sweep_active = false;
+                    self.refresh_activity_schedule();
+                }
                 if counts_changed {
                     self.persist_cache_soon(cx);
+                    // Only the projected rows read the counts; a settle that
+                    // leaves every count unchanged has nothing to reproject.
+                    self.reproject();
                 }
-                self.reproject();
+                for folder in &rechecked {
+                    self.azure_recheck.remove(folder);
+                }
+                for folder in rechecked {
+                    self.kick_azure_pass(&[std::path::PathBuf::from(&folder)]);
+                }
                 cx.notify();
             }
             UiEvent::GitHubSettled { items } => {
+                let rechecked: Vec<String> = items
+                    .iter()
+                    .filter(|(folder, _)| self.github_recheck.contains(folder))
+                    .map(|(folder, _)| folder.clone())
+                    .collect();
                 self.settle_panel_refresh_for(&items);
                 let by_folder = self.repo_index_by_folder();
                 let mut counts_changed = false;
                 for (folder, snapshot) in items {
+                    self.github_in_flight.remove(&folder);
+                    self.sweep_github_pending.remove(&folder);
                     // a failed probe is not a fresh answer: the rail keeps
                     // its last known counts, and the eager/open kick may
                     // retry at once instead of waiting out the TTL
                     if snapshot.available {
-                        self.activity_landed_at
+                        self.github_landed_at
                             .insert(folder.clone(), std::time::Instant::now());
                     }
                     if snapshot.available
@@ -1473,10 +1688,23 @@ impl Store {
                     // retry instead of showing stale pulls as current
                     self.github_by_folder.insert(folder, Arc::new(snapshot));
                 }
+                if self.activity_sweep_active
+                    && self.sweep_github_pending.is_empty()
+                    && self.sweep_azure_pending.is_empty()
+                {
+                    self.activity_sweep_active = false;
+                    self.refresh_activity_schedule();
+                }
                 if counts_changed {
                     self.persist_cache_soon(cx);
+                    self.reproject();
                 }
-                self.reproject();
+                for folder in &rechecked {
+                    self.github_recheck.remove(folder);
+                }
+                for folder in rechecked {
+                    self.kick_github_pass(&[std::path::PathBuf::from(&folder)]);
+                }
                 cx.notify();
             }
             UiEvent::Nuget(snapshot) => {
@@ -1559,11 +1787,12 @@ impl Store {
                 number,
                 pull,
             } => {
-                if let Some(open) = self
+                if self
                     .open_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
+                    .as_ref()
+                    .is_some_and(|open| open.folder == folder && open.item.number == number)
                 {
+                    let open = Arc::make_mut(self.open_pull.as_mut().expect("open pull checked"));
                     open.failed = pull.is_none();
                     if let Some(pull) = pull {
                         open.pull = Some(*pull);
@@ -1598,12 +1827,13 @@ impl Store {
                 number,
                 result,
             } => {
-                if let Some(open) = self
+                if self
                     .open_pull
-                    .as_mut()
-                    .filter(|open| open.folder == folder && open.item.number == number)
+                    .as_ref()
+                    .is_some_and(|open| open.folder == folder && open.item.number == number)
                 {
-                    open.merging = false;
+                    Arc::make_mut(self.open_pull.as_mut().expect("open pull checked")).merging =
+                        false;
                 }
                 match result {
                     Ok(()) => {
@@ -1625,7 +1855,7 @@ impl Store {
                             .unwrap_or_default();
                         self.notify_success(format!("Merged #{number}"));
                         self.reload_open_pull();
-                        self.kick_github_pass(&[std::path::PathBuf::from(&folder)]);
+                        self.kick_github_pass_force(&[std::path::PathBuf::from(&folder)]);
                         self.forget_closed(&folder, true);
                         self.note_flow_merge(
                             &folder,
@@ -1717,7 +1947,7 @@ impl Store {
                         }
                         // the row may have moved between the open and closed
                         // lists, and the repo's counts changed with it
-                        self.kick_github_pass(&[std::path::PathBuf::from(&folder)]);
+                        self.kick_github_pass_force(&[std::path::PathBuf::from(&folder)]);
                         self.forget_closed(&folder, true);
                     }
                     Err(err) if err.is_empty() => {
@@ -1828,7 +2058,7 @@ impl Store {
                         self.notify_success(format!("Created #{number}"));
                         // the open list, the repo's counts and the pane all
                         // read from the pass
-                        self.kick_github_pass(&[std::path::PathBuf::from(&folder)]);
+                        self.kick_github_pass_force(&[std::path::PathBuf::from(&folder)]);
                         self.forget_closed(&folder, true);
                     }
                     Err(err) => {
@@ -1890,7 +2120,7 @@ impl Store {
                         self.pull_created = true;
                         self.open_azure_pull(item, cx);
                         self.notify_success(format!("Created !{number}"));
-                        self.kick_azure_pass(&[std::path::PathBuf::from(&folder)]);
+                        self.kick_azure_pass_force(&[std::path::PathBuf::from(&folder)]);
                         self.forget_closed(&folder, true);
                     }
                     Err(err) => {
@@ -2151,7 +2381,7 @@ impl Store {
                         }
                         self.load_azure_pull(cx);
                         // the project's cards and the rail read the pass
-                        self.kick_azure_pass(&[std::path::PathBuf::from(&folder)]);
+                        self.kick_azure_pass_force(&[std::path::PathBuf::from(&folder)]);
                         if let Some((_, target, _)) = merge
                             && self.selected_repo.as_deref() == Some(folder.as_str())
                         {
@@ -2376,17 +2606,56 @@ impl Store {
                 cx.notify();
             }
             UiEvent::WorktreesLoaded { folder, result } => {
-                let load = self.worktrees.entry(folder).or_default();
+                let load = self.worktrees.entry(folder.clone()).or_default();
                 load.loading = false;
-                match result {
-                    Ok(rows) => {
-                        load.rows = rows;
-                        load.error = None;
+                load.listing = false;
+                let recheck = std::mem::take(&mut load.recheck_full);
+                load.recheck_listing = false;
+                // A forced reload arrived while this read was out: this answer
+                // predates the ask, so keep it from replacing newer rows and
+                // run the full read again.
+                if !recheck {
+                    load.listed_at = Some(std::time::Instant::now());
+                    match result {
+                        Ok(rows) => {
+                            load.rows = rows;
+                            load.error = None;
+                        }
+                        Err(err) => {
+                            load.rows.clear();
+                            load.error = Some(err);
+                        }
                     }
-                    Err(err) => {
-                        load.rows.clear();
-                        load.error = Some(err);
+                }
+                if recheck {
+                    self.kick_worktrees_full(&folder, true);
+                }
+                cx.notify();
+            }
+            UiEvent::WorktreesListed { folder, result } => {
+                let load = self.worktrees.entry(folder.clone()).or_default();
+                // A full load started after this cheap listing; its answer
+                // supersedes this one.
+                if !load.listing {
+                    return;
+                }
+                load.listing = false;
+                let recheck = std::mem::take(&mut load.recheck_listing);
+                if !recheck {
+                    load.listed_at = Some(std::time::Instant::now());
+                    match result {
+                        Ok(rows) => {
+                            load.rows = rows;
+                            load.error = None;
+                        }
+                        Err(err) => {
+                            load.rows.clear();
+                            load.error = Some(err);
+                        }
                     }
+                }
+                if recheck {
+                    self.kick_worktrees_list(&folder, true);
                 }
                 cx.notify();
             }
@@ -2431,7 +2700,14 @@ impl Store {
                             .to_string();
                         self.notify_success(format!("Removed worktree {name}"));
                         if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                            self.load_worktrees(cx);
+                            self.kick_worktrees_force(&folder);
+                            cx.notify();
+                        } else if let Some(load) = self.worktrees.get_mut(&folder) {
+                            // The repo is not on screen, so no refresh follows:
+                            // drop its cached rows and make the next hidden
+                            // listing ask again instead of reusing stale ones.
+                            load.rows.clear();
+                            load.listed_at = None;
                         }
                     }
                     // a refused dirty checkout parks the confirm on its row;
@@ -2452,9 +2728,10 @@ impl Store {
                     Err(err) => self.notify_error(format!("Could not prune: {err}")),
                 }
                 if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                    self.load_worktrees(cx);
+                    self.kick_worktrees_force(&folder);
                 } else if let Some(load) = self.worktrees.get_mut(&folder) {
                     load.rows.clear();
+                    load.listed_at = None;
                 }
                 cx.notify();
             }
@@ -2488,6 +2765,18 @@ impl Store {
     /// the pass was sent: the refresh buttons count only passes that will
     /// report back.
     pub fn kick_github_pass(&mut self, folders: &[std::path::PathBuf]) -> bool {
+        self.kick_github_pass_inner(folders, false)
+    }
+
+    /// A user-ask pass, or a post-mutation one. If a pass for the folder is
+    /// already in flight, the ask is remembered and sent once after that pass
+    /// settles: the in-flight answer predates the ask and must not be the
+    /// last word.
+    fn kick_github_pass_force(&mut self, folders: &[std::path::PathBuf]) -> bool {
+        self.kick_github_pass_inner(folders, true)
+    }
+
+    fn kick_github_pass_inner(&mut self, folders: &[std::path::PathBuf], force: bool) -> bool {
         let settings = self.settings();
         if !settings.repos.enable_github || folders.is_empty() {
             return false;
@@ -2500,16 +2789,47 @@ impl Store {
             );
             return false;
         };
+        let mut pending: Vec<std::path::PathBuf> = Vec::new();
+        let mut rechecks: Vec<String> = Vec::new();
+        for folder in folders {
+            let key = folder.to_string_lossy().to_string();
+            if self.github_in_flight.contains(&key) {
+                if force {
+                    rechecks.push(key);
+                }
+            } else {
+                pending.push(folder.clone());
+            }
+        }
+        for key in rechecks {
+            self.github_recheck.insert(key);
+        }
+        if pending.is_empty() {
+            return false;
+        }
         self.send_net(NetCommand::GitHubPass {
-            folders: folders.to_vec(),
+            folders: pending.clone(),
             gh_exe: gh_path.to_string_lossy().to_string(),
         });
+        for folder in pending {
+            let key = folder.to_string_lossy().to_string();
+            self.github_recheck.remove(&key);
+            self.github_in_flight.insert(key);
+        }
         true
     }
 
     /// Fires the Azure DevOps pass when the column is enabled and a PAT
     /// resolves (settings or the environment fallbacks).
     pub fn kick_azure_pass(&mut self, folders: &[std::path::PathBuf]) -> bool {
+        self.kick_azure_pass_inner(folders, false)
+    }
+
+    fn kick_azure_pass_force(&mut self, folders: &[std::path::PathBuf]) -> bool {
+        self.kick_azure_pass_inner(folders, true)
+    }
+
+    fn kick_azure_pass_inner(&mut self, folders: &[std::path::PathBuf], force: bool) -> bool {
         let settings = self.settings();
         if !settings.repos.enable_azure_devops || folders.is_empty() {
             return false;
@@ -2521,11 +2841,34 @@ impl Store {
             );
             return false;
         };
+        let mut pending: Vec<std::path::PathBuf> = Vec::new();
+        let mut rechecks: Vec<String> = Vec::new();
+        for folder in folders {
+            let key = folder.to_string_lossy().to_string();
+            if self.azure_in_flight.contains(&key) {
+                if force {
+                    rechecks.push(key);
+                }
+            } else {
+                pending.push(folder.clone());
+            }
+        }
+        for key in rechecks {
+            self.azure_recheck.insert(key);
+        }
+        if pending.is_empty() {
+            return false;
+        }
         self.send_net(NetCommand::AzurePass {
-            folders: folders.to_vec(),
+            folders: pending.clone(),
             pat,
             custom_base: settings.repos.azure_devops_url.clone(),
         });
+        for folder in pending {
+            let key = folder.to_string_lossy().to_string();
+            self.azure_recheck.remove(&key);
+            self.azure_in_flight.insert(key);
+        }
         true
     }
 
@@ -2545,32 +2888,38 @@ impl Store {
             .collect()
     }
 
+    fn due_activity_folders(
+        landed: &std::collections::HashMap<String, std::time::Instant>,
+        folders: &[std::path::PathBuf],
+        force: bool,
+        now: std::time::Instant,
+    ) -> Vec<std::path::PathBuf> {
+        folders
+            .iter()
+            .filter(|folder| {
+                force
+                    || landed
+                        .get(&folder.to_string_lossy().to_string())
+                        .map(|at| now.duration_since(*at) >= ACTIVITY_TTL)
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Kicks the GitHub/Azure passes for `folders`, skipping the snapshots
-    /// that landed within [ACTIVITY_TTL] unless `force`. Freshness is tracked
-    /// per folder in one map for both integrations: the two sweeps answer at
-    /// the same cadence, so a shared age is honest enough.
+    /// that landed within [ACTIVITY_TTL] unless `force`. Each integration has
+    /// its own freshness map: one platform's answer must not suppress the
+    /// other platform's retry.
     fn maybe_activity_kick(&mut self, folders: &[std::path::PathBuf], force: bool) {
         if folders.is_empty() {
             return;
         }
         let now = std::time::Instant::now();
-        let due: Vec<std::path::PathBuf> = folders
-            .iter()
-            .filter(|folder| {
-                force
-                    || self
-                        .activity_landed_at
-                        .get(&folder.to_string_lossy().to_string())
-                        .map(|landed| now.duration_since(*landed) >= ACTIVITY_TTL)
-                        .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
-        if due.is_empty() {
-            return;
-        }
-        self.kick_github_pass(&due);
-        self.kick_azure_pass(&due);
+        let github_due = Self::due_activity_folders(&self.github_landed_at, folders, force, now);
+        self.kick_github_pass_inner(&github_due, force);
+        let azure_due = Self::due_activity_folders(&self.azure_landed_at, folders, force, now);
+        self.kick_azure_pass_inner(&azure_due, force);
     }
 
     /// Kicks the eager activity set (favorites + the selected repo) through
@@ -2591,21 +2940,31 @@ impl Store {
 
     /// The activity clock: a slower, dedicated cadence for the full-list
     /// GitHub/Azure sweeps (non-archived) that keep the rail's PR/issue
-    /// counts fresh independently of the per-refresh eager set. The launch
-    /// arm sits a whole cadence out — the startup queues the full pass.
+    /// counts fresh independently of the per-refresh eager set. The startup
+    /// leaves the clock due; the first focused tick starts the initial sweep
+    /// and the clock re-arms after that sweep settles.
     pub fn refresh_activity_schedule(&mut self) {
         self.next_activity_refresh =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(ACTIVITY_REFRESH_SECS));
     }
 
-    /// The tick's activity check: when due, run the full-list GitHub/Azure
-    /// passes and re-arm a whole cadence out. The first scan and status pass
+    /// The tick's activity check: when due and a window is focused, run the
+    /// full-list GitHub/Azure passes once (single-flight) and re-arm a whole
+    /// cadence out after every folder settles. The first scan and status pass
     /// must land first (an empty list has nothing to sweep).
     pub fn check_activity_refresh(&mut self, cx: &mut Context<Self>) {
         let Some(due) = self.next_activity_refresh else {
             return;
         };
         if std::time::Instant::now() < due {
+            return;
+        }
+        if self.window_focused != Some(true) {
+            // The full-list sweep waits for a focused window; the clock stays
+            // due so the first focused tick starts it.
+            return;
+        }
+        if self.activity_sweep_active {
             return;
         }
         if self.repos.is_empty() || self.repos.iter().all(|repo| !repo.git_status_loaded) {
@@ -2617,11 +2976,42 @@ impl Store {
             .filter(|repo| !repo.is_archived())
             .map(|r| r.folder_path.clone())
             .collect();
-        if !folders.is_empty() {
-            self.kick_github_pass(&folders);
-            self.kick_azure_pass(&folders);
+        if folders.is_empty() {
+            self.refresh_activity_schedule();
+            cx.notify();
+            return;
         }
-        self.refresh_activity_schedule();
+        let github_before = self.github_in_flight.clone();
+        let azure_before = self.azure_in_flight.clone();
+        let github_sent = self.kick_github_pass(&folders);
+        let azure_sent = self.kick_azure_pass(&folders);
+        // Track only the folders this sweep newly put in flight: a folder an
+        // eager pass already owns settles through that pass.
+        let mut github_pending = std::collections::HashSet::new();
+        if github_sent {
+            for folder in &folders {
+                let key = folder.to_string_lossy().to_string();
+                if self.github_in_flight.contains(&key) && !github_before.contains(&key) {
+                    github_pending.insert(key);
+                }
+            }
+        }
+        let mut azure_pending = std::collections::HashSet::new();
+        if azure_sent {
+            for folder in &folders {
+                let key = folder.to_string_lossy().to_string();
+                if self.azure_in_flight.contains(&key) && !azure_before.contains(&key) {
+                    azure_pending.insert(key);
+                }
+            }
+        }
+        if github_pending.is_empty() && azure_pending.is_empty() {
+            self.refresh_activity_schedule();
+        } else {
+            self.sweep_github_pending = github_pending;
+            self.sweep_azure_pending = azure_pending;
+            self.activity_sweep_active = true;
+        }
         cx.notify();
     }
 
@@ -3067,16 +3457,90 @@ impl Store {
         }
     }
 
-    /// Asks the net thread for one repository's worktrees, whatever tab is on
-    /// screen. The settle (`UiEvent::WorktreesLoaded`) owns the result, so an
-    /// older error stays until the new answer arrives.
+    /// Asks the net thread for one repository's worktrees: the full probed
+    /// rows while the Worktrees tab is on screen, and the cheap listing on the
+    /// hidden path (where no per-checkout status probe is worth its cost).
     fn kick_worktrees(&mut self, folder: &str) {
+        self.kick_worktrees_mode(folder, false);
+    }
+
+    /// An explicit Refresh re-asks the hidden tab's cheap listing even inside
+    /// its freshness window; the visible tab still gets the full probe.
+    fn kick_worktrees_force(&mut self, folder: &str) {
+        self.kick_worktrees_mode(folder, true);
+    }
+
+    fn kick_worktrees_mode(&mut self, folder: &str, force: bool) {
+        if self.detail_tab == WorkspaceTab::Worktrees {
+            self.kick_worktrees_full(folder, force);
+        } else {
+            self.kick_worktrees_list(folder, force);
+        }
+    }
+
+    /// The full listing: the kit's worktree list plus a status probe per
+    /// checkout. A Worktrees open press always asks for this, regardless of
+    /// the hidden tab's freshness window.
+    fn kick_worktrees_full(&mut self, folder: &str, force: bool) {
         let load = self.worktrees.entry(folder.to_string()).or_default();
         if load.loading {
+            if force {
+                load.recheck_full = true;
+            }
             return;
         }
         load.loading = true;
+        // A full answer supersedes a cheap listing that is still out.
+        load.listing = false;
+        load.recheck_full = false;
+        // A full read answers the forced hidden ask too; a pending cheap ask
+        // would only be older than this full answer.
+        load.recheck_listing = false;
         self.send_net(NetCommand::Worktrees {
+            folder: std::path::PathBuf::from(folder),
+        });
+    }
+
+    /// The hidden-tab path: the cheap worktree list only, reused inside the
+    /// short freshness window so selection/refresh bursts do not re-list the
+    /// same repository.
+    fn kick_worktrees_list(&mut self, folder: &str, force: bool) {
+        // Only the selected repository's hidden listing matters. A superseded
+        // repository's still-running cheap listing must not land as current
+        // when the user comes back to it later, so its in-flight flag is
+        // cleared with the switch.
+        for (other, load) in self.worktrees.iter_mut() {
+            if other != folder {
+                load.listing = false;
+                load.recheck_listing = false;
+            }
+        }
+        let load = self.worktrees.entry(folder.to_string()).or_default();
+        if load.loading {
+            if force {
+                // A full read is already out; the forced ask runs a full read
+                // again once it settles rather than downgrading to the cheap
+                // listing.
+                load.recheck_full = true;
+            }
+            return;
+        }
+        if load.listing {
+            if force {
+                load.recheck_listing = true;
+            }
+            return;
+        }
+        if !force
+            && load
+                .listed_at
+                .is_some_and(|at| at.elapsed() < WORKTREE_LIST_TTL)
+        {
+            return;
+        }
+        load.listing = true;
+        load.recheck_listing = false;
+        self.send_net(NetCommand::WorktreesList {
             folder: std::path::PathBuf::from(folder),
         });
     }
@@ -3456,7 +3920,7 @@ impl Store {
         if self.window_focused != Some(true) {
             return;
         }
-        let minutes = self.settings().repos.auto_refresh_minutes.unwrap_or(0);
+        let minutes = self.settings_with(|s| s.repos.auto_refresh_minutes.unwrap_or(0));
         if minutes == 0 {
             self.next_auto_refresh = None;
             return;
@@ -3483,7 +3947,7 @@ impl Store {
     }
 
     fn arm_auto_refresh(&mut self) {
-        let minutes = self.settings().repos.auto_refresh_minutes.unwrap_or(0);
+        let minutes = self.settings_with(|s| s.repos.auto_refresh_minutes.unwrap_or(0));
         self.next_auto_refresh = (self.window_focused == Some(true) && minutes > 0).then(|| {
             std::time::Instant::now() + std::time::Duration::from_secs(u64::from(minutes) * 60)
         });
@@ -3502,7 +3966,7 @@ impl Store {
             return;
         }
         let settings = self.settings();
-        self.kick_scan(&settings);
+        self.kick_auto_scan(&settings);
         cx.notify();
     }
 
@@ -3530,15 +3994,13 @@ impl Store {
                 }
             }
             WorkspaceTab::PullRequests | WorkspaceTab::Issues => {
-                self.kick_github_pass(std::slice::from_ref(&path));
-                self.kick_azure_pass(std::slice::from_ref(&path));
+                self.maybe_activity_kick(std::slice::from_ref(&path), false);
                 if self.open_pull.is_some() {
                     self.reload_open_pull();
                 }
             }
             WorkspaceTab::Pipelines => {
-                self.kick_github_pass(std::slice::from_ref(&path));
-                self.kick_azure_pass(std::slice::from_ref(&path));
+                self.maybe_activity_kick(std::slice::from_ref(&path), false);
                 if self.open_run.is_some() {
                     self.load_run_detail(cx);
                     self.arm_run_follow();
@@ -3728,6 +4190,10 @@ impl Store {
     /// Shows `tab` in the detail pane, and records it as the current tab's
     /// resting view so a restart opens the pane where the user left it.
     pub fn open_detail_tab(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let before_detail = self.detail_tab;
+        let before_home = self.home_tab;
+        let before_tabs = self.repo_tabs.clone();
+        let before_active = self.active_repo_tab.clone();
         // picking a tab leaves the merge editor, which is not a tab
         self.merge_editor_open = false;
         self.detail_tab = tab;
@@ -3742,7 +4208,15 @@ impl Store {
             }
             None => self.home_tab = tab,
         }
-        self.save_repo_tabs();
+        // Re-clicking the tab that is already on screen must not rewrite the
+        // settings file: only an actual arrangement change is persisted.
+        if self.detail_tab != before_detail
+            || self.home_tab != before_home
+            || self.repo_tabs != before_tabs
+            || self.active_repo_tab != before_active
+        {
+            self.save_repo_tabs();
+        }
         cx.notify();
     }
 
@@ -3916,10 +4390,15 @@ impl Store {
         &self,
         pull_requests: bool,
     ) -> Option<warp_station_core::activity::ActivityItem> {
+        let selected = self.selected_repo.as_deref()?;
         if pull_requests {
             // the pane is one or the other: an Azure pull request owns it
             // when one is open, the GitHub one otherwise
-            if let Some(open) = self.open_azure_pull.as_ref() {
+            if let Some(open) = self
+                .open_azure_pull
+                .as_ref()
+                .filter(|open| open.folder == selected)
+            {
                 let item = &open.item;
                 return Some(warp_station_core::activity::ActivityItem {
                     source: warp_station_core::activity::ActivitySource::Azure,
@@ -3931,7 +4410,10 @@ impl Store {
                     ..Default::default()
                 });
             }
-            let open = self.open_pull.as_ref()?;
+            let open = self
+                .open_pull
+                .as_ref()
+                .filter(|open| open.folder == selected)?;
             let item = &open.item;
             Some(warp_station_core::activity::ActivityItem {
                 source: warp_station_core::activity::ActivitySource::GitHub,
@@ -3942,7 +4424,10 @@ impl Store {
                 ..Default::default()
             })
         } else {
-            let open = self.open_issue.as_ref()?;
+            let open = self
+                .open_issue
+                .as_ref()
+                .filter(|open| open.folder == selected)?;
             let item = &open.item;
             Some(warp_station_core::activity::ActivityItem {
                 source: warp_station_core::activity::ActivitySource::GitHub,
@@ -4006,14 +4491,14 @@ impl Store {
         self.open_azure_pull = None;
         self.azure_pull_requested.clear();
         self.confirm_azure_abandon = None;
-        self.open_pull = Some(OpenPull {
+        self.open_pull = Some(Arc::new(OpenPull {
             folder,
             item,
             pull: None,
             failed: false,
             merging: false,
             merge_armed: false,
-        });
+        }));
         self.reload_open_pull();
         cx.notify();
     }
@@ -4184,13 +4669,13 @@ impl Store {
         let Some(folder) = self.selected_repo.clone() else {
             return;
         };
-        self.open_run = Some(OpenRun {
+        self.open_run = Some(Arc::new(OpenRun {
             folder,
             run,
             detail: None,
             failed: false,
             announce_finish,
-        });
+        }));
         // a click (or the watch resolving) ends the wait for a run to appear
         self.pipeline_watch = None;
         self.run_follow = None;
@@ -5186,7 +5671,7 @@ impl Store {
             }
             None => {
                 if let Some(open) = self.open_run.as_mut() {
-                    open.failed = true;
+                    Arc::make_mut(open).failed = true;
                 }
                 self.run_follow = None;
                 cx.notify();
@@ -5238,15 +5723,15 @@ impl Store {
     /// Pipelines tab is the one on screen — a hidden pane spends no requests.
     pub fn check_run_follow(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
         let on_screen = self.active_detail_tab() == WorkspaceTab::Pipelines;
-        if !on_screen
-            && (!self.settings().workflow.watch_in_background
-                || (self.run_follow.is_none()
-                    && self.pipeline_watch.is_none()
-                    && self.pipeline_gate.is_none()))
-        {
-            // a hidden pane spends no requests unless the user asked a
-            // watched run to keep going
-            return;
+        if !on_screen {
+            let watching = self.run_follow.is_some()
+                || self.pipeline_watch.is_some()
+                || self.pipeline_gate.is_some();
+            if !watching || !self.settings_with(|s| s.workflow.watch_in_background) {
+                // a hidden pane spends no requests unless the user asked a
+                // watched run to keep going
+                return;
+            }
         }
         if self.pipeline_watch.is_some() {
             // waiting for the merge-triggered run: the branch's first
@@ -5412,6 +5897,7 @@ impl Store {
             match detail {
                 Some(mut detail) => {
                     if let Some(open) = self.open_run.as_mut() {
+                        let open = Arc::make_mut(open);
                         // a follow poll skips the log; the one already in hand
                         // is still the last the source sent
                         if detail.log.is_empty()
@@ -5427,10 +5913,13 @@ impl Store {
                     }
                 }
                 None => {
-                    if let Some(open) = self.open_run.as_mut()
-                        && open.detail.is_none()
-                    {
-                        open.failed = true;
+                    let needs_failure = self
+                        .open_run
+                        .as_ref()
+                        .is_some_and(|open| open.detail.is_none());
+                    if needs_failure {
+                        Arc::make_mut(self.open_run.as_mut().expect("open run checked")).failed =
+                            true;
                     }
                 }
             }
@@ -5486,6 +5975,7 @@ impl Store {
         let finished_run = (matches && !still_going && (was_going || announce) && !in_gate)
             .then(|| {
                 self.open_run.as_mut().map(|open| {
+                    let open = Arc::make_mut(open);
                     open.announce_finish = false;
                     open.run.clone()
                 })
@@ -5558,6 +6048,13 @@ impl Store {
         };
         self.open_run = None;
         self.run_follow = None;
+        // Opening (or reopening) the same pull request asks for its record
+        // again; keys from a previous open of this folder+number would
+        // otherwise suppress the new request and leave it loading forever.
+        self.azure_pull_requested
+            .retain(|(key_folder, key_number, _)| {
+                !(key_folder == &folder && *key_number == item.number)
+            });
         self.open_azure_pull = Some(OpenAzurePull {
             folder,
             item,
@@ -6363,7 +6860,7 @@ impl Store {
     /// Merging can't be taken back, so the first press only arms the button.
     pub fn press_merge(&mut self, cx: &mut Context<Self>) {
         let Some(gh_exe) = self.gh_exe() else { return };
-        let Some(open) = self.open_pull.as_mut() else {
+        let Some(open) = self.open_pull.as_mut().map(Arc::make_mut) else {
             return;
         };
         if open.merging || !open.pull.as_ref().is_some_and(|p| p.ready_to_merge()) {
@@ -6405,19 +6902,20 @@ impl Store {
     /// only absent while no repository is selected, when there is nothing to
     /// list.
     pub fn detail_tabs(&self) -> Vec<WorkspaceTab> {
-        let settings = self.settings();
-        let platforms = settings.repos.enable_github || settings.repos.enable_azure_devops;
-        WorkspaceTab::ALL
-            .into_iter()
-            .filter(|tab| match tab {
-                WorkspaceTab::PullRequests | WorkspaceTab::Issues => platforms,
-                WorkspaceTab::Worktrees => self.worktrees_tab_shown(),
-                WorkspaceTab::Overview
-                | WorkspaceTab::Changes
-                | WorkspaceTab::History
-                | WorkspaceTab::Pipelines => true,
-            })
-            .collect()
+        self.settings_with(|settings| {
+            let platforms = settings.repos.enable_github || settings.repos.enable_azure_devops;
+            WorkspaceTab::ALL
+                .into_iter()
+                .filter(|tab| match tab {
+                    WorkspaceTab::PullRequests | WorkspaceTab::Issues => platforms,
+                    WorkspaceTab::Worktrees => self.worktrees_tab_shown(),
+                    WorkspaceTab::Overview
+                    | WorkspaceTab::Changes
+                    | WorkspaceTab::History
+                    | WorkspaceTab::Pipelines => true,
+                })
+                .collect()
+        })
     }
 
     /// The tab to draw: the one asked for, or Overview once it is unavailable.
@@ -6824,6 +7322,12 @@ impl Store {
         self.github_details = None;
         self.open_pull = None;
         self.open_issue = None;
+        // the Azure pull request belongs to the repository it was opened in,
+        // and its requested keys belong to that open record: reopening it
+        // after a switch must ask again
+        self.open_azure_pull = None;
+        self.azure_pull_requested.clear();
+        self.confirm_azure_abandon = None;
         // the run detail belongs to the repository it was opened in
         self.open_run = None;
         self.run_follow = None;
@@ -7005,6 +7509,10 @@ impl Store {
                 self.merge_loaded_for = Some(folder.clone());
                 self.merge_loading = true;
                 self.merge_generation = self.merge_generation.wrapping_add(1);
+                // The merge writer changed the index/worktree; a status pass
+                // that started before it settled must not overwrite the
+                // re-probe this handler is about to ask for.
+                self.advance_status_floor(&folder);
                 let cap = (self.settings().repos.merge_max_kb as usize).max(64) * 1024;
                 self.send_net(NetCommand::LoadMerge {
                     folder: folder.clone().into(),
@@ -7190,16 +7698,18 @@ impl Store {
     fn reproject(&mut self) {
         // locals first: the grouping borrows them, not the store, so the
         // projection result can be assigned back without borrow fights
-        let app_settings = self.settings();
+        let roots: Vec<String> = if self.group_by_root {
+            self.settings_with(|settings| {
+                settings.repos.repo_scan_folders.clone().unwrap_or_default()
+            })
+        } else {
+            Vec::new()
+        };
         let solo = self.group_filter.clone();
         let collapsed: std::collections::HashSet<String> =
             self.collapsed_groups.iter().flatten().cloned().collect();
         let grouping = self.group_by_root.then(|| projection::Grouping {
-            roots: app_settings
-                .repos
-                .repo_scan_folders
-                .as_deref()
-                .unwrap_or(&[]),
+            roots: &roots,
             depth: self.group_depth,
             collapsed: &collapsed,
             solo: solo.as_deref(),
@@ -7270,22 +7780,23 @@ impl Store {
         // actually kicked answers too, and the buttons spin until all do
         let mut pending = 1u8;
         let path = std::path::PathBuf::from(&folder);
-        self.send_net(NetCommand::ProbeAll {
-            folders: vec![path.clone()],
-        });
         self.send_net(NetCommand::LoadChanges {
             folder: path.clone(),
         });
         // the listing is deliberately not in `pending`: `WorktreesLoaded` has
         // no settle path, so the buttons must not spin until git answers it
-        self.kick_worktrees(&folder);
+        self.kick_worktrees_force(&folder);
         self.closed_requested.retain(|(key, _, _)| key != &folder);
         self.closed_failed.retain(|(key, _, _)| key != &folder);
         self.closed.retain(|(key, _, _), _| key != &folder);
-        if self.kick_github_pass(std::slice::from_ref(&path)) {
+        let github_waiting = self.kick_github_pass_force(std::slice::from_ref(&path))
+            || self.github_in_flight.contains(&folder);
+        if github_waiting {
             pending += 1;
         }
-        if self.kick_azure_pass(std::slice::from_ref(&path)) {
+        let azure_waiting = self.kick_azure_pass_force(std::slice::from_ref(&path))
+            || self.azure_in_flight.contains(&folder);
+        if azure_waiting {
             pending += 1;
         }
         self.reload_open_pull();
@@ -8050,6 +8561,17 @@ pub struct WorktreeLoad {
     pub rows: Vec<warp_station_core::model::WorktreeRow>,
     pub error: Option<String>,
     pub loading: bool,
+    /// A cheap hidden-tab listing is in flight.
+    pub listing: bool,
+    /// When the last worktree answer (cheap or full) landed, for the hidden
+    /// tab's short freshness window.
+    pub listed_at: Option<std::time::Instant>,
+    /// A forced full reload arrived while a full read was already in flight:
+    /// that read predates the ask, so its answer is dropped and one more
+    /// full read runs after it.
+    recheck_full: bool,
+    /// The same for a forced hidden-tab cheap listing.
+    recheck_listing: bool,
 }
 
 impl WorkspaceTab {
@@ -8788,5 +9310,94 @@ mod tests {
         assert!(
             blocked_by_local_changes("Merge", "App", "error: could not read from remote").is_none()
         );
+    }
+
+    /// The Azure pull request and its armed confirmation belong to the
+    /// repository they were opened in, and `open_activity` must not let a
+    /// record from a previously selected repository leak into the pane.
+    #[test]
+    fn a_repo_switch_clears_azure_state_and_open_activity_ignores_other_folders() {
+        let (tx, _rx) = async_channel::unbounded();
+        let scratch = std::env::temp_dir().join(format!(
+            "warp-station-azure-switch-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&scratch, "{}").expect("scratch settings");
+        let mut store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
+        store.selected_repo = Some("/probe/alpha".into());
+        let other = "/probe/beta";
+
+        store.open_azure_pull = Some(OpenAzurePull {
+            folder: other.into(),
+            item: warp_station_core::azure::AzureItem {
+                number: 7,
+                title: "other repo's pr".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        store
+            .azure_pull_requested
+            .insert((other.into(), 7, "detail".into()));
+        store.confirm_azure_abandon = Some((7, "other repo's pr".into()));
+        assert!(
+            store.open_activity(true).is_none(),
+            "another repository's Azure pull request is not the selected repository's"
+        );
+
+        store.open_azure_pull = None;
+        store.open_pull = Some(Arc::new(OpenPull {
+            folder: other.into(),
+            item: Default::default(),
+            pull: None,
+            failed: false,
+            merging: false,
+            merge_armed: false,
+        }));
+        assert!(
+            store.open_activity(true).is_none(),
+            "another repository's GitHub pull request is not the selected repository's"
+        );
+        store.open_pull = Some(Arc::new(OpenPull {
+            folder: "/probe/alpha".into(),
+            item: Default::default(),
+            pull: None,
+            failed: false,
+            merging: false,
+            merge_armed: false,
+        }));
+        assert!(
+            store.open_activity(true).is_some(),
+            "the selected repository's own open pull request still answers"
+        );
+
+        store.open_issue = Some(OpenIssue {
+            folder: other.into(),
+            item: Default::default(),
+            issue: None,
+            failed: false,
+        });
+        assert!(
+            store.open_activity(false).is_none(),
+            "another repository's issue is not the selected repository's"
+        );
+
+        // a switch drops the Azure record, its armed confirm and its requested
+        // keys, so coming back can ask again
+        store.open_azure_pull = Some(OpenAzurePull {
+            folder: other.into(),
+            item: Default::default(),
+            ..Default::default()
+        });
+        store
+            .azure_pull_requested
+            .insert((other.into(), 7, "detail".into()));
+        store.confirm_azure_abandon = Some((7, "other repo's pr".into()));
+        store.reset_repo_workspace();
+        assert!(store.open_azure_pull.is_none());
+        assert!(store.azure_pull_requested.is_empty());
+        assert!(store.confirm_azure_abandon.is_none());
+
+        let _ = std::fs::remove_file(&scratch);
     }
 }

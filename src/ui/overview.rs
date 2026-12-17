@@ -11,6 +11,7 @@ use crate::ui::icon;
 use crate::ui::launchers::{self, Launcher};
 use crate::ui::readme::ReadmeView;
 use crate::ui::repos::ReposPage;
+use crate::ui::status_spinner;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Entity, Focusable as _, FontWeight, MouseButton, Pixels, Rgba,
@@ -22,7 +23,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use warp_station_core::rel_time;
 use warp_station_core::repo_store::RepoEntry;
-use warp_station_core::settings::AppSettings;
 use warp_station_core::terminal;
 use warpui_kit_core::{motion, shell};
 
@@ -75,8 +75,8 @@ pub fn render(
         return body.child(empty_state()).into_any_element();
     };
     let folder = repo.folder_path.to_string_lossy().to_string();
-    let settings = store.settings();
-    let launchers = launchers::launchers(&settings, repo);
+    let launchers = store.settings_with(|settings| launchers::launchers(settings, repo));
+    let github = store.settings_with(|settings| settings.repos.enable_github);
     // The head owns the primary launch; the card lists every way in, the
     // primary included, so the editor always has a tile here too.
     let left = div()
@@ -85,7 +85,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap_4()
-        .child(needs_you_section(store, repo, &settings, entities))
+        .child(needs_you_section(store, repo, github, entities))
         .child(open_in_section(&launchers, &folder, entities));
     let right = div()
         .flex_1()
@@ -236,7 +236,7 @@ pub(crate) fn header(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(motion::spinner(
+                        .child(status_spinner(
                             "detail-refresh-spin",
                             "icons/icon-spinner.svg",
                             px(theme::icon_small()),
@@ -528,7 +528,7 @@ impl RepoVerb {
             Self::OpenInTab => entities.update(cx, |s, cx| s.open_repo_tab(folder, cx)),
             Self::OpenChanges => entities.update(cx, |s, cx| {
                 s.select_repo(folder, cx);
-                s.open_detail_tab(WorkspaceTab::Changes, cx);
+                s.select_detail_tab(WorkspaceTab::Changes, cx);
             }),
         }
     }
@@ -1061,6 +1061,13 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
         let path = folder.to_string();
         let launch = launcher.launch.clone();
         let selector = format!("insp-launch-{}", launcher.label);
+        // The compact label must fit beside its keycap; the full name stays
+        // on the tooltip and the accessible name.
+        let short = if launcher.short == "Warp Agent" {
+            "Agent"
+        } else {
+            launcher.short
+        };
         grid = grid.child(
             div()
                 .id(SharedString::from(selector.clone()))
@@ -1082,6 +1089,7 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
                 .hover(|el| el.bg(theme::raised()))
+                .tooltip(crate::ui::tooltip_text(launcher.label))
                 .on_click(move |_, _, cx| launch.run(&path, &target, cx))
                 .child(icon(
                     launcher.icon,
@@ -1095,7 +1103,7 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(launcher.short),
+                        .child(short),
                 )
                 .child(keycap(
                     format!("Shift {}", launcher.key),
@@ -1117,7 +1125,7 @@ type Action = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>;
 /// Goes to `tab`.
 fn open_tab(entities: &Entity<Store>, tab: WorkspaceTab) -> Action {
     let target = entities.clone();
-    Box::new(move |_, _, cx| target.update(cx, |s, cx| s.open_detail_tab(tab, cx)))
+    Box::new(move |_, _, cx| target.update(cx, |s, cx| s.select_detail_tab(tab, cx)))
 }
 
 /// The Overview's first card: one row per thing that wants a person, and
@@ -1129,7 +1137,7 @@ fn open_tab(entities: &Entity<Store>, tab: WorkspaceTab) -> Action {
 fn needs_you_section(
     store: &Store,
     repo: &RepoEntry,
-    settings: &AppSettings,
+    github: bool,
     entities: &Entity<Store>,
 ) -> AnyElement {
     let folder = repo.folder_path.to_string_lossy();
@@ -1144,7 +1152,6 @@ fn needs_you_section(
     } else {
         (0, 0)
     };
-    let github = settings.repos.enable_github;
     let snapshot = github
         .then(|| store.github_by_folder.get(folder.as_ref()))
         .flatten();
@@ -1583,7 +1590,7 @@ fn needy_job_button(
             d.bg(theme::panel())
                 .text_color(theme::text_muted())
                 .tooltip(crate::ui::tooltip_text(label))
-                .child(motion::spinner(
+                .child(status_spinner(
                     SharedString::from(format!("{id}-spin")),
                     "icons/icon-spinner.svg",
                     px(theme::icon_tiny()),
@@ -1682,9 +1689,12 @@ fn details_section(store: &Store) -> Option<AnyElement> {
 
 /// gh returns ISO timestamps; the details show "27 Nov 2023".
 fn format_created(iso: &str) -> String {
-    chrono::NaiveDate::parse_from_str(&iso[..10.min(iso.len())], "%Y-%m-%d")
+    // `get` returns None when byte 10 is not a char boundary, so a non-ASCII
+    // timestamp falls back to the reported text instead of panicking.
+    iso.get(..10)
+        .and_then(|head| chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d").ok())
         .map(|d| d.format("%-d %b %Y").to_string())
-        .unwrap_or_else(|_| iso.to_string())
+        .unwrap_or_else(|| iso.to_string())
 }
 
 fn keycap(label: impl Into<SharedString>, color: Rgba, border: Rgba) -> AnyElement {
@@ -1703,4 +1713,19 @@ fn keycap(label: impl Into<SharedString>, color: Rgba, border: Rgba) -> AnyEleme
         .text_color(color)
         .child(label.into())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_created;
+
+    #[test]
+    fn a_timestamp_that_is_not_ascii_does_not_slice_inside_a_character() {
+        assert_eq!(format_created("2023-11-27T10:00:00Z"), "27 Nov 2023");
+        // byte 10 lands inside the two-byte `é`; the old slicing panicked
+        let odd = "2023-11-2é";
+        assert_eq!(format_created(odd), odd);
+        assert_eq!(format_created("short"), "short");
+        assert_eq!(format_created(""), "");
+    }
 }

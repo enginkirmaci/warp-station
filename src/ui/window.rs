@@ -13,6 +13,7 @@ use crate::ui::icon;
 use crate::ui::nuget::NugetDrawer;
 use crate::ui::pomodoro::PomodoroPage;
 use crate::ui::resize;
+use crate::ui::status_spinner;
 use crate::ui::summary::SummaryPage;
 use crate::ui::windows_tools::{KeepAwakePage, SnapItPage};
 use gpui::prelude::*;
@@ -500,6 +501,11 @@ impl MainWindow {
             cx.new(|cx| crate::ui::settings::SettingsPage::new(store.clone(), window, cx));
         let summary_page = cx.new(|cx| SummaryPage::new(store.clone(), cx));
         let pomodoro_page = cx.new(|cx| PomodoroPage::new(store.clone(), cx));
+        // the Pomodoro poll follows the compositor's own activation and
+        // visibility reports, not a per-frame check of the window
+        pomodoro_page.update(cx, |page, cx| {
+            page.set_window_state(window.is_window_active(), window.is_visible(), cx)
+        });
         let global_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search repos, notes, code…"));
         let search_store = store.clone();
@@ -626,6 +632,20 @@ impl MainWindow {
         // window's keys would die with it until the next root click
         cx.on_focus_lost(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);
+        })
+        .detach();
+        // a minimized or unfocused window parks the Pomodoro poll; the
+        // activation and visibility observers resume it on the way back
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.pomodoro_page.update(cx, |page, cx| {
+                page.set_window_state(window.is_window_active(), window.is_visible(), cx)
+            });
+        })
+        .detach();
+        cx.observe_window_visibility(window, |this, _, window, cx| {
+            this.pomodoro_page.update(cx, |page, cx| {
+                page.set_window_state(window.is_window_active(), window.is_visible(), cx)
+            });
         })
         .detach();
         this
@@ -995,7 +1015,7 @@ impl MainWindow {
                     .rounded(px(4.))
                     .px_1()
                     .py_1()
-                    .child(motion::spinner(
+                    .child(status_spinner(
                         SharedString::from(format!("running-row-spin-{ix}")),
                         "icons/icon-spinner.svg",
                         px(theme::icon_tiny()),
@@ -1719,7 +1739,10 @@ impl MainWindow {
     /// the list here is what the term narrows.
     fn render_palette(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let term = self.palette_input.read(cx).value().to_string();
-        let recent = self.store.read(cx).settings().palette.recent.clone();
+        let recent = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.palette.recent.clone());
         let rows = palette_commands(self.store.read(cx), &term, &recent);
         // a shorter list pulls the cursor back with it; an empty one parks it
         // at zero so the next term starts at the top again
@@ -1963,10 +1986,10 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // a tab row opens the tab its label names; no other arm moves the
-        // detail pane, so the tab rows keep one path
+        // a tab row opens the tab its label names and reloads it like a
+        // click on the tab strip: a hidden tab is stale by definition
         if let Some(tab) = palette_action_tab(action) {
-            self.store.update(cx, |s, cx| s.open_detail_tab(tab, cx));
+            self.store.update(cx, |s, cx| s.select_detail_tab(tab, cx));
             return;
         }
         match action {
@@ -2476,13 +2499,14 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = self.store.read(cx).settings();
-        let plan = warp_station_core::terminal::plan_code_open(
-            &hit.abs_path.to_string_lossy(),
-            hit.line,
-            &settings.repos.vscode_executable,
-            &settings.repos.vscode_profile,
-        );
+        let plan = self.store.read(cx).settings_with(|settings| {
+            warp_station_core::terminal::plan_code_open(
+                &hit.abs_path.to_string_lossy(),
+                hit.line,
+                &settings.repos.vscode_executable,
+                &settings.repos.vscode_profile,
+            )
+        });
         if let Err(err) = warp_station_core::terminal::open_code_plan(&plan) {
             self.store
                 .update(cx, |s, _| s.notify_error(format!("open failed: {err}")));
@@ -2501,13 +2525,18 @@ impl MainWindow {
     /// always opens the notes root whatever repo is selected; only the repo
     /// launchers pin a folder. Fire-and-forget — the window outlives Station.
     fn launch_notes(&mut self, note: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        let settings = self.store.read(cx).settings();
-        if !settings.warp_notes.enable_warp_notes {
+        let (enabled, executable, notes_store_path) =
+            self.store.read(cx).settings_with(|settings| {
+                (
+                    settings.warp_notes.enable_warp_notes,
+                    settings.warp_notes.executable.clone(),
+                    settings.general.notes_store_path.clone(),
+                )
+            });
+        if !enabled {
             return;
         }
-        let executable = settings.warp_notes.executable.clone();
-        let store_root =
-            warp_station_core::notes::resolve_store_root(&settings.general.notes_store_path);
+        let store_root = warp_station_core::notes::resolve_store_root(&notes_store_path);
         if let Err(err) = warp_station_core::warp_notes::launch(
             &executable,
             &store_root,
@@ -2679,8 +2708,14 @@ impl MainWindow {
         // a floating Wayland surface has no maximize state, so the control is
         // not drawn where it could not act — see the kit helper
         let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
-        let settings = self.store.read(cx).settings();
-        let show_tooltips = settings.general.show_tooltips;
+        let (show_tooltips, warp_agent_enabled, warp_notes_enabled) =
+            self.store.read(cx).settings_with(|settings| {
+                (
+                    settings.general.show_tooltips,
+                    settings.warp_agent.enable_warp_agent,
+                    settings.warp_notes.enable_warp_notes,
+                )
+            });
         // the toggle's glyph and verb follow the pane: an open list offers
         // "hide" (chevron left), a hidden one "show" (chevron right)
         let list_open = self.repos_page.read(cx).list_visible(window, cx);
@@ -2732,7 +2767,7 @@ impl MainWindow {
                             this.wand_queue_open = false;
                             cx.notify();
                         }))
-                        .child(motion::spinner(
+                        .child(status_spinner(
                             "activity-spinner",
                             "icons/icon-spinner.svg",
                             px(theme::icon_tiny()),
@@ -2933,7 +2968,7 @@ impl MainWindow {
                     // notes) in every window, so the row never reorders.
                     .child(
                         shell::app_links()
-                            .when(settings.warp_agent.enable_warp_agent, |row| {
+                            .when(warp_agent_enabled, |row| {
                                 row.child(
                                     shell::app_link(
                                         "agent-toggle",
@@ -2952,7 +2987,7 @@ impl MainWindow {
                                     )),
                                 )
                             })
-                            .when(settings.warp_notes.enable_warp_notes, |row| {
+                            .when(warp_notes_enabled, |row| {
                                 row.child(
                                     shell::app_link(
                                         "notes-toggle",
@@ -3115,7 +3150,10 @@ impl MainWindow {
             .count();
         // the Pomodoro rail item follows its own switch; a saved off hides the
         // section without touching anything else
-        let pomodoro_enabled = self.store.read(cx).settings().pomodoro.enable_pomodoro;
+        let pomodoro_enabled = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.pomodoro.enable_pomodoro);
         let mut rail = shell::rail()
             .debug_selector(|| "app-rail".into())
             .child(
@@ -3193,13 +3231,16 @@ impl MainWindow {
         // a saved-off Pomodoro section falls back to Repos, like a tool whose
         // switch turned off; the page parks its poll whenever it leaves screen
         if self.section == Section::Pomodoro
-            && !self.store.read(cx).settings().pomodoro.enable_pomodoro
+            && !self
+                .store
+                .read(cx)
+                .settings_with(|settings| settings.pomodoro.enable_pomodoro)
         {
             self.section = Section::Repos;
         }
         let pomodoro_active = self.section == Section::Pomodoro;
         self.pomodoro_page
-            .update(cx, |page, cx| page.set_active(pomodoro_active, cx));
+            .update(cx, |page, cx| page.set_section_active(pomodoro_active, cx));
 
         let body = div().flex().flex_1().min_w_0().min_h_0();
         match self.section {
@@ -3215,7 +3256,12 @@ impl MainWindow {
     /// The Tools section: a row per tool the settings allow, its page beside
     /// the list. Pages are built the first time they open and keep their state.
     fn render_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let settings = self.store.read(cx).settings();
+        let (clipboard_enabled, nuget_enabled) = self.store.read(cx).settings_with(|settings| {
+            (
+                settings.clipboard_password.enable_clipboard_password,
+                settings.nuget_local.enable_nuget,
+            )
+        });
         let watching = self.store.read(cx).nuget.watching;
         let mut tools = vec![(
             Tool::Formatters,
@@ -3223,7 +3269,7 @@ impl MainWindow {
             "Formatters",
             "Base64 and case conversion",
         )];
-        if settings.clipboard_password.enable_clipboard_password {
+        if clipboard_enabled {
             tools.push((
                 Tool::ClipboardPassword,
                 "tool-clipboard",
@@ -3231,7 +3277,7 @@ impl MainWindow {
                 "One stored password",
             ));
         }
-        if settings.nuget_local.enable_nuget {
+        if nuget_enabled {
             tools.push((
                 Tool::Nuget,
                 "tool-nuget",
