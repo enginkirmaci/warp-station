@@ -174,8 +174,33 @@ Additional context (ticket/issue, manual notes — may be empty):
         id: "repo-tags",
         title: "Repository tags",
         file_name: "repo-tags.md",
-        placeholders: &["{repo_name}", "{readme}"],
-        default: r#"You are a repository tagger. Given a repository's name and README, return the tags that describe what the project is and does.
+        placeholders: &["{repo_name}", "{repo_path}", "{existing_tags}", "{readme}"],
+        default: r#"You are a repository tagger. Given a repository's name, path and README, return the tags that describe what the project is and does.
+
+RULES:
+- Output ONLY a JSON array of 5-8 short lowercase tags describing what the project is or does
+- Each tag has 1-2 words, with hyphens instead of spaces
+- Prefer tags from EXISTING TAGS when they describe this repository; reuse their exact spelling so the app's tag vocabulary stays consistent
+- Add a new tag only when no existing tag fits; more than one new tag is allowed
+- Never use generic words like "code", "project", "software", or "repository"
+- Do not repeat the repo name as a tag
+- Prefer concrete topics, tools, and purposes over implementation details
+- Output ONLY the JSON array — no markdown fences, no explanation
+
+INPUT:
+Repository: {repo_name}
+Path: {repo_path}
+Existing tags in the app: {existing_tags}
+README: {readme}
+"#,
+    },
+];
+
+/// The `repo-tags` default before the repository path and the app's tag
+/// vocabulary were added. A stored copy of exactly this body is migrated to
+/// the new default on first use, so the user sees the new rules and does not
+/// get a false "customized" badge.
+const OLD_REPO_TAGS_DEFAULT: &str = r#"You are a repository tagger. Given a repository's name and README, return the tags that describe what the project is and does.
 
 RULES:
 - Output ONLY a JSON array of 2-5 short lowercase tags describing what the project is or does
@@ -188,9 +213,7 @@ RULES:
 INPUT:
 Repository: {repo_name}
 README: {readme}
-"#,
-    },
-];
+"#;
 
 fn template_by_id(id: &str) -> Option<&'static PromptTemplate> {
     PROMPT_TEMPLATES.iter().find(|t| t.id == id)
@@ -203,7 +226,19 @@ pub fn template_path(id: &str) -> Option<std::path::PathBuf> {
 
 /// The stored raw template body; None for unknown ids or read failures.
 pub fn read_template(id: &str) -> Option<String> {
-    std::fs::read_to_string(template_path(id)?).ok()
+    let path = template_path(id)?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    // The superseded repo-tags default had no path/vocabulary slots: rewrite
+    // it to the current default so the stored body matches what a fresh
+    // install gets. A genuinely customized body is left alone.
+    if id == "repo-tags"
+        && content == OLD_REPO_TAGS_DEFAULT
+        && let Some(tpl) = template_by_id(id)
+        && std::fs::write(&path, tpl.default).is_ok()
+    {
+        return Some(tpl.default.to_string());
+    }
+    Some(content)
 }
 
 /// Writes the raw template body (no suffix, no placeholder filling). The
@@ -238,7 +273,7 @@ fn load_template(id: &str) -> String {
         return String::new();
     };
     let path = crate::paths::AppPaths::assistant_dir().join(tpl.file_name);
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Some(text) = read_template(id) {
         return text;
     }
     let _ = std::fs::create_dir_all(crate::paths::AppPaths::assistant_dir());
@@ -331,12 +366,32 @@ pub fn pull_request_prompt(
     ) + NO_TOOLS_SUFFIX
 }
 
-/// The repo-tags wand's filled prompt (README-derived repository tags).
-pub fn repo_tags_prompt(repo_name: &str, readme: &str) -> String {
-    fill_placeholders(
-        &load_template("repo-tags"),
-        &[("{repo_name}", repo_name), ("{readme}", readme)],
-    ) + NO_TOOLS_SUFFIX
+/// The repo-tags wand's filled prompt (README-derived repository tags): the
+/// repository's name and path, the app's current tag vocabulary to reuse, and
+/// the README. A template stored before the path/vocabulary slots existed has
+/// no place for them, so that context is appended after the filled body.
+pub fn repo_tags_prompt(
+    repo_name: &str,
+    repo_path: &str,
+    readme: &str,
+    existing_tags: &str,
+) -> String {
+    let template = load_template("repo-tags");
+    let mut prompt = fill_placeholders(
+        &template,
+        &[
+            ("{repo_name}", repo_name),
+            ("{repo_path}", repo_path),
+            ("{existing_tags}", existing_tags),
+            ("{readme}", readme),
+        ],
+    );
+    if !template.contains("{existing_tags}") || !template.contains("{repo_path}") {
+        prompt.push_str(&format!(
+            "\n\nADDITIONAL CONTEXT:\nRepository path: {repo_path}\nExisting tags in the app: {existing_tags}\nPrefer reusing existing tags when they describe this repository; add new tags only when none fits. Return 5 to 8 tags in total."
+        ));
+    }
+    prompt + NO_TOOLS_SUFFIX
 }
 
 /// The README prompt's file tree: a recursive listing capped at
@@ -773,7 +828,10 @@ mod tests {
         let tags = template_by_id("repo-tags").expect("repo tags template registered");
         assert_eq!(tags.title, "Repository tags");
         assert_eq!(tags.file_name, "repo-tags.md");
-        assert_eq!(tags.placeholders, ["{repo_name}", "{readme}"].as_slice());
+        assert_eq!(
+            tags.placeholders,
+            ["{repo_name}", "{repo_path}", "{existing_tags}", "{readme}"].as_slice()
+        );
         // every default documents its own placeholders
         for template in PROMPT_TEMPLATES {
             assert!(
@@ -802,8 +860,15 @@ mod tests {
         let original = std::env::var("HOME").ok();
         unsafe { std::env::set_var("HOME", home.path()) };
 
-        let prompt = repo_tags_prompt("my-app", "A CLI for static sites. {repo_name}");
+        let prompt = repo_tags_prompt(
+            "my-app",
+            "~/Developments/my-app",
+            "A CLI for static sites. {repo_name}",
+            "cli, static-sites, rust",
+        );
         assert!(prompt.contains("Repository: my-app"));
+        assert!(prompt.contains("Path: ~/Developments/my-app"));
+        assert!(prompt.contains("Existing tags in the app: cli, static-sites, rust"));
         assert!(prompt.contains("README: A CLI for static sites. {repo_name}"));
         assert_eq!(
             prompt.matches("{repo_name}").count(),
@@ -811,6 +876,69 @@ mod tests {
             "a placeholder-looking token in the README stays literal"
         );
         assert!(prompt.ends_with(NO_TOOLS_SUFFIX));
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+
+    #[test]
+    fn an_old_stored_repo_tags_template_still_gets_path_and_vocabulary() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps the sibling builder tests from reading this HOME
+        let original = std::env::var("HOME").ok();
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        write_template("repo-tags", "Old body for {repo_name}:\n{readme}")
+            .expect("write old template");
+        let prompt = repo_tags_prompt(
+            "my-app",
+            "~/Developments/my-app",
+            "README body",
+            "cli, static-sites",
+        );
+        assert!(prompt.contains("Old body for my-app"));
+        assert!(prompt.contains("README body"));
+        assert!(prompt.contains("Repository path: ~/Developments/my-app"));
+        assert!(prompt.contains("Existing tags in the app: cli, static-sites"));
+        assert!(prompt.ends_with(NO_TOOLS_SUFFIX));
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+
+    #[test]
+    fn the_old_repo_tags_default_migrates_to_the_new_one() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps the sibling builder tests from reading this HOME
+        let original = std::env::var("HOME").ok();
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        write_template("repo-tags", OLD_REPO_TAGS_DEFAULT).expect("write old default");
+        assert!(
+            !is_customized("repo-tags"),
+            "the superseded default is not a user customization"
+        );
+        let prompt = repo_tags_prompt("my-app", "~/x/my-app", "readme", "cli");
+        let stored = read_template("repo-tags").expect("migrated template");
+        assert_eq!(
+            stored,
+            template_by_id("repo-tags").expect("template").default,
+            "the old default is rewritten to the new one"
+        );
+        assert!(prompt.contains("Existing tags in the app: cli"));
+        assert!(!is_customized("repo-tags"));
 
         match original {
             Some(home) => unsafe { std::env::set_var("HOME", home) },

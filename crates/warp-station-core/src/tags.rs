@@ -15,7 +15,7 @@ use warpui_kit_platform::config::Store;
 pub const README_MAX_BYTES: usize = 16_000;
 
 /// Most tags accepted from one AI answer.
-pub const MAX_AI_TAGS: usize = 5;
+pub const MAX_AI_TAGS: usize = 8;
 
 /// Longest normalized tag, in characters.
 const MAX_TAG_CHARS: usize = 32;
@@ -343,6 +343,27 @@ pub fn is_reserved_tag(tag: &str) -> bool {
     [FAVORITES_TAG, ARCHIVED_TAG, PLATFORM_TAG]
         .iter()
         .any(|reserved| tag.eq_ignore_ascii_case(reserved))
+}
+
+/// The app's current tag vocabulary as one prompt line: the distinct
+/// non-reserved tags, in the order given, comma-separated. An empty
+/// vocabulary reads as `(none yet)` so the prompt always names the slot.
+pub fn format_tag_vocabulary(tags: &[String]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || is_reserved_tag(trimmed) {
+            continue;
+        }
+        if !seen.iter().any(|known| known.eq_ignore_ascii_case(trimmed)) {
+            seen.push(trimmed.to_string());
+        }
+    }
+    if seen.is_empty() {
+        "(none yet)".to_string()
+    } else {
+        seen.join(", ")
+    }
 }
 
 /// The first JSON array of strings anywhere in the answer, if there is one.
@@ -800,12 +821,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_ai_tags_normalizes_skips_reserved_and_caps_at_five() {
-        let answer =
-            r#"["Rust", "rust", "favorites", "code", "cli", "static-site", "markdown", "ai"]"#;
+    fn parse_ai_tags_normalizes_skips_reserved_and_caps_at_eight() {
+        let answer = r#"["Rust", "rust", "favorites", "code", "cli", "static-site", "markdown", "ai", "gpui", "desktop-app", "tray-app"]"#;
         assert_eq!(
             parse_ai_tags(answer),
-            vec!["rust", "code", "cli", "static-site", "markdown"]
+            vec![
+                "rust",
+                "code",
+                "cli",
+                "static-site",
+                "markdown",
+                "ai",
+                "gpui",
+                "desktop-app"
+            ]
+        );
+    }
+
+    #[test]
+    fn format_tag_vocabulary_dedupes_and_skips_reserved() {
+        assert_eq!(
+            format_tag_vocabulary(&[
+                "Rust".into(),
+                "cli".into(),
+                "rust".into(),
+                "favorites".into(),
+                "platform".into(),
+                " ".into(),
+                "static-site".into()
+            ]),
+            "Rust, cli, static-site"
+        );
+        assert_eq!(format_tag_vocabulary(&[]), "(none yet)");
+        assert_eq!(
+            format_tag_vocabulary(&["archived".into(), "favorites".into()]),
+            "(none yet)"
         );
     }
 

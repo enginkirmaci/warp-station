@@ -8,7 +8,7 @@ pub mod projection;
 pub use panes::Pane;
 
 use crate::net::{
-    GitAction, MergeActionKind, NetCommand, TemplateOp, UiEvent, UiEventGroup, WandKind,
+    GitAction, MergeActionKind, NetCommand, TagMode, TemplateOp, UiEvent, UiEventGroup, WandKind,
     WarpWorkspaceStatus,
 };
 use crate::notices::{self, NoticeAction, Notices};
@@ -109,6 +109,46 @@ pub struct WandRequest {
     /// The branch pair a pull-request description run reads; absent for the
     /// other kinds.
     pub pull_range: Option<(String, String)>,
+}
+
+/// One row of the Settings "Tag all repositories" approval table: the tags a
+/// repository has now, the tags derived from its location and language, and
+/// the AI tags from the run that just answered.
+#[derive(Clone, Debug)]
+pub struct BulkTagItem {
+    pub folder: String,
+    pub name: String,
+    /// The repository's current tags, without the system markers.
+    pub current: Vec<String>,
+    pub derived: Vec<String>,
+    pub ai: Vec<String>,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+impl BulkTagItem {
+    /// The row's proposed tags: the derived tags with the AI tags merged in,
+    /// deduplicated case-insensitively.
+    pub fn proposed(&self) -> Vec<String> {
+        let mut tags = self.derived.clone();
+        warp_station_core::tags::merge_tags(&mut tags, &self.ai);
+        tags
+    }
+}
+
+/// One in-flight or finished "Tag all repositories" proposal. `pending` counts
+/// the repositories whose README run has not answered yet.
+#[derive(Clone, Debug)]
+pub struct BulkTagRun {
+    pub id: u64,
+    pub items: Vec<BulkTagItem>,
+    pub pending: usize,
+}
+
+impl BulkTagRun {
+    pub fn is_running(&self) -> bool {
+        self.pending > 0
+    }
 }
 
 /// One wand's user-facing subject, for the queue and ready notices.
@@ -453,6 +493,9 @@ pub struct Store {
     /// a busy label while its folder is in here. The background scan pass does
     /// not take this slot, so its work never blocks (or reads as) a click.
     ai_tag_busy: std::collections::HashSet<String>,
+    /// The Settings "Tag all repositories" proposal: fills in as the net
+    /// thread answers, waits for approval, and replaces every tag on Apply.
+    pub bulk_tags: Option<BulkTagRun>,
     /// warp-agent's harness options; the door is the source, with a built-in
     /// fallback until its first answer or a cache exists.
     pub harnesses: Vec<warp_station_core::opencode::CatalogHarness>,
@@ -603,6 +646,9 @@ pub struct Store {
     /// Monotonic id source for wand/summary runs, so two runs in one session
     /// never share an id without touching the cache-save gate.
     run_id_seq: u64,
+    /// Monotonic id source for "Tag all repositories" proposals, so a late
+    /// answer from an abandoned table cannot land in the next one.
+    bulk_tag_seq: u64,
     /// Debounce sequence for persisting the selected row: arrow-key browsing
     /// updates the in-memory selection at once but writes settings once.
     selection_generation: u64,
@@ -776,6 +822,7 @@ impl Store {
             wand_drafts: std::collections::HashMap::new(),
             wand_queue: std::collections::VecDeque::new(),
             ai_tag_busy: std::collections::HashSet::new(),
+            bulk_tags: None,
             harnesses,
             harness_states: Vec::new(),
             catalog,
@@ -834,6 +881,7 @@ impl Store {
             focus_requested: false,
             cache_generation: 0,
             run_id_seq: 0,
+            bulk_tag_seq: 0,
             selection_generation: 0,
             nuget: Arc::new(Default::default()),
             tags_cache: Vec::new(),
@@ -1201,6 +1249,21 @@ impl Store {
             UiEvent::ScanSettled { scanned } => {
                 let auto = self.scan_auto;
                 self.scan_auto = false;
+                // A repository is tagged when it first enters the list. One
+                // already known keeps its tags verbatim; a rescan never adds,
+                // retags or drops a tag (the user edits them from the Overview).
+                let new_folders: Vec<std::path::PathBuf> = scanned
+                    .iter()
+                    .filter(|repo| {
+                        !self.repos.iter().any(|known| {
+                            warp_station_core::paths::same_folder_text(
+                                &known.folder_path.to_string_lossy(),
+                                &repo.folder_path.to_string_lossy(),
+                            )
+                        })
+                    })
+                    .map(|repo| repo.folder_path.clone())
+                    .collect();
                 // Merge into the live list, not into the snapshot the scan
                 // was queued with: a status probe or a GitHub snapshot can
                 // land while the scan waits behind a fetch or a `gh` sweep,
@@ -1212,9 +1275,9 @@ impl Store {
                 self.list_version += 1;
                 self.scanning = false;
                 self.reproject();
-                // The AI README tag pass rides a settle: the net thread skips
-                // every repository whose README hash the cache already holds.
-                self.kick_auto_tags();
+                // Only the newly arrived folders get the opt-in AI README
+                // pass; existing repositories are never touched by a scan.
+                self.kick_auto_tags_for(&new_folders);
                 // Explicit scans (launch, Refresh, registration) re-probe the
                 // whole list so every row's badges are current. The automatic
                 // pass already reloads the selected repo's status through its
@@ -2792,39 +2855,62 @@ impl Store {
                 folder,
                 tags,
                 error,
-                manual,
+                mode,
             } => {
-                if manual {
-                    self.ai_tag_busy.remove(&folder);
-                }
-                let name = self.repo_name(&folder);
-                if let Some(err) = error {
-                    tracing::warn!("AI tags failed for {folder}: {err}");
-                    if manual {
-                        self.notify_error(format!("Could not generate tags for {name}"));
+                if let TagMode::Bulk(id) = mode {
+                    // the approval table collects the answer; nothing reaches
+                    // a repository until Apply
+                    let mut finished = false;
+                    if let Some(run) = self.bulk_tags.as_mut().filter(|run| run.id == id)
+                        && let Some(item) = run.items.iter_mut().find(|item| item.folder == folder)
+                    {
+                        if !item.done {
+                            item.done = true;
+                            item.ai = tags;
+                            item.error = error;
+                            run.pending = run.pending.saturating_sub(1);
+                        }
+                        finished = run.pending == 0;
+                    }
+                    if finished {
+                        self.notify_info("Tag proposal ready — review and apply it in Settings");
                     }
                 } else {
-                    let added = match self
-                        .repos
-                        .iter_mut()
-                        .find(|repo| repo.folder_path.to_string_lossy() == folder)
-                    {
-                        Some(repo) => warp_station_core::tags::merge_tags(&mut repo.tags, &tags),
-                        None => 0,
-                    };
-                    if added > 0 {
-                        self.reproject();
-                        // the README hash cache is already on disk, and an AI
-                        // run is expensive: write the tags now, not after a
-                        // debounce that a close could outrun
-                        self.save_cache_now();
-                    }
+                    let manual = matches!(mode, TagMode::Manual);
                     if manual {
-                        if added == 0 {
-                            self.notify_info(format!("No new tags for {name}"));
-                        } else {
-                            let noun = if added == 1 { "tag" } else { "tags" };
-                            self.notify_success(format!("Added {added} AI {noun} to {name}"));
+                        self.ai_tag_busy.remove(&folder);
+                    }
+                    let name = self.repo_name(&folder);
+                    if let Some(err) = error {
+                        tracing::warn!("AI tags failed for {folder}: {err}");
+                        if manual {
+                            self.notify_error(format!("Could not generate tags for {name}"));
+                        }
+                    } else {
+                        let added = match self
+                            .repos
+                            .iter_mut()
+                            .find(|repo| repo.folder_path.to_string_lossy() == folder)
+                        {
+                            Some(repo) => {
+                                warp_station_core::tags::merge_tags(&mut repo.tags, &tags)
+                            }
+                            None => 0,
+                        };
+                        if added > 0 {
+                            self.reproject();
+                            // the README hash cache is already on disk, and an
+                            // AI run is expensive: write the tags now, not
+                            // after a debounce that a close could outrun
+                            self.save_cache_now();
+                        }
+                        if manual {
+                            if added == 0 {
+                                self.notify_info(format!("No new tags for {name}"));
+                            } else {
+                                let noun = if added == 1 { "tag" } else { "tags" };
+                                self.notify_success(format!("Added {added} AI {noun} to {name}"));
+                            }
                         }
                     }
                 }
@@ -3788,10 +3874,11 @@ impl Store {
         match self.wand_launch() {
             Ok((exe, choice)) => {
                 self.ai_tag_busy.insert(folder.to_string());
+                let existing_tags = self.tag_vocabulary();
                 self.send_net(NetCommand::TagRepos {
                     folders: vec![std::path::PathBuf::from(folder)],
-                    force: true,
-                    manual: true,
+                    mode: TagMode::Manual,
+                    existing_tags,
                     choice,
                     warp_exe: exe.to_string_lossy().to_string(),
                 });
@@ -3804,12 +3891,14 @@ impl Store {
         }
     }
 
-    /// After a listing scan: queue the background README tag pass for the
-    /// live repositories, when the AI tag switch is on and warp-agent can
-    /// run. The net thread skips every README whose content hash the cache
-    /// already holds; folder, root, language and platform tags are already on
-    /// the entries from the scan itself.
-    fn kick_auto_tags(&mut self) {
+    /// After a repository is first added (a listing scan, the Add-Repositories
+    /// dialog or a clone): queue the README tag pass for the new folders only,
+    /// when the AI tag switch is on and warp-agent can run. Scans never re-tag
+    /// a repository that was already in the list.
+    fn kick_auto_tags_for(&mut self, folders: &[std::path::PathBuf]) {
+        if folders.is_empty() {
+            return;
+        }
         let settings = self.settings();
         if !settings.repos.auto_tag_with_ai {
             return;
@@ -3817,27 +3906,166 @@ impl Store {
         let Some(exe) = self.warp_ready() else {
             return;
         };
-        let folders: Vec<std::path::PathBuf> = self
-            .repos
+        let folders: Vec<std::path::PathBuf> = folders
             .iter()
-            .filter(|repo| !repo.is_archived())
-            .filter(|repo| {
-                let folder = repo.folder_path.to_string_lossy();
+            .filter(|folder| {
+                let folder = folder.to_string_lossy();
                 !self.ai_tag_busy.contains(folder.as_ref())
             })
-            .map(|repo| repo.folder_path.clone())
+            .cloned()
             .collect();
         if folders.is_empty() {
             return;
         }
         let choice = warp_station_core::warp::ModelChoice::from_settings(&settings);
+        let existing_tags = self.tag_vocabulary();
         self.send_net(NetCommand::TagRepos {
             folders,
-            force: false,
-            manual: false,
+            mode: TagMode::Auto,
+            existing_tags,
             choice,
             warp_exe: exe.to_string_lossy().to_string(),
         });
+    }
+
+    /// The distinct non-reserved tags currently on the repositories, most used
+    /// first, for the AI prompt's vocabulary: the model reuses existing names
+    /// instead of inventing a fresh set per repository.
+    fn tag_vocabulary(&self) -> Vec<String> {
+        let mut counts: std::collections::HashMap<String, (String, usize)> =
+            std::collections::HashMap::new();
+        for repo in &self.repos {
+            for tag in &repo.tags {
+                let trimmed = tag.trim();
+                if trimmed.is_empty() || warp_station_core::tags::is_reserved_tag(trimmed) {
+                    continue;
+                }
+                let entry = counts
+                    .entry(trimmed.to_lowercase())
+                    .or_insert_with(|| (trimmed.to_string(), 0));
+                entry.1 += 1;
+            }
+        }
+        let mut tags: Vec<(String, usize)> = counts.into_values().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        tags.into_iter().map(|(tag, _)| tag).collect()
+    }
+
+    /// The Settings "Tag all repositories" button: read every repository's
+    /// README through warp-agent and fill an approval table with the proposed
+    /// tags. Nothing changes until [Self::apply_bulk_repo_tags].
+    pub fn start_bulk_repo_tags(&mut self, cx: &mut Context<Self>) {
+        if self.bulk_tags.as_ref().is_some_and(BulkTagRun::is_running) {
+            return;
+        }
+        let settings = self.settings();
+        if !settings.repos.auto_tag_with_ai {
+            return;
+        }
+        let (exe, choice) = match self.wand_launch() {
+            Ok(launch) => launch,
+            Err(message) => {
+                self.notify_error(message);
+                cx.notify();
+                return;
+            }
+        };
+        if self.repos.is_empty() {
+            self.notify_info("No repositories to tag");
+            cx.notify();
+            return;
+        }
+        self.bulk_tag_seq += 1;
+        let id = self.bulk_tag_seq;
+        let roots = settings.repos.repo_scan_folders.clone().unwrap_or_default();
+        let mut items = Vec::with_capacity(self.repos.len());
+        let mut folders = Vec::with_capacity(self.repos.len());
+        for repo in &self.repos {
+            let root = repo_scan_root(&repo.folder_path, &roots);
+            let derived =
+                warp_station_core::scan::repo_tags(&repo.folder_path, &root, &settings.repos);
+            items.push(BulkTagItem {
+                folder: repo.folder_path.to_string_lossy().to_string(),
+                name: repo.name.clone(),
+                current: repo
+                    .tags
+                    .iter()
+                    .filter(|tag| !is_system_marker(tag))
+                    .cloned()
+                    .collect(),
+                derived,
+                ai: Vec::new(),
+                error: None,
+                done: false,
+            });
+            folders.push(repo.folder_path.clone());
+        }
+        self.bulk_tags = Some(BulkTagRun {
+            id,
+            items,
+            pending: folders.len(),
+        });
+        let existing_tags = self.tag_vocabulary();
+        self.send_net(NetCommand::TagRepos {
+            folders,
+            mode: TagMode::Bulk(id),
+            existing_tags,
+            choice,
+            warp_exe: exe.to_string_lossy().to_string(),
+        });
+        cx.notify();
+    }
+
+    /// Approves the Settings table: every repository's tags are replaced by
+    /// the proposed set (the derived tags plus the AI tags), keeping only the
+    /// `favorites` and `archived` markers. A row whose README run failed keeps
+    /// its current tags.
+    pub fn apply_bulk_repo_tags(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.bulk_tags.take() else {
+            return;
+        };
+        if run.is_running() {
+            // still generating: put the table back, nothing applies early
+            self.bulk_tags = Some(run);
+            return;
+        }
+        let mut applied = 0usize;
+        for item in &run.items {
+            let Some(repo) = self
+                .repos
+                .iter_mut()
+                .find(|repo| repo.folder_path.to_string_lossy() == item.folder)
+            else {
+                continue;
+            };
+            if item.error.is_some() {
+                continue;
+            }
+            let mut tags = item.proposed();
+            for marker in [repo_store::FAVORITES_TAG, repo_store::ARCHIVED_TAG] {
+                if repo.tags.iter().any(|tag| tag.eq_ignore_ascii_case(marker)) {
+                    tags.push(marker.to_string());
+                }
+            }
+            repo.tags = tags;
+            applied += 1;
+        }
+        self.reproject();
+        self.save_cache_now();
+        let noun = if applied == 1 {
+            "repository"
+        } else {
+            "repositories"
+        };
+        self.notify_success(format!("Applied tags to {applied} {noun}"));
+        cx.notify();
+    }
+
+    /// Dismisses the Settings approval table without touching any tag.
+    pub fn cancel_bulk_repo_tags(&mut self, cx: &mut Context<Self>) {
+        if self.bulk_tags.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Opens a repo as a warp-agent workspace (added there when missing).
@@ -4136,6 +4364,10 @@ impl Store {
             });
         }
         self.save_cache_now();
+        // The dialog's Add (and a clone through it) is the one automatic tag
+        // moment: the new repositories get their scan tags above and, with the
+        // AI tag switch on, their README pass here.
+        self.kick_auto_tags_for(&new_folders);
         if !new_folders.is_empty() {
             self.send_net(NetCommand::ProbeAll {
                 folders: new_folders,
@@ -4172,11 +4404,16 @@ impl Store {
                 s.repos.repo_scan_folders = Some(vec![folder_str.clone()]);
             }
         });
+        // the clone joins the list like any newly added repo: its tags are
+        // derived once here (its own folder is the scan root, as it will be
+        // for the next scan), never refreshed by later rescans
+        let settings = self.settings();
+        let tags = warp_station_core::scan::repo_tags(&folder, &folder, &settings.repos);
         let scanned = vec![warp_station_core::scan::ScannedRepo {
             name: name.to_string(),
             folder_path: folder.clone(),
             solution_path: None,
-            tags: Vec::new(),
+            tags,
         }];
         self.register_repos(&scanned, cx);
         self.kick_scan(&self.settings());
@@ -8255,7 +8492,6 @@ impl Store {
 
     pub fn toggle_repo_tag(&mut self, folder: &str, tag: &str, cx: &mut Context<Self>) {
         if tag.eq_ignore_ascii_case(repo_store::FAVORITES_TAG)
-            || tag.eq_ignore_ascii_case(warp_station_core::scan::PLATFORM_TAG)
             || tag.eq_ignore_ascii_case(repo_store::ARCHIVED_TAG)
         {
             return;
@@ -9147,7 +9383,7 @@ fn persist_repo_state(settings: &SettingsService, repos: &[RepoEntry]) {
         .map(|repo| {
             (
                 repo.folder_path.to_string_lossy().to_string(),
-                user_tags(&repo.tags),
+                persisted_tags(&repo.tags),
             )
         })
         .filter(|(_, tags)| !tags.is_empty())
@@ -9162,11 +9398,35 @@ fn persist_repo_state(settings: &SettingsService, repos: &[RepoEntry]) {
     }
 }
 
-fn user_tags(tags: &[String]) -> Vec<String> {
-    tags.iter()
-        .filter(|tag| !tag.eq_ignore_ascii_case(warp_station_core::scan::PLATFORM_TAG))
-        .cloned()
-        .collect()
+/// Every tag on the entry persists, platform included: tags are assigned when
+/// a repository is added and are never recomputed by a later scan, so the
+/// settings file is their one home.
+fn persisted_tags(tags: &[String]) -> Vec<String> {
+    tags.to_vec()
+}
+
+/// `favorites` and `archived` are markers, not subject tags: the bulk table
+/// hides them from the current set and the apply step carries them over.
+fn is_system_marker(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case(repo_store::FAVORITES_TAG)
+        || tag.eq_ignore_ascii_case(repo_store::ARCHIVED_TAG)
+}
+
+/// The configured scan root a repository belongs to: the deepest root that
+/// contains it, or the repository's own folder when no root does (the listing
+/// scan registers found repositories as roots). The bulk retag derives the
+/// root and parent-folder tags from the same root the scan would.
+fn repo_scan_root(repo: &std::path::Path, roots: &[String]) -> std::path::PathBuf {
+    let mut best: Option<&String> = None;
+    for root in roots {
+        if repo.starts_with(std::path::Path::new(root))
+            && best.is_none_or(|current| root.len() > current.len())
+        {
+            best = Some(root);
+        }
+    }
+    best.map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo.to_path_buf())
 }
 
 #[cfg(test)]
@@ -9740,11 +10000,17 @@ mod tests {
         );
     }
 
+    /// Tags persist as they are. The platform tag is assigned when a repo is
+    /// added now, so it reaches settings beside favorites and user tags.
     #[test]
-    fn the_scan_platform_tag_never_reaches_settings() {
+    fn platform_tags_persist_with_the_other_tags() {
         assert_eq!(
-            user_tags(&["platform".into(), "favorites".into(), "work".into()]),
-            vec!["favorites".to_string(), "work".to_string()]
+            persisted_tags(&["platform".into(), "favorites".into(), "work".into()]),
+            vec![
+                "platform".to_string(),
+                "favorites".to_string(),
+                "work".to_string()
+            ]
         );
     }
 

@@ -46,13 +46,20 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   new app.
 - **Settings.** Repo tags live in `settings.json` (`repos.repo_tags`), not in
   the cache. The contract is `../../docs/agents/settings-schema.md`.
-- **Automatic tags.** Every scan derives folder, root, language and platform
-  tags; `repos.auto_tag_with_ai` (off by default) gates only the README AI
-  tags, which run in the background during scans. When the switch is off or
-  warp-agent is unavailable the Status card's **Tag with AI** action is hidden;
-  when shown it forces a fresh README run for that repo. AI tags merge into
-  `repos.repo_tags` beside manual tags, adding only missing ones and never
-  removing existing tags. The README content-hash cache in
+- **Automatic tags.** Tags are assigned once, when a repository is first
+  added: the scan derives folder, root, language and platform tags, and
+  `repos.auto_tag_with_ai` (off by default) adds the README AI tags through
+  warp-agent. A rescan never adds, retags or drops a tag on an existing
+  repository; afterwards only an Overview edit or the Status card's **Tag with
+  AI** action (hidden when the switch or warp-agent is off) changes tags. AI
+  tags merge into `repos.repo_tags` beside manual tags, adding only missing
+  ones and never removing existing tags. The tag prompt carries the repository
+  name and path plus the app's current tag vocabulary, which the model reuses
+  before inventing new names. Settings' **Tag all repositories** (same switch
+  and warp-agent gate) proposes derived + AI tags for every repository in an
+  approval table; **Apply tags** replaces every repository's non-marker tags
+  with the proposal (keeping `favorites`/`archived`) and **Cancel** leaves
+  them as they were. The README content-hash cache in
   `~/.warp/station/cache/ai_tags.json` is regenerable.
 - **Diff scroll gate.** Every diff surface (Changes, History commit, stash
   sheet, pull request Files/Commits, Azure Files, New PR Files) lets a push

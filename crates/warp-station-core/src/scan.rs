@@ -1,15 +1,16 @@
 //! Repo discovery: walks configured folders to the depth the caller asks for —
 //! the listing scan takes `repos.max_scan_depth`, the Add-Repositories dialog
 //! takes its own stepper, and both clamp to [MAX_SCAN_DEPTH] — honoring
-//! leaf-name exclusions, and auto-tags every repo: the platform folder name
-//! when the path contains it, plus the derived root, parent-folder and
-//! language tags from `crate::tags`.
+//! leaf-name exclusions. Each repository it returns carries the tags it is
+//! first added with: the platform folder name when its path contains it, plus
+//! the derived root, parent-folder and language tags from `crate::tags`.
 
 use crate::settings::ReposSettings;
 use std::path::{Path, PathBuf};
 
-/// The auto-tag for repos under the configured platform folder. Recomputed on
-/// every scan, so it is excluded from the user-tag carry-over in the store.
+/// The auto-tag for repos under the configured platform folder. Derived with
+/// the other tags when the repository is first added; the store keeps it like
+/// any other tag across rescans.
 pub const PLATFORM_TAG: &str = "platform";
 
 /// The deepest walk a scan may take, in folder levels below a scan root. One
@@ -29,6 +30,33 @@ pub struct ScannedRepo {
 #[derive(Clone, Debug, Default)]
 pub struct RepoScanResult {
     pub repos: Vec<ScannedRepo>,
+}
+
+/// The tags one repository is added with: the platform tag when its path
+/// contains the configured platform folder, plus the root, parent-folder and
+/// language tags derived from its location under `root`. The store applies
+/// these once, when the repository first enters the list; a rescan never
+/// rewrites them.
+pub fn repo_tags(repo: &Path, root: &Path, settings: &ReposSettings) -> Vec<String> {
+    let platform = if settings.platform_folder_name.is_empty() {
+        PLATFORM_TAG.to_string()
+    } else {
+        settings.platform_folder_name.clone()
+    };
+    let mut tags = Vec::new();
+    if repo
+        .to_string_lossy()
+        .to_lowercase()
+        .contains(&platform.to_lowercase())
+    {
+        tags.push(PLATFORM_TAG.to_string());
+    }
+    for tag in crate::tags::derived_tags(repo, Some(root)) {
+        if !tags.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
+            tags.push(tag);
+        }
+    }
+    tags
 }
 
 /// Scoped scan for the Add-Repositories dialog: `root` wins over the
@@ -57,11 +85,6 @@ pub fn scan(settings: &ReposSettings, max_depth: Option<i32>) -> RepoScanResult 
     } else {
         settings.git_folder_pattern.clone()
     };
-    let platform = if settings.platform_folder_name.is_empty() {
-        PLATFORM_TAG.to_string()
-    } else {
-        settings.platform_folder_name.clone()
-    };
     let sln_patterns = parse_solution_patterns(&settings.solution_file_pattern);
     let excluded: Vec<String> = settings.excluded_folders.clone().unwrap_or_default();
     let effective_depth = max_depth.unwrap_or(1).clamp(1, MAX_SCAN_DEPTH);
@@ -81,16 +104,7 @@ pub fn scan(settings: &ReposSettings, max_depth: Option<i32>) -> RepoScanResult 
             }
             let Some(parent) = dir.parent() else { continue };
             let solution = first_solution_file(parent, &sln_patterns);
-            let path_str = parent.to_string_lossy().to_string();
-            let mut tags = Vec::new();
-            if path_str.to_lowercase().contains(&platform.to_lowercase()) {
-                tags.push(PLATFORM_TAG.to_string());
-            }
-            for tag in crate::tags::derived_tags(parent, Some(root_path)) {
-                if !tags.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
-                    tags.push(tag);
-                }
-            }
+            let tags = repo_tags(parent, root_path, settings);
             repos.push(ScannedRepo {
                 name: parent
                     .file_name()

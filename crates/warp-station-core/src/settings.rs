@@ -193,10 +193,11 @@ pub struct ReposSettings {
     /// Rescan the list when the app's window regains focus; absent reads as
     /// on, the requested default.
     pub auto_refresh_on_focus: bool,
-    /// Tag every scanned repository with AI-extracted README tags. Off by
+    /// Tag newly added repositories with AI-extracted README tags. Off by
     /// default: the switch is the cost gate, not the folder/language tags,
-    /// which the scan always derives. Absence-meaningful like sort_ascending:
-    /// a file written before the switch existed reads as off.
+    /// which the scan derives when the repository is added. Existing
+    /// repositories are never re-tagged by a scan. Absence-meaningful like
+    /// sort_ascending: a file written before the switch existed reads as off.
     pub auto_tag_with_ai: bool,
     /// Minutes between automatic scans while the window is focused; None = 0
     /// = off. Absence-meaningful like sort_ascending.

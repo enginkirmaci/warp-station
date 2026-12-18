@@ -4,7 +4,7 @@
 
 use crate::git::merge::MergeOperation;
 use crate::paths::AppPaths;
-use crate::scan::{self, ScannedRepo};
+use crate::scan::ScannedRepo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use warpui_kit_platform::config::Store;
@@ -183,8 +183,10 @@ pub fn entry_from_cache(cached: &CachedRepo) -> RepoEntry {
     }
 }
 
-/// Merges a fresh scan into the live list by folder path: user tags carry over
-/// (except the auto-computed platform tag, which the scan owns), and the
+/// Merges a fresh scan into the live list by folder path. Tags belong to a
+/// repository from the moment it is added: a known repo keeps its tags
+/// verbatim (platform included), so a rescan never adds, retags or drops one;
+/// a repo that was not in the list before takes the scan's derived tags. The
 /// last-known git status survives so a rescan of an unchanged repo does not
 /// flip its card back to the checking placeholder. Returns the merged list
 /// plus which repos vanished from disk.
@@ -221,14 +223,7 @@ pub fn merge_scan(
             azure_work_item_count: 0,
         };
         if let Some(prev) = prev {
-            for tag in &prev.tags {
-                if tag.eq_ignore_ascii_case(scan::PLATFORM_TAG) {
-                    continue;
-                }
-                if !entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                    entry.tags.push(tag.clone());
-                }
-            }
+            entry.tags = prev.tags.clone();
             entry.git_branch_name = prev.git_branch_name.clone();
             entry.git_modified_count = prev.git_modified_count;
             entry.git_to_push_count = prev.git_to_push_count;
@@ -322,7 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_carries_user_tags_and_status_but_not_platform() {
+    fn merge_keeps_known_tags_and_lets_new_repos_take_the_scan() {
         let prev = RepoEntry {
             name: "old-name".into(),
             folder_path: PathBuf::from("/x/repo"),
@@ -343,21 +338,39 @@ mod tests {
             github_web_url: None,
             azure_work_item_count: 5,
         };
-        let scanned = ScannedRepo {
-            name: "repo".into(),
-            folder_path: PathBuf::from("/x/repo"),
-            solution_path: None,
-            tags: vec!["platform".into()],
-        };
-        let (merged, removed) = merge_scan(&[prev], &[scanned]);
+        let scanned = vec![
+            ScannedRepo {
+                name: "repo".into(),
+                folder_path: PathBuf::from("/x/repo"),
+                solution_path: None,
+                tags: vec!["platform".into(), "scan-only".into()],
+            },
+            ScannedRepo {
+                name: "fresh".into(),
+                folder_path: PathBuf::from("/x/fresh"),
+                solution_path: None,
+                tags: vec!["platform".into(), "rust".into(), "work".into()],
+            },
+        ];
+        let (merged, removed) = merge_scan(&[prev], &scanned);
         assert!(removed.is_empty());
         assert_eq!(
             merged[0].tags,
             vec![
-                "platform".to_string(),
                 "favorites".to_string(),
+                "platform".to_string(),
                 "work".to_string()
-            ]
+            ],
+            "a known repo keeps its tags verbatim; the scan adds nothing"
+        );
+        assert_eq!(
+            merged[1].tags,
+            vec![
+                "platform".to_string(),
+                "rust".to_string(),
+                "work".to_string()
+            ],
+            "a new repo takes the tags the scan derived for it"
         );
         assert_eq!(merged[0].git_branch_name.as_deref(), Some("main"));
         assert_eq!(merged[0].git_modified_count, 3);

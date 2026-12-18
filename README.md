@@ -31,12 +31,15 @@ the usual Wayland/Vulkan development packages.
   editor for a stopped merge, rebase, cherry-pick or revert: pick each conflict
   line from the two sides, stage the file, and Complete or Abort the operation
   without leaving the app.
-- **Automatic repo tags.** Every scan derives folder, root, language and
-  platform tags; when *Tag repositories with AI* is on, Warp Agent also reads
-  each repository's README in the background and adds AI tags. The Status
-  card's **Tag with AI** action forces a fresh README run for one repository. All
-  tags are ordinary editable chips: AI only adds missing ones and never
-  removes existing tags.
+- **Automatic repo tags.** When a repository is added, the scan derives its
+  folder, root, language and platform tags; with *Tag repositories with AI* on,
+  Warp Agent also reads its README and adds AI tags. Later scans leave the tags
+  alone; the Status card's **Tag with AI** action forces a fresh README run for
+  one repository. Settings' **Tag all repositories** proposes fresh tags for
+  every repository in a table and replaces all of them once you approve; the
+  prompt sees the app's current tags so the model reuses their names. All tags
+  are ordinary editable chips: the per-repository AI action only adds missing
+  ones and never removes existing tags.
 - **Diff scroll gate.** At the bottom or top of a diff, continuing to scroll
   after a short rest at the edge fills a bar that names the next or previous
   changed file and moves to it — the next file opens at its top, the previous

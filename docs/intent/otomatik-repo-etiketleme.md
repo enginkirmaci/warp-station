@@ -51,3 +51,25 @@ Elle etiketlemek bakım yükü; filtre ancak etiketler dolu olunca işe yarıyor
   (etiket çipleri ve "Add tag").
 - AI akışı mevcut etiketleri silmeden eksikleri ekler; kullanıcı silmesi akışı
   değiştirmez.
+
+## Revizyon (2026-12-18)
+
+- Etiketler bir repoya **ilk eklendiğinde** atanır: tarama türevi etiketler
+  (klasör/kök, dil, platform) ve `auto_tag_with_ai` açıksa AI README etiketleri.
+  Sonraki taramalar mevcut repoların etiketlerini eklemez, değiştirmez, silmez.
+- AI etiketleme yalnızca yeni repo eklenirken ve Overview'deki **Tag with AI**
+  aksiyonuyla (ileride açık "tümünü yeniden etiketle" ile) çalışır; arka plan
+  taraması mevcut repolara dokunmaz.
+- AI etiketlerinin onaylı sözlük/temizlik akışı ve tüm AI etiketlerinde onay
+  `docs/ideas/ai-tag-vocabulary.md` fikrinde ele alınıyor; henüz uygulanmadı.
+
+## Revizyon 2 (2026-12-18)
+
+- AI prompt'u artık repo adı + yolu ve uygulamada o an kullanılan etiket
+  sözlüğünü taşır; model mevcut etiketleri yeniden kullanmayı tercih eder.
+- Settings → Repository list → Tags altında **Tag all repositories** vardır:
+  her repo için türetilmiş + AI etiketleri bir onay tablosunda gösterilir;
+  **Apply tags** tüm repo etiketlerini (favorites/archived hariç) bu kümeyle
+  değiştirir, **Cancel** hiçbir şeyi değiştirmez. Tablo AI anahtarı açık ve
+  warp-agent kullanılabilirken görünür.
+- Status kartındaki tek repo **Tag with AI** hâlâ eksikleri ekler, silmez.

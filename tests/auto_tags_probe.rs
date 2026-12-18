@@ -1,13 +1,15 @@
-//! The automatic repo tags' app-side wiring: a scan settle queues the
-//! background README pass only when the AI switch and warp-agent are both on,
-//! the Status card's AI tags action is hidden by the same gate, and its result
-//! merges into the ordinary tag list without duplicates.
+//! The automatic repo tags' app-side wiring: a repository is tagged when it
+//! first enters the list (a new scan result or the Add-Repositories dialog),
+//! never by a later scan; the AI switch and warp-agent gate the README pass and
+//! the Status card's AI tags action, and its result merges into the ordinary
+//! tag list without duplicates.
 
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::path::PathBuf;
-use warp_station::net::{NetCommand, UiEvent};
+use warp_station::net::{NetCommand, TagMode, UiEvent};
 use warp_station::store::Store;
+use warp_station::ui::settings::SettingsPage;
 use warp_station::ui::window::MainWindow;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::scan::ScannedRepo;
@@ -108,17 +110,28 @@ fn draw(cx: &mut gpui::VisualTestContext) {
     cx.update(|window, cx| drop(window.draw(cx)));
 }
 
-fn tag_command(rx: &async_channel::Receiver<NetCommand>) -> Option<(Vec<PathBuf>, bool, bool)> {
+fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} missing"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+fn tag_command(
+    rx: &async_channel::Receiver<NetCommand>,
+) -> Option<(Vec<PathBuf>, TagMode, Vec<String>)> {
     let mut found = None;
     while let Ok(command) = rx.try_recv() {
         if let NetCommand::TagRepos {
             folders,
-            force,
-            manual,
+            mode,
+            existing_tags,
             ..
         } = command
         {
-            found = Some((folders, force, manual));
+            found = Some((folders, mode, existing_tags));
         }
     }
     found
@@ -162,10 +175,9 @@ fn status_card_ai_tags_action_gates_and_merges(cx: &mut TestAppContext) {
 
     let sent = tag_command(&net_rx).expect("the click queues one tag run");
     assert_eq!(sent.0, vec![PathBuf::from("/probe/alpha")]);
-    assert!(sent.1, "the Status card forces a fresh README run");
     assert!(
-        sent.2,
-        "the run is marked manual for the busy label and toast"
+        sent.1 == TagMode::Manual,
+        "the Status card's run is a manual, forced README run"
     );
     assert!(
         cx.read_entity(&store, |s, _| s.repo_tags_busy("/probe/alpha")),
@@ -187,7 +199,7 @@ fn status_card_ai_tags_action_gates_and_merges(cx: &mut TestAppContext) {
                 folder: "/probe/alpha".into(),
                 tags: vec!["notes".into(), "pomodoro".into()],
                 error: None,
-                manual: true,
+                mode: TagMode::Manual,
             },
             cx,
         );
@@ -210,7 +222,7 @@ fn status_card_ai_tags_action_gates_and_merges(cx: &mut TestAppContext) {
                 folder: "/probe/alpha".into(),
                 tags: vec!["notes".into(), "rust".into()],
                 error: None,
-                manual: true,
+                mode: TagMode::Manual,
             },
             cx,
         );
@@ -249,11 +261,13 @@ fn status_card_ai_tags_action_gates_and_merges(cx: &mut TestAppContext) {
     );
 }
 
-/// A scan settle queues the automatic README pass for live repositories only
-/// while the AI switch and warp-agent are both on; the cache-backed batch is
-/// not forced.
+/// Tags are assigned when a repository first enters the list: a scan's new
+/// entry takes the scan's derived tags and, with the AI switch and warp-agent
+/// on, queues one README pass for it. A rescan of a known repository changes
+/// no tag and queues nothing; the Add-Repositories dialog's registration is a
+/// first arrival too.
 #[gpui_kit::gpui::test]
-fn scan_settle_queues_the_background_ai_tag_pass(cx: &mut TestAppContext) {
+fn scan_tags_only_newly_added_repos(cx: &mut TestAppContext) {
     let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
@@ -282,34 +296,348 @@ fn scan_settle_queues_the_background_ai_tag_pass(cx: &mut TestAppContext) {
         s.on_net_event(UiEvent::ScanSettled { scanned }, cx);
     });
 
-    let sent = tag_command(&net_rx).expect("the settle queues the background pass");
+    let sent = tag_command(&net_rx).expect("the first arrival queues the README pass");
     assert_eq!(sent.0, vec![PathBuf::from("/probe/alpha")]);
-    assert!(!sent.1, "the scan pass uses the README hash cache");
-    assert!(!sent.2, "the scan pass is not a manual Status-card run");
     assert!(
-        cx.read_entity(&store, |s, _| s.repos[0]
-            .tags
-            .iter()
-            .any(|tag| tag == "rust")),
-        "the scan's derived tags are on the entry before the AI pass"
+        sent.1 == TagMode::Auto,
+        "the first-arrival pass is the cache-backed auto run"
+    );
+    assert!(
+        cx.read_entity(&store, |s, _| s.repos[0].tags
+            == vec!["probe".to_string(), "rust".to_string()]),
+        "the new entry takes the scan's derived tags"
     );
 
-    // with the switch off, another settle queues no AI pass
-    store.update(cx, |s, _| {
-        s.update_settings(|settings| settings.repos.auto_tag_with_ai = false)
-    });
-    while net_rx.try_recv().is_ok() {}
+    // a rescan of the same repository keeps its tags verbatim and queues no
+    // second pass, even though the scan now reports another derived tag
     let scanned = vec![ScannedRepo {
         name: "alpha".into(),
         folder_path: PathBuf::from("/probe/alpha"),
         solution_path: None,
-        tags: vec!["probe".into(), "rust".into()],
+        tags: vec!["probe".into(), "rust".into(), "extra".into()],
     }];
     store.update(cx, |s, cx| {
         s.on_net_event(UiEvent::ScanSettled { scanned }, cx);
     });
     assert!(
         tag_command(&net_rx).is_none(),
-        "the switch off keeps the background AI pass silent"
+        "a rescan of a known repository queues no AI pass"
+    );
+    assert!(
+        cx.read_entity(&store, |s, _| s.repos[0].tags
+            == vec!["probe".to_string(), "rust".to_string()]),
+        "a rescan never adds, retags or drops a tag"
+    );
+
+    // the Add-Repositories dialog's registration is a first arrival: the new
+    // repo is queued, the known alpha is not
+    let beta = ScannedRepo {
+        name: "beta".into(),
+        folder_path: PathBuf::from("/probe/beta"),
+        solution_path: None,
+        tags: vec!["work".into(), "go".into()],
+    };
+    store.update(cx, |s, cx| {
+        s.register_repos(std::slice::from_ref(&beta), cx);
+    });
+    let sent = tag_command(&net_rx).expect("the dialog's new repo queues its README pass");
+    assert_eq!(sent.0, vec![PathBuf::from("/probe/beta")]);
+    assert!(sent.1 == TagMode::Auto);
+    assert!(
+        cx.read_entity(&store, |s, _| s
+            .repos
+            .iter()
+            .any(|repo| repo.name == "beta"
+                && repo.tags == vec!["work".to_string(), "go".to_string()])),
+        "the registered repo keeps the tags the dialog's scan derived"
+    );
+
+    // with the switch off, a newly scanned repo still gets its derived tags
+    // but queues no AI pass
+    store.update(cx, |s, _| {
+        s.update_settings(|settings| settings.repos.auto_tag_with_ai = false)
+    });
+    while net_rx.try_recv().is_ok() {}
+    let scanned = vec![
+        ScannedRepo {
+            name: "alpha".into(),
+            folder_path: PathBuf::from("/probe/alpha"),
+            solution_path: None,
+            tags: vec!["scan-only".into()],
+        },
+        ScannedRepo {
+            name: "beta".into(),
+            folder_path: PathBuf::from("/probe/beta"),
+            solution_path: None,
+            tags: vec!["scan-only".into()],
+        },
+        ScannedRepo {
+            name: "gamma".into(),
+            folder_path: PathBuf::from("/probe/gamma"),
+            solution_path: None,
+            tags: vec!["lab".into(), "python".into()],
+        },
+    ];
+    store.update(cx, |s, cx| {
+        s.on_net_event(UiEvent::ScanSettled { scanned }, cx);
+    });
+    assert!(
+        tag_command(&net_rx).is_none(),
+        "the switch off keeps the AI pass silent for the new arrival"
+    );
+    assert!(
+        cx.read_entity(&store, |s, _| {
+            let gamma = s.repos.iter().find(|repo| repo.name == "gamma");
+            let alpha = s.repos.iter().find(|repo| repo.name == "alpha");
+            gamma.is_some_and(|repo| repo.tags == vec!["lab".to_string(), "python".to_string()])
+                && alpha
+                    .is_some_and(|repo| repo.tags == vec!["probe".to_string(), "rust".to_string()])
+        }),
+        "new repos still take their scan tags; known repos keep theirs"
+    );
+}
+
+/// The Settings "Tag all repositories" flow: the button sends one bulk run
+/// with the app's current tag vocabulary in the prompt, the table shows the
+/// proposed tags, Apply replaces every repository's tags (keeping favorites),
+/// and Cancel leaves them untouched.
+#[gpui_kit::gpui::test]
+fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = ScratchHome::new("auto-tags-bulk");
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            service(
+                &home.home,
+                r#"{"schema_version":1,"repos":{"auto_tag_with_ai":true}}"#,
+            ),
+        );
+        store.group_by_root = false;
+        store.replace_repos(vec![
+            entry("alpha", "/probe/alpha"),
+            entry("beta", "/probe/beta"),
+        ]);
+        store.repos[0].tags = vec!["favorites".into(), "old".into(), "rust".into()];
+        store.repos[1].tags = vec!["work".into(), "go".into()];
+        store
+    });
+    while net_rx.try_recv().is_ok() {}
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-list");
+
+    assert!(
+        wcx.debug_bounds("settings-tag-all").is_some(),
+        "the Tag all repositories action renders with the switch and warp-agent on"
+    );
+    click(&mut wcx, "settings-tag-all");
+
+    let sent = tag_command(&net_rx).expect("the button queues the bulk run");
+    assert_eq!(
+        sent.0,
+        vec![PathBuf::from("/probe/alpha"), PathBuf::from("/probe/beta")]
+    );
+    let TagMode::Bulk(bulk_id) = sent.1 else {
+        panic!("the button starts a bulk run, got {:?}", sent.1);
+    };
+    let vocabulary = sent.2;
+    assert!(
+        vocabulary.iter().any(|tag| tag == "rust")
+            && vocabulary.iter().any(|tag| tag == "old")
+            && vocabulary.iter().any(|tag| tag == "work")
+            && vocabulary.iter().any(|tag| tag == "go"),
+        "the prompt vocabulary carries every current tag: {vocabulary:?}"
+    );
+    assert!(
+        !vocabulary.iter().any(|tag| tag == "favorites"),
+        "system markers are not offered as reusable tags"
+    );
+
+    assert!(
+        wcx.debug_bounds("tag-approval-table").is_some(),
+        "the approval table renders while the proposal fills in"
+    );
+    assert!(wcx.debug_bounds("tag-approval-row-alpha").is_some());
+    assert!(wcx.debug_bounds("tag-approval-row-beta").is_some());
+
+    store.update(&mut wcx, |s, cx| {
+        s.on_net_event(
+            UiEvent::RepoTagsDone {
+                folder: "/probe/alpha".into(),
+                tags: vec!["notes".into(), "shared".into()],
+                error: None,
+                mode: TagMode::Bulk(bulk_id),
+            },
+            cx,
+        );
+        s.on_net_event(
+            UiEvent::RepoTagsDone {
+                folder: "/probe/beta".into(),
+                tags: vec!["shared".into(), "cli".into()],
+                error: None,
+                mode: TagMode::Bulk(bulk_id),
+            },
+            cx,
+        );
+    });
+    draw(&mut wcx);
+    assert!(
+        !wcx.read_entity(&store, |s, _| {
+            s.bulk_tags.as_ref().is_some_and(|run| run.is_running())
+        }),
+        "both rows answered, the proposal waits for approval"
+    );
+    assert!(
+        wcx.read_entity(&store, |s, _| s.repos[0].tags
+            == vec![
+                "favorites".to_string(),
+                "old".to_string(),
+                "rust".to_string()
+            ]),
+        "nothing is written before Apply"
+    );
+
+    click(&mut wcx, "tag-approval-apply");
+    let alpha = wcx.read_entity(&store, |s, _| s.repos[0].tags.clone());
+    let beta = wcx.read_entity(&store, |s, _| s.repos[1].tags.clone());
+    assert_eq!(
+        alpha,
+        vec![
+            "probe".to_string(),
+            "notes".to_string(),
+            "shared".to_string(),
+            "favorites".to_string()
+        ],
+        "Apply replaces every tag with the derived + AI set and keeps favorites"
+    );
+    assert_eq!(
+        beta,
+        vec!["probe".to_string(), "shared".to_string(), "cli".to_string()],
+        "the old tags are gone and the new set is written"
+    );
+    assert!(
+        wcx.read_entity(&store, |s, _| s.bulk_tags.is_none()),
+        "the table closes after Apply"
+    );
+    assert!(wcx.debug_bounds("tag-approval-table").is_none());
+
+    // a second proposal cancelled leaves the tags untouched
+    click(&mut wcx, "settings-tag-all");
+    let sent = tag_command(&net_rx).expect("a second bulk run");
+    let TagMode::Bulk(second_id) = sent.1 else {
+        panic!("bulk mode expected");
+    };
+    store.update(&mut wcx, |s, cx| {
+        for folder in ["/probe/alpha", "/probe/beta"] {
+            s.on_net_event(
+                UiEvent::RepoTagsDone {
+                    folder: folder.into(),
+                    tags: vec!["other".into()],
+                    error: None,
+                    mode: TagMode::Bulk(second_id),
+                },
+                cx,
+            );
+        }
+    });
+    draw(&mut wcx);
+    click(&mut wcx, "tag-approval-cancel");
+    assert_eq!(
+        wcx.read_entity(&store, |s, _| s.repos[0].tags.clone()),
+        alpha,
+        "Cancel leaves the tags exactly as they were"
+    );
+    assert!(
+        wcx.read_entity(&store, |s, _| s.bulk_tags.is_none()),
+        "Cancel closes the table"
+    );
+
+    // with the AI switch off the action disappears
+    let row = wcx
+        .debug_bounds("settings-row-Tag repositories with AI")
+        .expect("the AI tag switch row");
+    wcx.simulate_click(
+        gpui::point(row.right() - gpui::px(20.), row.center().y),
+        gpui::Modifiers::default(),
+    );
+    draw(&mut wcx);
+    assert!(
+        wcx.debug_bounds("settings-tag-all").is_none(),
+        "the action is hidden while the AI tag switch is off"
+    );
+}
+
+/// A row whose README run failed keeps the repository's current tags when the
+/// table is approved; the rest of the proposal still applies.
+#[gpui_kit::gpui::test]
+fn bulk_tag_failure_keeps_the_current_tags(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = ScratchHome::new("auto-tags-bulk-fail");
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            service(
+                &home.home,
+                r#"{"schema_version":1,"repos":{"auto_tag_with_ai":true}}"#,
+            ),
+        );
+        store.group_by_root = false;
+        store.replace_repos(vec![
+            entry("alpha", "/probe/alpha"),
+            entry("beta", "/probe/beta"),
+        ]);
+        store.repos[0].tags = vec!["favorites".into(), "old".into()];
+        store.repos[1].tags = vec!["old".into()];
+        store
+    });
+    while net_rx.try_recv().is_ok() {}
+
+    store.update(cx, |s, cx| s.start_bulk_repo_tags(cx));
+    let sent = tag_command(&net_rx).expect("the bulk run is queued");
+    let TagMode::Bulk(id) = sent.1 else {
+        panic!("bulk mode expected");
+    };
+    store.update(cx, |s, cx| {
+        s.on_net_event(
+            UiEvent::RepoTagsDone {
+                folder: "/probe/alpha".into(),
+                tags: Vec::new(),
+                error: Some("warp-agent is unavailable".into()),
+                mode: TagMode::Bulk(id),
+            },
+            cx,
+        );
+        s.on_net_event(
+            UiEvent::RepoTagsDone {
+                folder: "/probe/beta".into(),
+                tags: vec!["cli".into()],
+                error: None,
+                mode: TagMode::Bulk(id),
+            },
+            cx,
+        );
+    });
+    store.update(cx, |s, cx| s.apply_bulk_repo_tags(cx));
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.repos[0].tags.clone()),
+        vec!["favorites".to_string(), "old".to_string()],
+        "a failed row keeps its current tags"
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.repos[1].tags.clone()),
+        vec!["probe".to_string(), "cli".to_string()],
+        "the rows that answered are still applied"
     );
 }

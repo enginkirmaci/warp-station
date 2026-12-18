@@ -323,15 +323,16 @@ pub enum NetCommand {
     CancelWand {
         id: String,
     },
-    /// The automatic README tag pass: one batch for the whole list after a
-    /// scan (`manual` false, cache-backed) or one forced run for a repository
-    /// the Status card asked for (`manual` true). Each repository that
-    /// actually runs answers with [UiEvent::RepoTagsDone].
+    /// The README tag pass: a new repository (cache-backed), one forced run
+    /// the Status card asked for, or a forced bulk proposal for the Settings
+    /// table. Each repository that actually runs answers with
+    /// [UiEvent::RepoTagsDone].
     TagRepos {
         folders: Vec<PathBuf>,
-        /// Ignore the README content hash cache and run the prompt anyway.
-        force: bool,
-        manual: bool,
+        mode: TagMode,
+        /// The tags currently used in the app, so the model reuses the
+        /// vocabulary instead of inventing unrelated names.
+        existing_tags: Vec<String>,
         choice: ModelChoice,
         warp_exe: String,
     },
@@ -436,6 +437,16 @@ pub enum TemplateOp {
     Read,
     Write(String),
     Reset,
+}
+
+/// Why a README tag run was started: a newly added repository (cache-backed
+/// merge), the Status card's action (forced merge) or the Settings bulk table
+/// (forced proposals carrying the run id the store matches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagMode {
+    Auto,
+    Manual,
+    Bulk(u64),
 }
 
 /// Which generator a wand run is.
@@ -948,9 +959,7 @@ pub enum UiEvent {
         folder: String,
         tags: Vec<String>,
         error: Option<String>,
-        /// True for a Status-card request (the busy label clears and a failure
-        /// is worth a toast); false for the background scan pass.
-        manual: bool,
+        mode: TagMode,
     },
     ModelsLoaded {
         harness: String,
@@ -2568,14 +2577,17 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             }
             NetCommand::TagRepos {
                 folders,
-                force,
-                manual,
+                mode,
+                existing_tags,
                 choice,
                 warp_exe,
             } => {
                 let evt_tx = evt_tx.clone();
                 let scan_lock = tag_scan_lock.clone();
                 tokio::spawn(async move {
+                    let manual = matches!(mode, TagMode::Manual);
+                    let bulk = matches!(mode, TagMode::Bulk(_));
+                    let force = !matches!(mode, TagMode::Auto);
                     // a manual Status-card run never waits behind a scan's
                     // batch; two automatic batches run one after the other
                     let _pass = if manual {
@@ -2590,6 +2602,8 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     })
                     .await
                     .unwrap_or_default();
+                    let existing_tags_text =
+                        warp_station_core::tags::format_tag_vocabulary(&existing_tags);
                     let mut client: Option<warp_station_core::warp::Client> = None;
                     let mut unreachable: Option<String> = None;
                     for folder in folders {
@@ -2606,15 +2620,23 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         .ok()
                         .flatten();
                         // no README, nothing for the prompt to read: silently
-                        // skipped by the background pass, but a manual request
-                        // must still answer or its busy label never clears
+                        // skipped by the new-repository pass, but a manual or
+                        // bulk request must still answer (the busy label and
+                        // the approval table wait for every row)
                         let Some(readme) = readme else {
                             if manual {
                                 let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
                                     folder: folder_text,
                                     tags: Vec::new(),
                                     error: Some("this repository has no README to read".into()),
-                                    manual,
+                                    mode,
+                                });
+                            } else if bulk {
+                                let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
+                                    folder: folder_text,
+                                    tags: Vec::new(),
+                                    error: None,
+                                    mode,
                                 });
                             }
                             continue;
@@ -2627,8 +2649,12 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         {
                             continue;
                         }
-                        let prompt =
-                            warp_station_core::opencode::repo_tags_prompt(&name, &readme.text);
+                        let prompt = warp_station_core::opencode::repo_tags_prompt(
+                            &name,
+                            &folder_text,
+                            &readme.text,
+                            &existing_tags_text,
+                        );
                         if client.is_none() && unreachable.is_none() {
                             match warp_station_core::warp::connect_or_launch(
                                 std::path::Path::new(&warp_exe),
@@ -2667,7 +2693,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                                     folder: folder_text,
                                     tags,
                                     error: None,
-                                    manual,
+                                    mode,
                                 });
                             }
                             Err(err) => {
@@ -2676,7 +2702,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                                     folder: folder_text,
                                     tags: Vec::new(),
                                     error: Some(err),
-                                    manual,
+                                    mode,
                                 });
                             }
                         }

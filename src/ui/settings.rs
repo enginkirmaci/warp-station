@@ -1740,7 +1740,7 @@ impl SettingsPage {
                     "set-auto-tag-ai",
                     "Tag repositories with AI",
                     "settings-row-Tag repositories with AI".to_string(),
-                    "During a scan, tag each repository from its README with warp-agent; folder and language tags always come from the scan",
+                    "When a repository is added, tag it from its README with warp-agent; folder and language tags are assigned at the same time",
                     self.auto_tag_with_ai,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -1749,6 +1749,60 @@ impl SettingsPage {
                         cx.notify();
                     }),
                 );
+                // The bulk retag action: offered while the AI switch is on
+                // and warp-agent can run. Its approval table stays on screen
+                // until applied or dismissed.
+                if self.auto_tag_with_ai && self.store.read(cx).wand_available() {
+                    let running = self
+                        .store
+                        .read(cx)
+                        .bulk_tags
+                        .as_ref()
+                        .is_some_and(|run| run.pending > 0);
+                    let store = self.store.clone();
+                    let label = if running {
+                        "Tagging…"
+                    } else {
+                        "Tag all repositories"
+                    };
+                    let control = div()
+                        .id("settings-tag-all")
+                        .debug_selector(|| "settings-tag-all".into())
+                        .a11y_button(label)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                        .px_3()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::panel())
+                        .flex()
+                        .items_center()
+                        .text_size(px(theme::font_control()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if running {
+                            theme::text_muted()
+                        } else {
+                            theme::text()
+                        })
+                        .hover(|style| style.bg(theme::raised()))
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |s, cx| s.start_bulk_repo_tags(cx));
+                        })
+                        .child(label);
+                    rows.row_with_desc(
+                        "settings-row-Tag all repositories",
+                        "Tag all repositories",
+                        "Read every repository's README with warp-agent and propose new tags; all tags are replaced once you approve the table below",
+                        control,
+                        false,
+                    );
+                }
+                if self.store.read(cx).bulk_tags.is_some() {
+                    let table = self.tag_approval_table(cx);
+                    rows.filtered(FilteredRow::new("Tag all repositories", table));
+                }
             }
             Section::Workflow => {
                 // the branch name, then what the app does with the branch
@@ -2145,6 +2199,227 @@ impl SettingsPage {
 }
 
 impl SettingsPage {
+    // ---- bulk repository tags ---------------------------------------------
+
+    /// The approval table for "Tag all repositories": one row per repository
+    /// with its current tags and the proposed set (derived + AI), plus Apply
+    /// and Cancel. Nothing is written until Apply.
+    fn tag_approval_table(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(run) = self.store.read(cx).bulk_tags.clone() else {
+            return div().into_any_element();
+        };
+        let total = run.items.len();
+        let done = total.saturating_sub(run.pending);
+        let running = run.pending > 0;
+
+        let mut apply = div();
+        if !running {
+            apply = apply
+                .bg(theme::accent())
+                .border_color(theme::accent())
+                .text_color(theme::on_accent());
+        } else {
+            apply = apply
+                .bg(theme::panel())
+                .border_color(theme::hairline())
+                .text_color(theme::text_muted());
+        }
+        let apply_store = self.store.clone();
+        let apply = apply
+            .id("tag-approval-apply")
+            .debug_selector(|| "tag-approval-apply".into())
+            .a11y_button("Apply tags")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .flex()
+            .items_center()
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .when(!running, |button| {
+                button.hover(|style| style.bg(theme::accent_hover()))
+            })
+            .on_click(move |_, _, cx| {
+                if !running {
+                    apply_store.update(cx, |s, cx| s.apply_bulk_repo_tags(cx));
+                }
+            })
+            .child("Apply tags");
+
+        let cancel_store = self.store.clone();
+        let cancel = div()
+            .id("tag-approval-cancel")
+            .debug_selector(|| "tag-approval-cancel".into())
+            .a11y_button("Cancel")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::panel())
+            .flex()
+            .items_center()
+            .text_size(px(theme::font_control()))
+            .text_color(theme::text())
+            .hover(|style| style.bg(theme::raised()))
+            .on_click(move |_, _, cx| {
+                cancel_store.update(cx, |s, cx| s.cancel_bulk_repo_tags(cx));
+            })
+            .child("Cancel");
+
+        let mut table = div()
+            .id("tag-approval-table")
+            .debug_selector(|| "tag-approval-table".into())
+            .mt_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::panel())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_dim())
+                            .child(if running {
+                                format!("Tagging {done} of {total}… the table fills in as READMEs answer")
+                            } else {
+                                format!("{total} repositories — review the proposed tags before applying")
+                            }),
+                    )
+                    .child(cancel)
+                    .child(apply),
+            );
+
+        let head_cell = |label: &'static str| {
+            div()
+                .text_size(px(theme::font_row_meta()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_dim())
+                .child(label)
+        };
+        table = table.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme::hairline())
+                .child(
+                    div()
+                        .w(px(200.))
+                        .flex_shrink_0()
+                        .child(head_cell("Repository")),
+                )
+                .child(div().flex_1().min_w_0().child(head_cell("Current tags")))
+                .child(div().flex_1().min_w_0().child(head_cell("New tags"))),
+        );
+
+        for (index, item) in run.items.iter().enumerate() {
+            let proposed = item.proposed();
+            let current = if item.current.is_empty() {
+                "—".to_string()
+            } else {
+                item.current.join(", ")
+            };
+            let new_tags = if item.done {
+                if proposed.is_empty() {
+                    "—".to_string()
+                } else {
+                    proposed.join(", ")
+                }
+            } else {
+                "reading README…".to_string()
+            };
+            let row_id = format!("tag-approval-row-{}", item.name);
+            let selector = row_id.clone();
+            let mut new_cell = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(if item.done && item.error.is_none() {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(new_tags),
+            );
+            if let Some(error) = &item.error {
+                new_cell = new_cell.child(
+                    div()
+                        .text_size(px(theme::font_row_meta()))
+                        .text_color(theme::DANGER)
+                        .child(format!("AI failed — keeps current tags ({error})")),
+                );
+            }
+            table = table.child(
+                div()
+                    .id(SharedString::from(row_id))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(theme::hairline())
+                    })
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(theme::font_body()))
+                                    .text_color(theme::text())
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::font_row_meta()))
+                                    .text_color(theme::text_faint())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(item.folder.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_dim())
+                            .child(current),
+                    )
+                    .child(new_cell),
+            );
+        }
+        table.into_any_element()
+    }
+
     // ---- prompt templates -------------------------------------------------
 
     /// The card's template manager: one row per registry entry, or the
