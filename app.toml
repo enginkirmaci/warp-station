@@ -9,7 +9,6 @@ display_name = "Warp Station"
 # the neighbours' spelling.
 icon_prefix = "warp-station"
 scalable_svg = "assets/icons/logo.svg"
-windows_app_id = "3F7A1C64-9D2E-4B58-8A17-6C05E9B2D4F1"
 notes = """
 Repository workbench (warp-station + warp-station-core). Its AI surface drives
 warp-agent's loopback door (~/.warp/agent/ipc.port + ipc.token), launches
