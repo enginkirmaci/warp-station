@@ -277,6 +277,9 @@ pub struct StatusProbe {
     /// A stopped merge-shaped operation, carried so the app can show the Merge
     /// section without loading every repository's conflicts.
     pub merge: Option<MergeOperation>,
+    /// The index still has unmerged paths, even when no operation is stopped.
+    /// A conflicting stash apply leaves state Clean with these paths.
+    pub conflicts: bool,
 }
 
 /// Applies a probe onto an entry; the fetch timestamp is newer-wins (a

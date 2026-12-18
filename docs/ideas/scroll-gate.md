@@ -99,3 +99,17 @@ sonraki yamayı önceden ısıtma; kısa dosyalarda barın davranışı (aşağ�
 - Kaydırma gerektirmeyen kısa dosyalarda gövde "zaten sonda" sayılıp bar çalışsın mı?
   "No textual changes" gibi boş durumlarda hayır — onay ister.
 - Geçerli dosya son (ilk) ise bar hiç görünmesin mi, yoksa "Son dosya" deyip sönsün mü?
+
+## Uygulama Notları (2026-12-18)
+İlk iniş ve yüzey bağlantıları tamamlandı; kullanıcı geri bildirimiyle iki nokta değişti:
+
+- **200 ms duraklama iptali kaldırıldı.** Yarım dolan bar duraklamada doluluğunu korur;
+  yalnızca ters yöne kaydırma (ya da kenardan ayrılma) sıfırlar. Momentum koruması
+  eşiğin önündeki **80 ms dinlenme** (kenara dayandıktan sonra sonraki itme sayılmadan
+  önce) ile sağlanır; sürekli savurma barı hiç başlatmaz.
+- **Eşik 160 px**, bar yönüne göre gövdenin alt (Sonraki) ya da üst (Önceki) kenarında;
+  ilk/son dosyada o yönde bar yok. `n`/`p` odaktaki diff gövdesinde aynı adımı atar.
+- **Changes listesinde `Space`:** dosya satırında staged/unstaged yapar ve imleci
+  (ve diff'i) görünür listedeki bir sonraki dosyaya taşır; klasör satırında alt ağacı
+  çevirir ve alt ağacın dışındaki ilk dosyaya geçer. Liste sonunda imleç, yeni
+  bölümüne taşınan satırı izler.

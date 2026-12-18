@@ -510,11 +510,6 @@ pub fn reveal_row(
 /// end of the body.
 pub const GATE_THRESHOLD: f32 = 160.;
 
-/// How long the wheel may rest before a partially filled gate gives up. The
-/// pause is what separates a deliberate push through the edge from a trackpad
-/// flick's momentum, which keeps delivering ticks after the body has stopped.
-pub const GATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
-
 /// How long the wheel must rest at an edge before a following push may start
 /// filling the bar. A trackpad flick delivers events every frame while its
 /// momentum lasts; the rest is what separates a deliberate second push from
@@ -545,9 +540,8 @@ pub enum GateStep {
 }
 
 /// The scroll gate's state: a direction, the distance accumulated past that
-/// edge, and a generation that lets a pause timer tell whether it is still the
-/// newest push. The bar is a loading bar: the wheel fills it, and a pause or
-/// a turn back the other way empties it.
+/// edge, and whether the wheel has rested there. The bar is a loading bar:
+/// the wheel fills it, and a turn back the other way empties it.
 ///
 /// The wrapped body clamps its own offset inside its list's scroll handler, so
 /// the app cannot read how much of an event overflowed the edge afterwards.
@@ -558,7 +552,6 @@ pub enum GateStep {
 pub struct DiffGate {
     direction: Option<GateDirection>,
     progress: f32,
-    generation: u64,
     content: String,
     wrapped: bool,
     at_bottom: bool,
@@ -570,7 +563,7 @@ pub struct DiffGate {
 }
 
 impl DiffGate {
-    /// Drops any running fill and invalidates a pending pause timer.
+    /// Drops any running fill and the armed edge.
     pub fn reset(&mut self) {
         self.clear_fill();
         self.armed = false;
@@ -580,11 +573,10 @@ impl DiffGate {
     fn clear_fill(&mut self) {
         self.direction = None;
         self.progress = 0.;
-        self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Forgets a partly filled bar (a pause, a scroll back from the edge, or
-    /// no neighbour in the direction). An idle gate is left untouched.
+    /// Forgets a partly filled bar (a scroll back from the edge, or no
+    /// neighbour in the direction). An idle gate is left untouched.
     pub fn cancel(&mut self) {
         if self.direction.is_some() || self.progress > 0. {
             self.clear_fill();
@@ -609,12 +601,6 @@ impl DiffGate {
         }
     }
 
-    /// The newest accepted push's generation. A timer armed with it cancels
-    /// the fill only if no later event replaced it.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
     pub fn direction(&self) -> Option<GateDirection> {
         self.direction
     }
@@ -622,17 +608,6 @@ impl DiffGate {
     /// The fill as a fraction of the threshold, clamped to 0..1.
     pub fn progress(&self) -> f32 {
         (self.progress / GATE_THRESHOLD).clamp(0., 1.)
-    }
-
-    /// Cancels the fill when its timer fires and no newer push has replaced
-    /// it. Answers whether the bar changed, so the caller knows to redraw.
-    pub fn expire(&mut self, generation: u64) -> bool {
-        if self.generation == generation && self.direction.is_some() {
-            self.clear_fill();
-            true
-        } else {
-            false
-        }
     }
 
     /// Refreshes the edge state before a frame is drawn and resets the fill
@@ -732,7 +707,6 @@ impl DiffGate {
             self.progress = 0.;
         }
         self.progress += overflow;
-        self.generation = self.generation.wrapping_add(1);
         if self.progress >= GATE_THRESHOLD {
             self.direction = None;
             self.progress = 0.;
@@ -811,24 +785,6 @@ impl DiffGate {
 /// same convention as the body's own offset.
 pub fn scroll_delta_y(event: &gpui::ScrollEvent, window: &gpui::Window) -> f32 {
     f32::from(event.delta.pixel_delta(window.line_height()).y)
-}
-
-/// Arms the pause timer for the gate's newest generation. The timer is cheap
-/// and the generation check makes all but the last one a no-op, so every
-/// accepted event can arm its own without cancelling the previous task.
-pub fn arm_gate_pause<T: 'static>(
-    cx: &mut gpui::Context<T>,
-    expire: impl Fn(&mut T) -> bool + 'static,
-) {
-    cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(GATE_PAUSE).await;
-        let _ = this.update(cx, |this, cx| {
-            if expire(this) {
-                cx.notify();
-            }
-        });
-    })
-    .detach();
 }
 
 /// Arms the rest timer for the gate's newest arm request. The timer is cheap

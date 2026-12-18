@@ -23,6 +23,16 @@ use warp_station_core::settings::{AppSettings, DiffViewMode, RepoSortMode, Setti
 // them so every existing `crate::store::NoticeKind` call site stays put
 pub use crate::notices::{Notice, NoticeKind};
 
+/// The stash verb an in-session conflict came from: the resolver's source
+/// label and the entry git kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashConflict {
+    /// "Stash apply" or "Stash pop".
+    pub label: &'static str,
+    /// The live reference the verb ran against, e.g. `stash@{0}`.
+    pub reference: String,
+}
+
 /// How long a button holds its past tense.
 const FINISHED_HOLD: std::time::Duration = std::time::Duration::from_millis(1200);
 
@@ -251,6 +261,16 @@ pub struct Store {
     /// Folders with a stopped merge-shaped operation, rebuilt by every status
     /// pass; the Merge rail item exists only while one is listed.
     pub merge_ops: std::collections::HashMap<String, MergeOperation>,
+    /// Folders whose index still has unmerged paths, rebuilt by every status
+    /// pass. A conflicting stash apply leaves the repository state Clean and
+    /// only this set knows the resolver is still needed; `merge_ops` and this
+    /// set together are the resolver's presence.
+    pub conflict_repos: std::collections::HashSet<String>,
+    /// The stash reference an in-session apply/pop conflict came from. It
+    /// labels the resolver ("Stash apply"/"Stash pop") and names the entry
+    /// git kept; it is memory-only, so a restart falls back to the generic
+    /// "Unmerged changes" label while the conflicts themselves persist.
+    pub stash_conflicts: std::collections::HashMap<String, StashConflict>,
     /// The Merge page's repository choice; `None` follows the selected repo.
     pub merge_folder: Option<String>,
     /// The loaded session for `merge_loaded_for`.
@@ -264,8 +284,9 @@ pub struct Store {
     pub merge_loading: bool,
     /// The merge editor is open in the repository detail pane (session-only).
     pub merge_editor_open: bool,
-    /// A Merge action asked for the editor: the probe that follows decides
-    /// whether there is a stopped operation to open it on.
+    /// A Merge action or a conflicting stash verb asked for the resolver: the
+    /// probe that follows decides whether there is a conflict session to open
+    /// it on.
     merge_after: Option<String>,
     pub branches: Vec<warp_station_core::model::GitBranchRef>,
     pub recent_commits: Vec<warp_station_core::model::GitCommitInfo>,
@@ -682,6 +703,8 @@ impl Store {
             stash_details_for: None,
             stash_file_patches: Vec::new(),
             merge_ops: std::collections::HashMap::new(),
+            conflict_repos: std::collections::HashSet::new(),
+            stash_conflicts: std::collections::HashMap::new(),
             merge_folder: None,
             merge: None,
             merge_loaded_for: None,
@@ -1304,25 +1327,42 @@ impl Store {
                     self.merge_ops.remove(&probe.folder_path);
                 }
             }
+            if probe.conflicts {
+                self.conflict_repos.insert(probe.folder_path.clone());
+            } else {
+                self.conflict_repos.remove(&probe.folder_path);
+            }
         }
         // a repository that left the list (archived, removed) must not keep a
         // rail item alive
         self.merge_ops
             .retain(|folder, _| by_folder.contains_key(folder));
-        // a Merge action that stopped on the answer opens the editor
+        self.conflict_repos
+            .retain(|folder| by_folder.contains_key(folder));
+        // the source label belongs to conflicts that still exist; a resolved
+        // or externally cleared conflict drops it
+        self.stash_conflicts
+            .retain(|folder, _| self.conflict_repos.contains(folder));
+        // a Merge action that stopped, or a stash verb that conflicted, opens
+        // the resolver once the probe confirms a conflict session
         if let Some(folder) = self.merge_after.clone()
             && probes.iter().any(|probe| probe.folder_path == folder)
         {
             self.merge_after = None;
             if self.selected_repo.as_deref() == Some(folder.as_str())
-                && self.merge_ops.contains_key(&folder)
+                && self.resolver_present(&folder)
             {
+                // the answer must be read afresh: an older session for the
+                // same folder predates this verb's conflicts
+                self.merge_loaded_for = None;
+                self.merge = None;
+                self.merge_folder = Some(folder);
                 self.open_merge_editor(cx);
             }
         }
-        // drop a loaded session whose operation ended (or vanished)
+        // drop a loaded session whose conflicts ended (or vanished)
         if let Some(folder) = self.merge_loaded_for.clone()
-            && !self.merge_ops.contains_key(&folder)
+            && !self.resolver_present(&folder)
         {
             self.merge = None;
             self.merge_loaded_for = None;
@@ -1499,7 +1539,9 @@ impl Store {
             UiEvent::GitDone {
                 folder,
                 label,
+                ok,
                 error,
+                conflicts,
                 commit_hash,
                 detail,
             } => {
@@ -1546,7 +1588,7 @@ impl Store {
                 } else {
                     None
                 };
-                if error.is_none() {
+                if ok {
                     self.show_finished(folder.clone(), label, cx);
                 }
                 let name = self
@@ -1555,19 +1597,80 @@ impl Store {
                     .find(|r| r.folder_path.to_string_lossy() == folder)
                     .map(|r| r.name.clone())
                     .unwrap_or_else(|| folder.clone());
-                if let Some(err) = error {
+                if !ok {
+                    let err = error.unwrap_or_else(|| "git rejected it".into());
                     tracing::warn!("git {label} failed in {folder}: {err}");
                     if matches!(label, "discard" | "discard staged" | "discard unstaged") {
                         self.discard_capture
                             .take_if(|(captured, _)| captured.as_str() == folder.as_str());
                     }
-                    match blocked_by_local_changes(&capitalized_label(label), &name, &err) {
-                        Some(message) => self.notify_error(message),
-                        None => self.notify_error(format!(
-                            "{} failed for {}: {err}",
-                            capitalized_label(label),
-                            name
-                        )),
+                    // A stash verb that stopped on conflicts is not a generic
+                    // failure: name the files, say the stash was kept, and
+                    // hand the user the resolver (immediately when this repo
+                    // is on screen, via the toast action otherwise).
+                    let stash_conflict =
+                        !conflicts.is_empty() && matches!(label, "stash apply" | "stash pop");
+                    if stash_conflict {
+                        let reference = detail.as_deref().unwrap_or("the stash");
+                        let shown = conflicts
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let more = conflicts.len().saturating_sub(3);
+                        let files = if more > 0 {
+                            format!("{shown} and {more} more")
+                        } else {
+                            shown
+                        };
+                        let plural = if conflicts.len() == 1 { "" } else { "s" };
+                        let verb = if label == "stash pop" {
+                            "Restored"
+                        } else {
+                            "Applied"
+                        };
+                        let message = format!(
+                            "{verb} {reference} with {} conflict{plural} in {name}: {files} — the stash is still listed",
+                            conflicts.len()
+                        );
+                        self.stash_conflicts.insert(
+                            folder.clone(),
+                            StashConflict {
+                                label: if label == "stash pop" {
+                                    "Stash pop"
+                                } else {
+                                    "Stash apply"
+                                },
+                                reference: reference.to_string(),
+                            },
+                        );
+                        if self.selected_repo.as_deref() == Some(folder.as_str()) {
+                            // the probe that follows this event opens the
+                            // resolver on the conflicts it reports
+                            self.merge_loaded_for = None;
+                            self.merge = None;
+                            self.merge_folder = Some(folder.clone());
+                            self.merge_after = Some(folder.clone());
+                            self.notify_error(message);
+                        } else {
+                            self.notify_action(
+                                NoticeKind::Error,
+                                message,
+                                NoticeAction::OpenConflicts {
+                                    folder: folder.clone(),
+                                },
+                            );
+                        }
+                    } else {
+                        match blocked_by_local_changes(&capitalized_label(label), &name, &err) {
+                            Some(message) => self.notify_error(message),
+                            None => self.notify_error(format!(
+                                "{} failed for {}: {err}",
+                                capitalized_label(label),
+                                name
+                            )),
+                        }
                     }
                     // nothing was committed: keep the generated message for
                     // its repo instead of losing it
@@ -5898,6 +6001,20 @@ impl Store {
                 });
                 self.notify_info("Putting the discarded changes back…");
             }
+            NoticeAction::OpenConflicts { folder } => {
+                self.select_repo(&folder, cx);
+                self.merge_loaded_for = None;
+                self.merge = None;
+                self.merge_folder = Some(folder.clone());
+                // the probe confirms the session if it has not landed yet;
+                // an already known conflict opens right away below
+                self.merge_after = Some(folder.clone());
+                self.open_merge_editor(cx);
+                self.send_net(NetCommand::ProbeAll {
+                    folders: vec![std::path::PathBuf::from(folder)],
+                });
+                cx.notify();
+            }
         }
     }
 
@@ -7721,32 +7838,65 @@ impl Store {
             .collect()
     }
 
-    /// The repositories with a stopped operation, sorted by path, with the
-    /// operation each probe reported.
-    pub fn merge_repos(&self) -> Vec<(String, MergeOperation)> {
-        let mut repos: Vec<(String, MergeOperation)> = self
+    /// Whether a repository currently needs the conflict resolver: git is
+    /// stopped in an operation, or its index still has unmerged paths.
+    pub fn resolver_present(&self, folder: &str) -> bool {
+        self.merge_ops.contains_key(folder) || self.conflict_repos.contains(folder)
+    }
+
+    /// The resolver's source label for a repository: the stopped operation's
+    /// own name, the stash verb an in-session conflict came from, or the
+    /// generic unmerged label a restart falls back to.
+    pub fn conflict_label(&self, folder: &str) -> String {
+        if let Some(operation) = self.merge_ops.get(folder) {
+            return operation.title().to_string();
+        }
+        if let Some(stash) = self.stash_conflicts.get(folder) {
+            return stash.label.to_string();
+        }
+        "Unmerged changes".to_string()
+    }
+
+    /// The stash conflict this session remembers for a repository, if any.
+    pub fn stash_conflict(&self, folder: &str) -> Option<&StashConflict> {
+        self.stash_conflicts.get(folder)
+    }
+
+    /// The repositories with a conflict session, sorted by path, with the
+    /// label each chip shows: the operation name or the conflict source.
+    pub fn merge_repos(&self) -> Vec<(String, String)> {
+        let mut repos: Vec<(String, String)> = self
             .merge_ops
             .iter()
-            .map(|(folder, operation)| (folder.clone(), *operation))
+            .map(|(folder, operation)| (folder.clone(), operation.title().to_string()))
             .collect();
+        for folder in &self.conflict_repos {
+            if !self.merge_ops.contains_key(folder) {
+                repos.push((folder.clone(), self.conflict_label(folder)));
+            }
+        }
         repos.sort_by(|left, right| left.0.cmp(&right.0));
         repos
     }
 
-    /// The repository the Merge page shows: the picked one while it still has
-    /// a stopped operation, else the selected repo, else the first stopped one.
+    /// The repository the resolver page shows: the picked one while it still
+    /// has a conflict session, else the selected repo, else the first one.
     pub fn merge_target(&self) -> Option<String> {
         if let Some(folder) = &self.merge_folder
-            && self.merge_ops.contains_key(folder)
+            && self.resolver_present(folder)
         {
             return Some(folder.clone());
         }
         if let Some(folder) = &self.selected_repo
-            && self.merge_ops.contains_key(folder)
+            && self.resolver_present(folder)
         {
             return Some(folder.clone());
         }
-        let mut folders: Vec<&String> = self.merge_ops.keys().collect();
+        let mut folders: Vec<&String> = self
+            .merge_ops
+            .keys()
+            .chain(self.conflict_repos.iter())
+            .collect();
         folders.sort();
         folders.first().map(|folder| (*folder).clone())
     }

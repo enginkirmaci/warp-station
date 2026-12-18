@@ -83,6 +83,9 @@ pub enum NoticeAction {
         folder: String,
         capture: Box<warp_station_core::git::cli::DiscardCapture>,
     },
+    /// Opens the conflict resolver on the repository whose stash verb left
+    /// unmerged paths behind.
+    OpenConflicts { folder: String },
 }
 
 /// A toast burst never stacks a wall of cards on top of each other; the same

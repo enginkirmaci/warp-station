@@ -13,6 +13,7 @@ use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, Render, ScrollHandle,
     SharedString, Window, div, px,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Editor, EditorState, RangeDecoration, RangeDecorationCollection};
 use std::path::Path;
 use std::rc::Rc;
@@ -833,7 +834,7 @@ impl Render for MergePage {
                 .child(resolved_body(session))
                 .into_any_element();
         }
-        let labels = session.operation.side_labels();
+        let labels = session.side_labels();
         let text_file = match session.files.get(self.selected) {
             Some(MergeFile::Text(text)) => {
                 Some((text.path.clone(), text.ours.len(), text.theirs.len()))
@@ -874,11 +875,27 @@ impl MergePage {
     fn header(
         &self,
         target: &str,
-        repos: &[(String, MergeOperation)],
+        repos: &[(String, String)],
         session: &MergeSession,
         unresolved: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (source_label, stash_hint) = if session.operation.is_none() {
+            let store = self.store.read(cx);
+            (
+                Some(store.conflict_label(target)),
+                store
+                    .stash_conflict(target)
+                    .map(|stash| format!("{} is still listed", stash.reference)),
+            )
+        } else {
+            (None, None)
+        };
+        let title = if session.operation.is_some() {
+            "Merge"
+        } else {
+            "Resolve conflicts"
+        };
         let mut row = div()
             .id("merge-header")
             .debug_selector(|| "merge-header".into())
@@ -893,27 +910,66 @@ impl MergePage {
             .border_color(theme::hairline())
             .child(
                 div()
+                    .id("merge-title")
+                    .debug_selector(|| "merge-title".into())
+                    .role(gpui::Role::Label)
+                    .aria_label(title)
+                    .test_support()
                     .text_size(px(theme::font_body()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child("Merge"),
+                    .child(title),
             )
-            // the page is already named Merge; the chip earns its place only
-            // for the other operations
-            .when(session.operation != MergeOperation::Merge, |row| {
-                row.child(
-                    div()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_dim())
-                        .child(session.operation.title()),
-                )
-            })
             .child(
                 div()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_muted())
                     .child(repo_name(target)),
             );
+        // the page is already named Merge for a merge; the chip gives the
+        // other operations their own name and the unmerged-only resolver its
+        // source ("Stash apply", "Stash pop", or the generic label)
+        if let Some(operation) = session.operation
+            && operation != MergeOperation::Merge
+        {
+            row = row.child(
+                div()
+                    .id("merge-operation-chip")
+                    .debug_selector(|| "merge-operation-chip".into())
+                    .role(gpui::Role::Label)
+                    .aria_label(operation.title())
+                    .test_support()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(operation.title()),
+            );
+        }
+        if let Some(label) = source_label {
+            row = row.child(
+                div()
+                    .id("merge-source-label")
+                    .debug_selector(|| "merge-source-label".into())
+                    .role(gpui::Role::Label)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            );
+        }
+        if let Some(hint) = stash_hint {
+            row = row.child(
+                div()
+                    .id("merge-stash-hint")
+                    .debug_selector(|| "merge-stash-hint".into())
+                    .role(gpui::Role::Label)
+                    .aria_label(hint.clone())
+                    .test_support()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child(hint),
+            );
+        }
         if unresolved > 0 {
             row = row.child(
                 div()
@@ -966,14 +1022,18 @@ impl MergePage {
                                 store.select_merge_folder(picked.clone(), cx);
                             });
                         }))
-                        .child(format!("{} · {}", repo_name(&folder), operation.title())),
+                        .child(format!("{} · {}", repo_name(&folder), operation)),
                 );
             }
         }
-        row = row
-            .child(Self::close_button(cx))
-            .child(self.abort_button(target, session, cx))
-            .child(self.complete_button(target, session, cx));
+        row = row.child(Self::close_button(cx));
+        // Continue/Abort exist only for git's stopped operations; an
+        // unmerged-only session ends when its last path is staged.
+        if let Some(operation) = session.operation {
+            row = row
+                .child(self.abort_button(target, operation, cx))
+                .child(self.complete_button(target, session, operation, cx));
+        }
         row.into_any_element()
     }
 
@@ -986,6 +1046,7 @@ impl MergePage {
         &self,
         target: &str,
         session: &MergeSession,
+        operation: MergeOperation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = session.files.is_empty();
@@ -993,7 +1054,7 @@ impl MergePage {
         let entity = cx.entity();
         primary_button(
             "merge-complete",
-            session.operation.complete_label(),
+            operation.complete_label(),
             enabled,
             move |_, _, cx| {
                 let folder = folder.clone();
@@ -1011,14 +1072,14 @@ impl MergePage {
     fn abort_button(
         &self,
         target: &str,
-        session: &MergeSession,
+        operation: MergeOperation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let armed = self.abort_armed.as_deref() == Some(target);
         let label = if armed {
             "Confirm abort"
         } else {
-            session.operation.abort_label()
+            operation.abort_label()
         };
         let folder = target.to_string();
         let mut button = div()
@@ -1055,9 +1116,7 @@ impl MergePage {
             }))
             .child(label);
         if !armed {
-            button = button.tooltip(tooltip_text(
-                session.operation.abort_gives_back().to_string(),
-            ));
+            button = button.tooltip(tooltip_text(operation.abort_gives_back().to_string()));
         }
         button.into_any_element()
     }
@@ -1828,7 +1887,7 @@ fn loading(target: &str) -> AnyElement {
                         .text_size(px(theme::font_body()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text())
-                        .child("Merge"),
+                        .child("Resolve conflicts"),
                 )
                 .child(
                     div()
@@ -1884,10 +1943,13 @@ fn resolved_body(session: &MergeSession) -> AnyElement {
             div()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .child(format!(
-                    "{} ends the operation; the result is already in the index.",
-                    session.operation.complete_label()
-                )),
+                .child(match session.operation {
+                    Some(operation) => format!(
+                        "{} ends the operation; the result is already in the index.",
+                        operation.complete_label()
+                    ),
+                    None => "The conflicts are resolved.".to_string(),
+                }),
         )
         .into_any_element()
 }
@@ -1917,7 +1979,7 @@ fn resolved(target: &str) -> AnyElement {
                         .text_size(px(theme::font_body()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text())
-                        .child("Merge"),
+                        .child("Resolve conflicts"),
                 )
                 .child(
                     div()

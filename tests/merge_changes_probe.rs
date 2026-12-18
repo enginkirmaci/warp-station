@@ -98,7 +98,7 @@ fn text_conflict(path: &str, blocks: usize) -> MergeFile {
 
 fn session(files: Vec<MergeFile>) -> MergeSession {
     MergeSession {
-        operation: MergeOperation::Merge,
+        operation: Some(MergeOperation::Merge),
         files,
     }
 }

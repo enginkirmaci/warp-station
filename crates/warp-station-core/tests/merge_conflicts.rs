@@ -116,9 +116,12 @@ fn a_merge_conflict_reads_both_sides() {
     }
     let dir = merge_conflict("plain", None, None);
     let session = merge::session(&dir).expect("a stopped merge");
-    assert_eq!(session.operation, MergeOperation::Merge);
-    assert_eq!(session.operation.title(), "Merge");
-    assert_eq!(session.operation.side_labels(), ("Current", "Incoming"));
+    assert_eq!(session.operation, Some(MergeOperation::Merge));
+    assert_eq!(session.operation.map(MergeOperation::title), Some("Merge"));
+    assert_eq!(
+        session.operation.map(MergeOperation::side_labels),
+        Some(("Current", "Incoming"))
+    );
     assert_eq!(session.unresolved(), 1);
     assert_eq!(session.files.len(), 1);
 
@@ -375,8 +378,11 @@ fn a_rebase_conflict_is_onto_your_commit() {
     assert!(!out.status.success(), "the rebase must stop on a conflict");
 
     let session = merge::session(&dir).expect("a stopped rebase");
-    assert_eq!(session.operation, MergeOperation::Rebase);
-    assert_eq!(session.operation.side_labels(), ("Onto", "Your commit"));
+    assert_eq!(session.operation, Some(MergeOperation::Rebase));
+    assert_eq!(
+        session.operation.map(MergeOperation::side_labels),
+        Some(("Onto", "Your commit"))
+    );
     let MergeFile::Text(file) = &session.files[0] else {
         panic!("a.txt is a text conflict");
     };
@@ -404,10 +410,10 @@ fn a_cherry_pick_conflict_is_current_picked() {
     assert!(!out.status.success(), "the pick must stop on a conflict");
 
     let session = merge::session(&dir).expect("a stopped cherry-pick");
-    assert_eq!(session.operation, MergeOperation::CherryPick);
+    assert_eq!(session.operation, Some(MergeOperation::CherryPick));
     assert_eq!(
-        session.operation.side_labels(),
-        ("Current", "Picked commit")
+        session.operation.map(MergeOperation::side_labels),
+        Some(("Current", "Picked commit"))
     );
     let MergeFile::Text(file) = &session.files[0] else {
         panic!("a.txt is a text conflict");
@@ -494,7 +500,7 @@ fn merging_a_branch_through_the_cli_stops_on_conflicts() {
         outcome.error
     );
     let session = merge::session(&dir).expect("the merge is stopped");
-    assert_eq!(session.operation, MergeOperation::Merge);
+    assert_eq!(session.operation, Some(MergeOperation::Merge));
     assert_eq!(session.files.len(), 1);
 }
 

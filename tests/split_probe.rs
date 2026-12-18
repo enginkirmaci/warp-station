@@ -3626,6 +3626,8 @@ fn a_landed_job_says_so_for_a_moment(cx: &mut TestAppContext) {
                 folder: "/probe/alpha".into(),
                 label: "pull",
                 error: None,
+                ok: true,
+                conflicts: Vec::new(),
                 commit_hash: None,
                 detail: None,
             },
@@ -3662,6 +3664,8 @@ fn a_failed_job_shows_no_success(cx: &mut TestAppContext) {
                 folder: "/probe/alpha".into(),
                 label: "push",
                 error: Some("rejected".into()),
+                ok: false,
+                conflicts: Vec::new(),
                 commit_hash: None,
                 detail: None,
             },
@@ -5412,7 +5416,7 @@ fn the_merge_abort_confirm_does_not_follow_a_target_switch(cx: &mut TestAppConte
             .insert("/probe/beta".into(), MergeOperation::Merge);
         s.selected_repo = Some("/probe/alpha".into());
         s.merge = Some(MergeSession {
-            operation: MergeOperation::Merge,
+            operation: Some(MergeOperation::Merge),
             files: Vec::new(),
         });
         s.merge_loaded_for = Some("/probe/alpha".into());
@@ -5433,7 +5437,7 @@ fn the_merge_abort_confirm_does_not_follow_a_target_switch(cx: &mut TestAppConte
     cx.update_entity(&store, |s: &mut Store, cx| {
         s.merge_loading = false;
         s.merge = Some(MergeSession {
-            operation: MergeOperation::Merge,
+            operation: Some(MergeOperation::Merge),
             files: Vec::new(),
         });
         s.merge_loaded_for = Some("/probe/beta".into());
@@ -5460,7 +5464,7 @@ fn the_merge_abort_confirm_does_not_follow_a_target_switch(cx: &mut TestAppConte
     cx.update_entity(&store, |s: &mut Store, cx| {
         s.merge_generation = s.merge_generation.wrapping_add(1);
         s.merge = Some(MergeSession {
-            operation: MergeOperation::Merge,
+            operation: Some(MergeOperation::Merge),
             files: Vec::new(),
         });
         cx.notify();

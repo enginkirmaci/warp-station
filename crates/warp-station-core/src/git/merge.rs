@@ -161,14 +161,49 @@ pub fn operation(folder: &Path) -> Option<MergeOperation> {
         .and_then(|repo| MergeOperation::of_state(repo.state()))
 }
 
-/// One stopped operation and its unmerged paths, sorted by path.
+/// Every unmerged path in the index, sorted and unique — whether or not a
+/// stopped operation owns it. A conflicting stash apply leaves exactly this
+/// behind with a Clean repository state; the resolver reads the index, not
+/// the state, for the same reason.
+pub fn unmerged_paths(folder: &Path) -> Vec<String> {
+    let Ok(repo) = Repository::discover(folder) else {
+        return Vec::new();
+    };
+    let Ok(index) = repo.index() else {
+        return Vec::new();
+    };
+    let Ok(conflicts) = index.conflicts() else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = conflicts
+        .flatten()
+        .map(|conflict| conflict_path(&conflict))
+        .filter(|path| !path.is_empty())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// One conflict session: the unmerged paths, sorted by path, and the stopped
+/// operation when git has one. A conflicting stash apply has unmerged paths
+/// with no stopped operation, so `operation` is optional.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeSession {
-    pub operation: MergeOperation,
+    pub operation: Option<MergeOperation>,
     pub files: Vec<MergeFile>,
 }
 
 impl MergeSession {
+    /// The two source-pane labels: the operation's own words when git stopped,
+    /// otherwise the current-vs-incoming pair a plain unmerged index carries.
+    pub fn side_labels(&self) -> (&'static str, &'static str) {
+        match self.operation {
+            Some(operation) => operation.side_labels(),
+            None => ("Current", "Incoming"),
+        }
+    }
+
     /// Conflict blocks plus whole-file rows still waiting for a decision.
     pub fn unresolved(&self) -> usize {
         self.files.iter().map(MergeFile::unresolved).sum()
@@ -422,9 +457,11 @@ impl WholeFileReason {
     }
 }
 
-/// Reads the stopped operation at `folder`, or `None` when nothing is stopped.
+/// Reads the conflict session at `folder`, or `None` when it is clean.
 /// A stopped operation whose every path is already staged still answers, with
-/// no files: it is waiting on Continue or Abort, not on a resolution.
+/// no files: it is waiting on Continue or Abort, not on a resolution. An
+/// unmerged index with a Clean repository state (a conflicting stash apply,
+/// `git checkout -m`, a three-way apply) also answers, with no operation.
 pub fn session(folder: &Path) -> Option<MergeSession> {
     session_with_cap(folder, MAX_MERGE_FILE_BYTES)
 }
@@ -433,12 +470,13 @@ pub fn session(folder: &Path) -> Option<MergeSession> {
 /// `max_bytes` on either side becomes a whole-file entry instead of a text
 /// merge. The settings' `repos.merge_max_kb` reaches here through the store.
 ///
-/// A session with no files is a stopped operation whose every path is already
-/// staged. It is still `Some`, because only Continue or Abort ends the
-/// operation and the page that offers them needs the session to draw its head.
+/// A session with no files and an operation is a stopped operation whose every
+/// path is already staged. It is still `Some`, because only Continue or Abort
+/// ends the operation and the page that offers them needs the session to draw
+/// its head. A clean repository with no unmerged paths is `None`.
 pub fn session_with_cap(folder: &Path, max_bytes: usize) -> Option<MergeSession> {
     let repo = Repository::discover(folder).ok()?;
-    let operation = MergeOperation::of_state(repo.state())?;
+    let operation = MergeOperation::of_state(repo.state());
     let index = repo.index().ok()?;
     let conflicts = index.conflicts().ok()?;
 
@@ -448,6 +486,9 @@ pub fn session_with_cap(folder: &Path, max_bytes: usize) -> Option<MergeSession>
         files.push(build_file(&repo, folder, &conflict, &path, max_bytes));
     }
     files.sort_by(|left, right| left.path().cmp(right.path()));
+    if operation.is_none() && files.is_empty() {
+        return None;
+    }
     Some(MergeSession { operation, files })
 }
 
@@ -1109,5 +1150,57 @@ mod tests {
                 (None, Some(3)),
             ]
         );
+    }
+
+    /// A conflicting stash apply leaves the repository state Clean with an
+    /// unmerged index. That is still a conflict session: the resolver follows
+    /// the index, not git's stopped-operation marker.
+    #[test]
+    fn a_clean_state_stash_conflict_still_opens_a_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "base"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nstashed\n").unwrap();
+        run(&["stash", "push", "-q", "-m", "conflict"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nlocal\n").unwrap();
+        run(&["commit", "-qam", "local"]);
+        assert!(
+            session(dir.path()).is_none(),
+            "a clean repository is not a conflict session"
+        );
+
+        let applied = std::process::Command::new("git")
+            .args(["stash", "apply"])
+            .current_dir(dir.path())
+            .status()
+            .expect("apply stash");
+        assert!(!applied.success(), "the fixture must conflict");
+
+        assert_eq!(
+            operation(dir.path()),
+            None,
+            "stash apply leaves no stopped operation"
+        );
+        let session = session(dir.path()).expect("the unmerged index is a session");
+        assert_eq!(session.operation, None);
+        assert_eq!(session.files.len(), 1);
+        assert!(
+            matches!(&session.files[0], MergeFile::Text(file) if file.path == "a.txt"),
+            "{:?}",
+            session.files
+        );
+        assert_eq!(session.unresolved(), 1);
     }
 }

@@ -48,7 +48,7 @@ fn scratch_service(name: &str) -> std::sync::Arc<warp_station_core::settings::Se
 /// One conflicted file in the shape the core reader returns for a plain merge.
 fn session() -> MergeSession {
     MergeSession {
-        operation: MergeOperation::Merge,
+        operation: Some(MergeOperation::Merge),
         files: vec![MergeFile::Text(TextMerge {
             path: "a.txt".into(),
             ours: vec!["main".into()],
@@ -83,7 +83,7 @@ fn session() -> MergeSession {
 /// ancestor column has something to show, so the page offers its toggle.
 fn diff3_session() -> MergeSession {
     MergeSession {
-        operation: MergeOperation::Merge,
+        operation: Some(MergeOperation::Merge),
         files: vec![MergeFile::Text(TextMerge {
             path: "a.txt".into(),
             ours: vec!["main".into()],
@@ -345,7 +345,7 @@ fn a_staged_operation_keeps_its_complete_and_abort_verbs(cx: &mut TestAppContext
             .insert(folder.clone(), MergeOperation::Merge);
         store.selected_repo = Some(folder.clone());
         store.merge = Some(MergeSession {
-            operation: MergeOperation::Merge,
+            operation: Some(MergeOperation::Merge),
             files: Vec::new(),
         });
         store.merge_loaded_for = Some(folder);
@@ -437,7 +437,7 @@ fn complete_waits_for_every_path_to_be_staged(cx: &mut TestAppContext) {
             UiEvent::MergeLoaded {
                 folder: "/tmp/merge-probe-complete-gate".into(),
                 session: Some(MergeSession {
-                    operation: MergeOperation::Merge,
+                    operation: Some(MergeOperation::Merge),
                     files: Vec::new(),
                 }),
             },
@@ -572,7 +572,7 @@ fn a_whole_file_conflict_offers_both_sides(cx: &mut TestAppContext) {
             .insert(folder.clone(), MergeOperation::Merge);
         store.selected_repo = Some(folder.clone());
         store.merge = Some(MergeSession {
-            operation: MergeOperation::Merge,
+            operation: Some(MergeOperation::Merge),
             files: vec![MergeFile::WholeFile(WholeFileConflict {
                 path: "logo.png".into(),
                 reason: WholeFileReason::Binary,

@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.151"
+version = "0.1.154"
 dependencies = [
  "anyhow",
  "async-channel",

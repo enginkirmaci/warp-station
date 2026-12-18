@@ -524,14 +524,22 @@ pub enum GitAction {
 struct GitRun {
     ok: bool,
     error: Option<String>,
+    /// Unmerged paths the run left in the index, when it stopped on conflicts.
+    conflicts: Vec<String>,
     commit_hash: Option<String>,
 }
 
 impl GitRun {
-    fn plain(ok: bool, error: Option<String>, commit_hash: Option<String>) -> Self {
+    fn plain(
+        ok: bool,
+        error: Option<String>,
+        conflicts: Vec<String>,
+        commit_hash: Option<String>,
+    ) -> Self {
         Self {
             ok,
             error,
+            conflicts,
             commit_hash,
         }
     }
@@ -735,7 +743,12 @@ pub enum UiEvent {
     GitDone {
         folder: String,
         label: &'static str,
+        /// Whether the action succeeded; a failure always also carries `error`.
+        ok: bool,
         error: Option<String>,
+        /// Unmerged paths the action left in the index (a conflicting stash
+        /// apply or pop, for example).
+        conflicts: Vec<String>,
         /// A commit's short hash on success.
         commit_hash: Option<String>,
         /// The action's branch/commit target, for toast texts.
@@ -1990,7 +2003,9 @@ async fn repo_action_loop(
                 let _ = evt_tx.send_blocking(UiEvent::GitDone {
                     folder: folder.to_string_lossy().to_string(),
                     label: "undo discard",
+                    ok,
                     error: (!ok).then(|| "could not restore the discarded changes".to_string()),
+                    conflicts: Vec::new(),
                     commit_hash: None,
                     detail: None,
                 });
@@ -3223,10 +3238,7 @@ async fn operation_verb(
     action: MergeActionKind,
 ) -> warp_station_core::git::cli::GitOutcome {
     let Some(operation) = warp_station_core::git::merge::operation(folder) else {
-        return warp_station_core::git::cli::GitOutcome {
-            ok: false,
-            error: Some("no operation is stopped".into()),
-        };
+        return warp_station_core::git::cli::GitOutcome::failed("no operation is stopped");
     };
     match action {
         MergeActionKind::Continue => {
@@ -3237,10 +3249,7 @@ async fn operation_verb(
         }
         // the per-path verbs never reach here: their caller matches them first
         MergeActionKind::Stage | MergeActionKind::TakeOurs | MergeActionKind::TakeTheirs => {
-            warp_station_core::git::cli::GitOutcome {
-                ok: false,
-                error: Some("not a whole-operation verb".into()),
-            }
+            warp_station_core::git::cli::GitOutcome::failed("not a whole-operation verb")
         }
     }
 }
@@ -3290,7 +3299,9 @@ async fn settle_git_action(
     let _ = evt_tx.send_blocking(UiEvent::GitDone {
         folder: folder.to_string_lossy().to_string(),
         label: action.label(),
+        ok: run.ok,
         error: if run.ok { None } else { run.error },
+        conflicts: run.conflicts,
         commit_hash: run.commit_hash,
         detail,
     });
@@ -3304,15 +3315,15 @@ async fn settle_git_action(
 }
 
 async fn run_git_action(folder: &Path, action: &GitAction) -> GitRun {
-    let (ok, error, commit_hash) = plain_git_action(folder, action).await;
-    GitRun::plain(ok, error, commit_hash)
+    let (ok, error, conflicts, commit_hash) = plain_git_action(folder, action).await;
+    GitRun::plain(ok, error, conflicts, commit_hash)
 }
 
 /// Every mutation behind the generic toast.
 async fn plain_git_action(
     folder: &Path,
     action: &GitAction,
-) -> (bool, Option<String>, Option<String>) {
+) -> (bool, Option<String>, Vec<String>, Option<String>) {
     use warp_station_core::git::cli;
     match action {
         GitAction::StageAll => cli::stage_all(folder).await.into_outcome(),
@@ -3321,30 +3332,39 @@ async fn plain_git_action(
         GitAction::Unstage(path) => cli::unstage(folder, path).await.into_outcome(),
         GitAction::StagePaths(paths) => cli::stage_paths(folder, paths).await.into_outcome(),
         GitAction::UnstagePaths(paths) => cli::unstage_paths(folder, paths).await.into_outcome(),
-        GitAction::DiscardStaged(paths) => {
-            (cli::discard_paths(folder, paths, true).await, None, None)
-        }
-        GitAction::DiscardUnstaged(paths) => {
-            (cli::discard_paths(folder, paths, false).await, None, None)
-        }
+        GitAction::DiscardStaged(paths) => (
+            cli::discard_paths(folder, paths, true).await,
+            None,
+            Vec::new(),
+            None,
+        ),
+        GitAction::DiscardUnstaged(paths) => (
+            cli::discard_paths(folder, paths, false).await,
+            None,
+            Vec::new(),
+            None,
+        ),
         GitAction::DiscardFile { path, is_staged } => (
             cli::discard_file(folder, path, *is_staged).await,
             None,
+            Vec::new(),
             None,
         ),
         GitAction::Commit(message) => match cli::commit(folder, message).await {
-            Some(hash) => (true, None, Some(hash)),
+            Some(hash) => (true, None, Vec::new(), Some(hash)),
             None => (
                 false,
                 Some("nothing staged, or git rejected it".into()),
+                Vec::new(),
                 None,
             ),
         },
         GitAction::Amend(message) => match cli::amend_commit(folder, message).await {
-            Some(hash) => (true, None, Some(hash)),
+            Some(hash) => (true, None, Vec::new(), Some(hash)),
             None => (
                 false,
                 Some("nothing to amend, or git rejected it".into()),
+                Vec::new(),
                 None,
             ),
         },
@@ -3354,19 +3374,17 @@ async fn plain_git_action(
             match cli::commit(folder, message).await {
                 Some(hash) => {
                     let pushed = cli::push(folder).await;
-                    (pushed.ok, pushed.error, Some(hash))
+                    (pushed.ok, pushed.error, pushed.conflicts, Some(hash))
                 }
                 None => (
                     false,
                     Some("nothing staged, or git rejected it".into()),
+                    Vec::new(),
                     None,
                 ),
             }
         }
-        GitAction::UndoCommit => {
-            let outcome = cli::undo_last_commit(folder).await;
-            (outcome.ok, outcome.error, None)
-        }
+        GitAction::UndoCommit => cli::undo_last_commit(folder).await.into_outcome(),
         GitAction::StashPush {
             message,
             include_untracked,
@@ -3377,83 +3395,58 @@ async fn plain_git_action(
             } else {
                 cli::StashScope::All
             };
-            let outcome = cli::stash_push_scoped(folder, message, scope, *include_untracked).await;
-            (outcome.ok, outcome.error, None)
+            cli::stash_push_scoped(folder, message, scope, *include_untracked)
+                .await
+                .into_outcome()
         }
-        GitAction::StashPop { hash, .. } => {
-            let outcome = cli::stash_pop(folder, hash).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::StashApply { hash, .. } => {
-            let outcome = cli::stash_apply(folder, hash).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::StashDrop { hash, .. } => {
-            let outcome = cli::stash_drop(folder, hash).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::Checkout(branch) => {
-            let outcome = cli::checkout(folder, branch).await;
-            (outcome.ok, outcome.error, None)
-        }
+        GitAction::StashPop { hash, .. } => cli::stash_pop(folder, hash).await.into_outcome(),
+        GitAction::StashApply { hash, .. } => cli::stash_apply(folder, hash).await.into_outcome(),
+        GitAction::StashDrop { hash, .. } => cli::stash_drop(folder, hash).await.into_outcome(),
+        GitAction::Checkout(branch) => cli::checkout(folder, branch).await.into_outcome(),
         GitAction::CreateBranch {
             name,
             start,
             checkout,
         } => {
             let result = cli::create_branch(folder, name, start.as_deref(), *checkout).await;
-            (result.success, result.error, None)
+            (result.success, result.error, Vec::new(), None)
         }
         GitAction::DeleteBranch(name) => {
             let result = cli::delete_branch(folder, name).await;
-            (result.success, result.error, None)
+            (result.success, result.error, Vec::new(), None)
         }
-        GitAction::Merge(branch) => {
-            let outcome = cli::merge_branch(folder, branch).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::Fetch => {
-            let outcome = cli::fetch(folder).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::Pull => {
-            let outcome = cli::pull(folder).await;
-            (outcome.ok, outcome.error, None)
-        }
-        GitAction::Push => {
-            let outcome = cli::push(folder).await;
-            (outcome.ok, outcome.error, None)
-        }
+        GitAction::Merge(branch) => cli::merge_branch(folder, branch).await.into_outcome(),
+        GitAction::Fetch => cli::fetch(folder).await.into_outcome(),
+        GitAction::Pull => cli::pull(folder).await.into_outcome(),
+        GitAction::Push => cli::push(folder).await.into_outcome(),
         GitAction::Publish { branch } => {
             let result = cli::publish_branch(folder, branch).await;
-            (result.success, result.error, None)
+            (result.success, result.error, Vec::new(), None)
         }
         GitAction::Sync => {
             // pull then push; a failed pull skips the push, first error wins
             let pulled = cli::pull(folder).await;
             if !pulled.ok {
-                (false, pulled.error, None)
+                (false, pulled.error, pulled.conflicts, None)
             } else {
                 let pushed = cli::push(folder).await;
-                (pushed.ok, pushed.error, None)
+                (pushed.ok, pushed.error, pushed.conflicts, None)
             }
         }
-        GitAction::Revert(hash) => {
-            let outcome = cli::revert_commit(folder, hash).await;
-            (outcome.ok, outcome.error, None)
-        }
+        GitAction::Revert(hash) => cli::revert_commit(folder, hash).await.into_outcome(),
     }
 }
 
 trait OutcomeExt {
-    fn into_outcome(self) -> (bool, Option<String>, Option<String>);
+    fn into_outcome(self) -> (bool, Option<String>, Vec<String>, Option<String>);
 }
 impl OutcomeExt for warp_station_core::git::cli::GitOutcome {
-    fn into_outcome(self) -> (bool, Option<String>, Option<String>) {
+    fn into_outcome(self) -> (bool, Option<String>, Vec<String>, Option<String>) {
         (
             self.ok,
             self.error
                 .or_else(|| (!self.ok).then(|| "git rejected it".into())),
+            self.conflicts,
             None,
         )
     }
@@ -3488,6 +3481,7 @@ fn status_probe_from(
             branch_on_remote: p.branch_on_remote,
             github_web_url: p.github_web_url,
             merge: p.merge,
+            conflicts: p.conflicts,
         })
         .unwrap_or_else(|| StatusProbe {
             folder_path: folder.to_string_lossy().to_string(),
@@ -3532,6 +3526,59 @@ async fn probe_pass(folders: Vec<PathBuf>) -> Vec<(StatusProbe, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conflicting stash apply reaches the store as a failure carrying the
+    /// unmerged paths, so the app can open the resolver instead of toasting a
+    /// clean apply.
+    #[tokio::test]
+    async fn a_conflicting_stash_apply_reaches_the_store_with_its_conflict_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "base"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nstashed\n").unwrap();
+        let pushed = plain_git_action(
+            dir.path(),
+            &GitAction::StashPush {
+                message: "conflicting".into(),
+                include_untracked: false,
+                staged_only: false,
+            },
+        )
+        .await;
+        assert!(pushed.0, "the stash was pushed: {pushed:?}");
+        std::fs::write(dir.path().join("a.txt"), "one\nlocal\n").unwrap();
+        run(&["commit", "-qam", "local"]);
+
+        let entries = warp_station_core::git::read::stash_entries(dir.path());
+        let (ok, error, conflicts, _) = plain_git_action(
+            dir.path(),
+            &GitAction::StashApply {
+                hash: entries[0].hash.clone(),
+                reference: entries[0].reference.clone(),
+            },
+        )
+        .await;
+        assert!(!ok, "the conflict is not a clean apply");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("CONFLICT") && error.contains("a.txt")),
+            "{error:?}"
+        );
+        assert_eq!(conflicts, vec!["a.txt".to_string()]);
+    }
 
     /// A mutation stales the reads of its own repo only: dropping another
     /// repo's read would leave the rail waiting for an answer that never comes.

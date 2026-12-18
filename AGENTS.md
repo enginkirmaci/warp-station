@@ -58,12 +58,15 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   sheet, pull request Files/Commits, Azure Files, New PR Files) lets a push
   past the bottom or top edge, after a short rest at that edge, fill a bar
   that names the next or previous changed file in rail order. The bar is a
-  loading bar: the wheel fills it, a pause or a turn back empties it, and the
-  first/last file has no gate in the direction with no neighbour. `n`/`p` on
-  the focused diff body take the same step without scrolling. The kit reports
-  the wrapped body's scroll range (`DiffScrollHandles::wrapped_scroll`); the
-  rest before arming is what keeps a trackpad flick's momentum from turning
-  over.
+  loading bar: the wheel fills it, a turn back empties it, and the first/last
+  file has no gate in the direction with no neighbour. `n`/`p` on the focused
+  diff body take the same step without scrolling. The kit reports the wrapped
+  body's scroll range (`DiffScrollHandles::wrapped_scroll`); the rest before
+  arming is what keeps a trackpad flick's momentum from turning over.
+- **Changes list keys.** `Space` on a file row stages or unstages it and moves
+  the cursor, and the diff, to the next visible file row; on a folder row it
+  stages or unstages the subtree and steps past it to the next file. At the
+  end of the list the cursor follows the toggled row to its new section.
 - **Folder groups.** `repos.group_repos_by_root` groups each repo under the
   folder `repos.group_root_depth` levels above it; scan roots only decide
   membership. A repo outside every root lands in "Other".

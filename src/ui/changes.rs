@@ -3622,10 +3622,6 @@ impl ChangesView {
                 });
             }
             diff_controls::GateStep::Filling(..) => {
-                let generation = self.diff_gate.borrow().generation();
-                diff_controls::arm_gate_pause(cx, move |this: &mut Self| {
-                    this.diff_gate.borrow_mut().expire(generation)
-                });
                 cx.notify();
             }
             diff_controls::GateStep::Completed(direction) => {
@@ -4713,16 +4709,43 @@ impl ChangesView {
         }
     }
 
+    /// The next visible file row after the toggled row. A folder's own
+    /// subtree moves with it, so a folder toggle steps past that subtree and
+    /// lands on the first file outside it.
+    fn next_file_after_toggle(
+        &self,
+        rows: &[CursorRow],
+        ix: usize,
+        folder: bool,
+    ) -> Option<(usize, RowKey)> {
+        let depth = rows.get(ix)?.depth;
+        let mut from = ix + 1;
+        if folder {
+            while rows.get(from).is_some_and(|row| row.depth > depth) {
+                from += 1;
+            }
+        }
+        rows[from..]
+            .iter()
+            .find(|row| !row.key.folder)
+            .map(|row| (row.item_ix, row.key.clone()))
+    }
+
     /// `Space` on a file row stages or unstages it; on a folder row it does
-    /// the whole subtree, which is what the folder's own button does. The
-    /// cursor stays put: the snapshot moves the row to the other section and
-    /// [`Self::reconcile_cursor`] follows it there.
+    /// the whole subtree, which is what the folder's own button does. It
+    /// then steps to the next visible file row and shows that file, so a
+    /// pass through the list toggles each file without pressing Down in
+    /// between. The toggled row moves to the other section while the
+    /// snapshot leaves the cursor on the next file; at the end of the list
+    /// the cursor keeps following the toggled row through
+    /// [`Self::reconcile_cursor`].
     fn toggle_cursor_file_staging(&mut self, cx: &mut Context<Self>) -> bool {
         let rows = self.cursor_rows(cx);
         let Some(ix) = self.cursor_row_index(&rows) else {
             return false;
         };
         let row = rows[ix].key.clone();
+        let next = self.next_file_after_toggle(&rows, ix, row.folder);
         if row.folder {
             let paths = self.folder_paths(&row.path, row.staged);
             if paths.is_empty() {
@@ -4734,14 +4757,19 @@ impl ChangesView {
                 GitAction::StagePaths(paths)
             };
             self.store.update(cx, |s, cx| s.run_git(action, cx));
-            return true;
-        }
-        let action = if row.staged {
-            GitAction::Unstage(row.path.clone())
         } else {
-            GitAction::Stage(row.path.clone())
-        };
-        self.store.update(cx, |s, cx| s.run_git(action, cx));
+            let action = if row.staged {
+                GitAction::Unstage(row.path.clone())
+            } else {
+                GitAction::Stage(row.path.clone())
+            };
+            self.store.update(cx, |s, cx| s.run_git(action, cx));
+        }
+        if let Some((item_ix, next)) = next {
+            self.select_file(&next.path, next.staged, cx);
+            self.file_scroll
+                .scroll_to_item(item_ix, ScrollStrategy::Nearest);
+        }
         true
     }
 

@@ -368,6 +368,10 @@ fn palette_command_enabled(action: PaletteAction, store: &Store) -> bool {
         .selected_repo
         .as_ref()
         .is_some_and(|folder| store.merge_ops.contains_key(folder));
+    let conflicted = store
+        .selected_repo
+        .as_ref()
+        .is_some_and(|folder| store.resolver_present(folder));
     // a tab row offers a move, so the tab it names must be one this repository
     // has and is not the one already on screen
     if let Some(tab) = palette_action_tab(action) {
@@ -403,7 +407,8 @@ fn palette_command_enabled(action: PaletteAction, store: &Store) -> bool {
                 && !store.git_busy()
         }
         PaletteAction::GitStash => true,
-        PaletteAction::OpenMergeEditor | PaletteAction::CompleteMerge => merged,
+        PaletteAction::OpenMergeEditor => conflicted,
+        PaletteAction::CompleteMerge => merged,
         PaletteAction::ToggleFavorite | PaletteAction::ToggleArchived => true,
         PaletteAction::ClearFilters => {
             !store.tag_filters.is_empty()
@@ -1881,6 +1886,11 @@ impl MainWindow {
                     crate::notices::NoticeAction::UndoDiscard { .. } => {
                         ("toast-undo", format!("toast-undo-{id}"), "Undo")
                     }
+                    crate::notices::NoticeAction::OpenConflicts { .. } => (
+                        "toast-conflicts",
+                        format!("toast-conflicts-{id}"),
+                        "Open conflicts",
+                    ),
                 };
                 card = card.child(
                     div()

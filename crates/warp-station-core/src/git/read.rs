@@ -93,6 +93,10 @@ pub struct Probe {
     /// The merge-shaped operation the repository is stopped in, if any: the
     /// Merge rail item and page read this without loading a full session.
     pub merge: Option<MergeOperation>,
+    /// Whether the index still has unmerged paths, whatever the operation
+    /// state: a conflicting stash apply leaves state Clean with an unmerged
+    /// index, and the Conflicts rail must still see it without loading files.
+    pub conflicts: bool,
 }
 
 pub fn probe(folder: &Path) -> Option<Probe> {
@@ -109,6 +113,9 @@ pub fn probe(folder: &Path) -> Option<Probe> {
 /// combined workspace read does not scan the same repository twice.
 fn probe_from_statuses(repo: &Repository, statuses: &git2::Statuses<'_>) -> Option<Probe> {
     let modified = statuses.len() as u32;
+    let conflicts = statuses
+        .iter()
+        .any(|entry| entry.status().contains(git2::Status::CONFLICTED));
 
     let head = repo.find_reference("HEAD").ok()?;
     // git2 returns Ok(None) for a direct (detached) HEAD; `is_err()`
@@ -176,6 +183,7 @@ fn probe_from_statuses(repo: &Repository, statuses: &git2::Statuses<'_>) -> Opti
         // staged the operation is still stopped and only Continue or
         // Abort ends it, so the Merge page has to stay reachable
         merge: MergeOperation::of_state(repo.state()),
+        conflicts,
     })
 }
 

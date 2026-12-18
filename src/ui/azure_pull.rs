@@ -437,10 +437,6 @@ impl AzurePullView {
                 });
             }
             diff_controls::GateStep::Filling(..) => {
-                let generation = self.diff_gate.borrow().generation();
-                diff_controls::arm_gate_pause(cx, move |this: &mut Self| {
-                    this.diff_gate.borrow_mut().expire(generation)
-                });
                 cx.notify();
             }
             diff_controls::GateStep::Completed(direction) => {

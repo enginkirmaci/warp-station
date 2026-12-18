@@ -33,11 +33,41 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct GitOutcome {
     pub ok: bool,
-    /// git's actionable stderr line on failure (fatal:/error:/CONFLICT/rejected).
+    /// git's actionable line on failure (fatal:/error:/CONFLICT/rejected),
+    /// read from stderr and stdout. Always `Some` when `ok` is false.
     pub error: Option<String>,
+    /// Unmerged paths this run left in the index, sorted and unique. A
+    /// conflicting stash apply or pop fills this even though git has no
+    /// stopped-operation state to report.
+    pub conflicts: Vec<String>,
 }
 
 impl GitOutcome {
+    pub fn success() -> Self {
+        Self {
+            ok: true,
+            error: None,
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// A failed run always carries a non-empty reason; the invariant is what
+    /// keeps the store from mistaking a failure for success.
+    pub fn failed(error: impl Into<String>) -> Self {
+        let error = error.into();
+        debug_assert!(!error.trim().is_empty(), "a failure must say why");
+        Self {
+            ok: false,
+            error: Some(error),
+            conflicts: Vec::new(),
+        }
+    }
+
+    fn with_conflicts(mut self, conflicts: Vec<String>) -> Self {
+        self.conflicts = conflicts;
+        self
+    }
+
     fn from(result: &process::ProcessRunResult) -> Self {
         if result.timed_out || result.cancelled {
             // keep the distinct stop reason and any actionable line the
@@ -47,24 +77,21 @@ impl GitOutcome {
             } else {
                 "timed out"
             };
-            let detail = summarize_sync_error(&result.stderr);
-            Self {
-                ok: false,
-                error: Some(match detail {
-                    Some(line) => format!("{reason}: {line}"),
-                    None => reason.to_string(),
-                }),
-            }
+            let detail = summarize_output(&result.stdout, &result.stderr);
+            Self::failed(match detail {
+                Some(line) => format!("{reason}: {line}"),
+                None => reason.to_string(),
+            })
         } else if result.succeeded() || result.truncated {
-            Self {
-                ok: true,
-                error: None,
-            }
+            Self::success()
         } else {
-            Self {
-                ok: false,
-                error: summarize_sync_error(&result.stderr),
-            }
+            let error = summarize_output(&result.stdout, &result.stderr).unwrap_or_else(|| {
+                match result.exit_code {
+                    Some(code) => format!("git exited with code {code}"),
+                    None => "git did not run".to_string(),
+                }
+            });
+            Self::failed(error)
         }
     }
 
@@ -78,7 +105,7 @@ impl GitOutcome {
 }
 
 /// One git invocation: never prompts (GIT_TERMINAL_PROMPT=0), returns stdout on
-/// success or the summarized stderr on failure.
+/// success or the summarized output on failure.
 async fn run_git(
     working_dir: &Path,
     args: &[String],
@@ -112,8 +139,11 @@ async fn run_git_with_env(
     })
     .await?;
     if !result.succeeded() && !result.truncated {
-        let stderr = result.stderr.trim();
-        let head: String = stderr.chars().take(500).collect();
+        // some failures (a stash conflict, for one) write their only
+        // actionable line to stdout; log what the outcome will report
+        let detail = summarize_output(&result.stdout, &result.stderr)
+            .unwrap_or_else(|| result.stderr.trim().to_string());
+        let head: String = detail.chars().take(500).collect();
         let ending = if result.timed_out {
             "timed out".to_string()
         } else if result.cancelled {
@@ -134,7 +164,26 @@ async fn run_git_with_env(
 /// fatal/error/conflict/rejection line, falling back to the last non-empty one
 /// (transfer chatter like "From origin" would otherwise fill the message).
 pub fn summarize_sync_error(stderr: &str) -> Option<String> {
-    let lines: Vec<&str> = stderr.split('\n').collect();
+    let (actionable, fallback) = scan_stream(stderr);
+    actionable.or(fallback)
+}
+
+/// Summarizes a failed run from both streams: git writes some diagnostics
+/// (`CONFLICT`, for one) to stdout, so stderr alone can be empty for a real
+/// failure. The first actionable line wins, stderr before stdout; with none,
+/// the last non-empty stderr line or else the last stdout line is kept.
+fn summarize_output(stdout: &str, stderr: &str) -> Option<String> {
+    let (actionable, fallback) = scan_stream(stderr);
+    if actionable.is_some() {
+        return actionable;
+    }
+    let (actionable, stdout_fallback) = scan_stream(stdout);
+    actionable.or(fallback).or(stdout_fallback)
+}
+
+/// One stream's actionable line, if any, plus its last non-empty line.
+fn scan_stream(text: &str) -> (Option<String>, Option<String>) {
+    let lines: Vec<&str> = text.split('\n').collect();
     let mut fallback = None;
     for (index, raw) in lines.iter().enumerate() {
         let line = raw.trim();
@@ -159,13 +208,13 @@ pub fn summarize_sync_error(stderr: &str) -> Option<String> {
                     message.push('\n');
                     message.push_str(next);
                 }
-                return Some(message);
+                return (Some(message), fallback);
             }
-            return Some(line.to_string());
+            return (Some(line.to_string()), fallback);
         }
         fallback = Some(line.to_string());
     }
-    fallback
+    (None, fallback)
 }
 
 /// Check out a branch, tag or commit. A remote-tracking pick (`origin/main`)
@@ -210,10 +259,7 @@ async fn checkout_ref(folder: &Path, target: &str) -> GitOutcome {
 async fn run_checkout(folder: &Path, args: &[String]) -> GitOutcome {
     match run_git(folder, args, LOCAL_WRITE_TIMEOUT, None).await {
         Ok(r) => GitOutcome::from(&r),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -384,10 +430,7 @@ fn merge_outcome(result: &process::ProcessRunResult, folder: &Path) -> GitOutcom
         return GitOutcome::from(result);
     }
     if result.succeeded() || result.truncated || merge_stopped(folder) {
-        GitOutcome {
-            ok: true,
-            error: None,
-        }
+        GitOutcome::success()
     } else {
         GitOutcome::from(result)
     }
@@ -401,10 +444,7 @@ pub async fn merge_branch(folder: &Path, branch: &str) -> GitOutcome {
     let args = ["merge".into(), "--no-edit".into(), branch.into()];
     match run_git(folder, &args, LOCAL_WRITE_TIMEOUT, None).await {
         Ok(result) => merge_outcome(&result, folder),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -427,14 +467,11 @@ pub async fn continue_operation(folder: &Path, operation: MergeOperation) -> Git
     // backstop for a stale draw rather than the usual path
     let left = unmerged_count(folder);
     if left > 0 {
-        return GitOutcome {
-            ok: false,
-            error: Some(format!(
-                "{left} path{} still unmerged — stage {them} first",
-                if left == 1 { "" } else { "s" },
-                them = if left == 1 { "it" } else { "them" },
-            )),
-        };
+        return GitOutcome::failed(format!(
+            "{left} path{} still unmerged — stage {them} first",
+            if left == 1 { "" } else { "s" },
+            them = if left == 1 { "it" } else { "them" },
+        ));
     }
     let args: Vec<String> = operation
         .continue_args()
@@ -451,10 +488,7 @@ pub async fn continue_operation(folder: &Path, operation: MergeOperation) -> Git
     .await
     {
         Ok(result) => merge_outcome(&result, folder),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -472,10 +506,7 @@ pub async fn abort_operation(folder: &Path, operation: MergeOperation) -> GitOut
 async fn sync(folder: &Path, args: &[String]) -> GitOutcome {
     match run_git(folder, args, SYNC_TIMEOUT, None).await {
         Ok(r) => GitOutcome::from(&r),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -489,10 +520,7 @@ pub async fn stage(folder: &Path, path: &str) -> GitOutcome {
     .await;
     match result {
         Ok(r) => GitOutcome::from(&r),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -597,11 +625,19 @@ pub async fn unstage_paths(folder: &Path, paths: &[String]) -> GitOutcome {
 
 async fn simple(folder: &Path, args: &[String], timeout: Duration) -> GitOutcome {
     match run_git(folder, args, timeout, None).await {
-        Ok(r) => GitOutcome::from(&r),
-        Err(err) => GitOutcome {
-            ok: false,
-            error: Some(err.to_string()),
-        },
+        Ok(r) => {
+            let mut outcome = GitOutcome::from(&r);
+            if !outcome.ok {
+                // git's exit line does not name every conflict shape; the
+                // unmerged index does, and it is what the resolver reads.
+                let conflicts = crate::git::merge::unmerged_paths(folder);
+                if !conflicts.is_empty() {
+                    outcome = outcome.with_conflicts(conflicts);
+                }
+            }
+            outcome
+        }
+        Err(err) => GitOutcome::failed(err.to_string()),
     }
 }
 
@@ -823,10 +859,7 @@ pub async fn stash_push_scoped(
     }
     let outcome = simple(folder, &args, LOCAL_WRITE_TIMEOUT).await;
     if outcome.ok && stash_head(folder) == before {
-        return GitOutcome {
-            ok: false,
-            error: Some("no local changes to stash".into()),
-        };
+        return GitOutcome::failed("no local changes to stash");
     }
     outcome
 }
@@ -841,10 +874,7 @@ fn stash_head(folder: &Path) -> Option<String> {
 
 /// The failure for an OID the live reflog no longer carries.
 fn stash_missing() -> GitOutcome {
-    GitOutcome {
-        ok: false,
-        error: Some("the stash is no longer on the list".into()),
-    }
+    GitOutcome::failed("the stash is no longer on the list")
 }
 
 /// `git stash apply <ref>`: apply the entry and keep it. A conflict leaves the
@@ -1326,6 +1356,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A conflicting apply is a failure with a readable conflict line and the
+    /// unmerged path, not a silent success: git writes CONFLICT to stdout and
+    /// leaves stderr empty (with rerere off), while the entry stays listed.
+    #[tokio::test]
+    async fn a_conflicting_stash_apply_reports_the_conflict_and_keeps_the_entry() {
+        let dir = repo("stash-apply-conflict");
+        std::fs::write(dir.join("a.txt"), "one\nstashed\n").unwrap();
+        assert!(stash_push(&dir, "conflicting", false).await.ok);
+
+        std::fs::write(dir.join("a.txt"), "one\nlocal\n").unwrap();
+        run(&dir, &["commit", "-am", "local"]);
+
+        let entries = read::stash_entries(&dir);
+        let applied = stash_apply(&dir, &entries[0].hash).await;
+        assert!(!applied.ok, "the conflict is not a clean apply");
+        assert!(
+            applied
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("CONFLICT") && error.contains("a.txt")),
+            "stderr was empty; stdout carries the conflict line: {:?}",
+            applied.error
+        );
+        assert_eq!(applied.conflicts, vec!["a.txt".to_string()]);
+        assert_eq!(
+            read::stash_entries(&dir).len(),
+            1,
+            "a conflicted apply keeps the entry"
+        );
+        assert_eq!(
+            crate::git::merge::unmerged_paths(&dir),
+            vec!["a.txt".to_string()],
+            "the index carries the conflict for the resolver"
+        );
+        let probe = read::probe(&dir).expect("probe");
+        assert_eq!(probe.merge, None, "stash apply stops no operation");
+        assert!(
+            probe.conflicts,
+            "the probe reports the unmerged index without a stopped operation"
+        );
+        // staging the resolved path ends the conflict session
+        run(&dir, &["add", "a.txt"]);
+        let probe = read::probe(&dir).expect("probe");
+        assert!(!probe.conflicts);
+        assert!(crate::git::merge::session(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pop follows the same rule: a conflict keeps the entry and reports the
+    /// unmerged paths instead of dropping the stash.
+    #[tokio::test]
+    async fn a_conflicting_stash_pop_reports_the_conflict_and_keeps_the_entry() {
+        let dir = repo("stash-pop-conflict");
+        std::fs::write(dir.join("a.txt"), "one\nstashed\n").unwrap();
+        assert!(stash_push(&dir, "conflicting", false).await.ok);
+
+        std::fs::write(dir.join("a.txt"), "one\nlocal\n").unwrap();
+        run(&dir, &["commit", "-am", "local"]);
+
+        let entries = read::stash_entries(&dir);
+        let popped = stash_pop(&dir, &entries[0].hash).await;
+        assert!(!popped.ok, "the conflict is not a clean pop");
+        assert!(
+            popped
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("CONFLICT") && error.contains("a.txt")),
+            "{:?}",
+            popped.error
+        );
+        assert_eq!(popped.conflicts, vec!["a.txt".to_string()]);
+        assert_eq!(
+            read::stash_entries(&dir).len(),
+            1,
+            "a conflicted pop keeps the entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An untracked file in the way fails before git touches the index: there
+    /// is no conflict session to open, only an honest error and an intact stash.
+    #[tokio::test]
+    async fn a_stash_blocked_by_an_existing_untracked_file_has_no_conflict_session() {
+        let dir = repo("stash-untracked-collision");
+        std::fs::write(dir.join("new.txt"), "stashed\n").unwrap();
+        assert!(stash_push(&dir, "with untracked", true).await.ok);
+
+        std::fs::write(dir.join("new.txt"), "local\n").unwrap();
+        let entries = read::stash_entries(&dir);
+        let applied = stash_apply(&dir, &entries[0].hash).await;
+        assert!(!applied.ok, "the collision is not a clean apply");
+        assert!(
+            applied
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("untracked")),
+            "the refusal says what git refused: {:?}",
+            applied.error
+        );
+        assert!(
+            applied.conflicts.is_empty(),
+            "an untracked collision leaves no unmerged index: {:?}",
+            applied.conflicts
+        );
+        assert!(
+            crate::git::merge::session(&dir).is_none(),
+            "no conflict session exists for a refusal that never touched the index"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "local\n",
+            "the existing file is untouched"
+        );
+        assert_eq!(read::stash_entries(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Untracked files join the stash only with `-u`. A push that created no
     /// entry must fail instead of reporting success; a missing id must not
     /// silently target another entry.
@@ -1568,6 +1715,48 @@ mod tests {
                 .error
                 .as_deref(),
             Some("cancelled")
+        );
+    }
+
+    /// git writes stash-apply conflicts to stdout and can leave stderr empty
+    /// (or holding only rerere's note). A failed run must read both streams
+    /// and never pair ok:false with error:None.
+    #[test]
+    fn a_failed_run_reads_the_conflict_line_from_stdout() {
+        let result = process::ProcessRunResult {
+            exit_code: Some(1),
+            stdout:
+                "Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nOn branch main\n"
+                    .into(),
+            stderr: "Recorded preimage for 'a.txt'\n".into(),
+            timed_out: false,
+            cancelled: false,
+            truncated: false,
+            incomplete: false,
+        };
+        let outcome = GitOutcome::from(&result);
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("CONFLICT (content): Merge conflict in a.txt"),
+            "the actionable stdout line beats the rerere note"
+        );
+
+        let bare = process::ProcessRunResult {
+            exit_code: Some(2),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: false,
+            truncated: false,
+            incomplete: false,
+        };
+        let outcome = GitOutcome::from(&bare);
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("git exited with code 2"),
+            "a silent failure still says why it failed"
         );
     }
 

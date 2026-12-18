@@ -1,8 +1,10 @@
 //! The diff scroll gate: pushing past the bottom of a diff, after the wheel
 //! has rested at the edge, fills a loading bar and turns over to the next
-//! changed file in rail order. The bar names the target, a pause cancels a
-//! partly filled bar, `n`/`p` take the same step from the focused body, and
-//! the first/last file has no gate in the direction that has no neighbour.
+//! changed file in rail order. The bar names the target, a pause leaves a
+//! partly filled bar in place, `n`/`p` take the same step from the focused
+//! body, and the first/last file has no gate in the direction that has no
+//! neighbour. Space in the Changes file list stages or unstages the cursor
+//! row and moves to the next file.
 
 use gpui::prelude::*;
 use gpui::{
@@ -242,7 +244,7 @@ fn continued_scroll_after_a_rest_turns_to_the_next_file(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::gpui::test]
-fn a_pause_cancels_a_partly_filled_bar(cx: &mut TestAppContext) {
+fn a_pause_keeps_the_partly_filled_bar(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
     let (net_tx, net_rx) = async_channel::unbounded();
@@ -270,20 +272,26 @@ fn a_pause_cancels_a_partly_filled_bar(cx: &mut TestAppContext) {
     wheel(cx, at, -80.);
     assert!(gate_up(cx), "the bar is up before the pause");
 
-    // A pause longer than the cancel window empties the bar without moving.
+    // A pause leaves the partial fill alone: nothing moves while the wheel is
+    // still, and the next push continues from where the bar stopped.
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
     draw(cx);
-    assert!(!gate_up(cx), "a pause cancels the partly filled bar");
+    assert!(gate_up(cx), "a pause keeps the partly filled bar");
+    assert_eq!(gate_label(cx), "Next file: b.rs");
     assert!(
         take_change_patch_request(cx, &net_rx).is_none(),
-        "the cancelled push moves to no file"
+        "a pause moves to no file"
     );
 
-    // Still at the end and still armed: the next push fills again from zero.
-    wheel(cx, at, -80.);
-    assert!(gate_up(cx), "the next push after the pause starts again");
+    wheel(cx, at, -100.);
+    assert!(!gate_up(cx), "the push after the pause completes the fill");
+    assert_eq!(
+        take_change_patch_request(cx, &net_rx),
+        Some(("b.rs".into(), false)),
+        "the resumed push turns over to the next file"
+    );
 }
 
 #[gpui_kit::gpui::test]
@@ -869,4 +877,108 @@ fn pull_request_commit_files_gate_and_keys_walk_the_commit(cx: &mut TestAppConte
         cx.debug_bounds("pull-commit-diff-src/b.rs").is_some(),
         "n walks the commit forward again"
     );
+}
+
+#[gpui_kit::gpui::test]
+fn space_stages_a_file_and_moves_to_the_next_file(cx: &mut TestAppContext) {
+    use warp_station::net::GitAction;
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, scratch_service());
+        store.replace_repos(vec![entry()]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        let files = vec![
+            changed_file("a.rs"),
+            changed_file("b.rs"),
+            changed_file("c.rs"),
+        ];
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: files.clone(),
+            staged_files: Vec::new(),
+            unstaged_files: files,
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        store
+    });
+    let view_store = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(cx);
+    let row = cx
+        .debug_bounds("u-a.rs")
+        .expect("the first file row draws")
+        .center();
+    cx.simulate_click(row, Modifiers::default());
+    draw(cx);
+    assert_eq!(head_path(cx), "a.rs");
+    while net_rx.try_recv().is_ok() {}
+
+    cx.simulate_keystrokes("space");
+    draw(cx);
+    let mut staged = Vec::new();
+    let mut patch_request = None;
+    while let Ok(command) = net_rx.try_recv() {
+        match command {
+            NetCommand::Git {
+                action: GitAction::Stage(path),
+                ..
+            } => staged.push(path),
+            NetCommand::GetChangePatch { path, staged, .. } => {
+                patch_request = Some((path, staged));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(staged, ["a.rs"], "Space stages the cursor file");
+    assert_eq!(head_path(cx), "b.rs", "Space moves to the next file");
+    assert_eq!(
+        patch_request,
+        Some(("b.rs".into(), false)),
+        "the next file's patch loads"
+    );
+
+    // The snapshot the action produces moves a.rs to staged; the cursor and
+    // the diff stay on the next file.
+    let staged_a = changed_file("a.rs");
+    let unstaged = vec![changed_file("b.rs"), changed_file("c.rs")];
+    view_store.update(cx, |store, cx| {
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: vec![staged_a.clone(), unstaged[0].clone(), unstaged[1].clone()],
+            staged_files: vec![staged_a],
+            unstaged_files: unstaged,
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(
+        head_path(cx),
+        "b.rs",
+        "the selection stays on the next file after the snapshot"
+    );
+    while net_rx.try_recv().is_ok() {}
+
+    cx.simulate_keystrokes("space");
+    draw(cx);
+    let mut staged = Vec::new();
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Git {
+            action: GitAction::Stage(path),
+            ..
+        } = command
+        {
+            staged.push(path);
+        }
+    }
+    assert_eq!(
+        staged,
+        ["b.rs"],
+        "the cursor is on the next file for the next Space"
+    );
+    assert_eq!(head_path(cx), "c.rs", "the second Space moves on to c.rs");
 }
