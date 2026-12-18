@@ -77,11 +77,11 @@ fn view(store: &Store, folder: &str, repo: &RepoEntry) -> WebView {
             at_head: read::head_contains(&repo.folder_path, &path),
             path,
         });
-    let (history_commit, history_file) = if tab == WebTab::History {
-        (
-            store.web_history_commit.clone(),
-            store.web_history_file.clone(),
-        )
+    let (history_commit, history_file) = if tab == WebTab::History
+        && let Some(commit) = store.web_history_commit.clone()
+        && commit_on_remote(store, repo, &commit)
+    {
+        (Some(commit), store.web_history_file.clone())
     } else {
         (None, None)
     };
@@ -105,12 +105,32 @@ fn view(store: &Store, folder: &str, repo: &RepoEntry) -> WebView {
     }
 }
 
+/// Whether a commit has a page on the host. The History pass's unpushed set
+/// already drives the row arrows, so the link agrees with what the list marks;
+/// when that pass has not answered, ask git directly.
+fn commit_on_remote(store: &Store, repo: &RepoEntry, hash: &str) -> bool {
+    match store.unpushed.as_ref() {
+        Some(unpushed) => !unpushed.contains(hash),
+        None => read::commit_pushed(&repo.folder_path, hash),
+    }
+}
+
 /// The checked-out revision. A branch only counts when the status pass says
-/// its remote counterpart exists; detached HEAD uses the local commit OID.
+/// its remote counterpart exists; detached HEAD uses the local commit OID only
+/// when the remote knows that commit. A local-only commit has no web page, so
+/// the caller falls back to the branch history (or the repo root) instead of
+/// building a URL that 404s.
 fn checkout_for(repo: &RepoEntry, selected: bool) -> Checkout {
     match repo.git_branch_name.as_deref() {
         Some("(detached)") if selected => match read::head_oid(&repo.folder_path) {
-            Some(oid) => Checkout::Detached(oid.to_string()),
+            Some(oid) => {
+                let sha = oid.to_string();
+                if read::commit_pushed(&repo.folder_path, &sha) {
+                    Checkout::Detached(sha)
+                } else {
+                    Checkout::Unknown
+                }
+            }
             None => Checkout::Unknown,
         },
         Some(name) if repo.git_branch_published && !name.is_empty() => {

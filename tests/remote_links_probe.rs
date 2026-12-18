@@ -131,6 +131,20 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 /// A real commit, so HEAD's tree can answer whether a changed path exists.
 fn committed_repo(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -331,4 +345,69 @@ fn the_header_copy_follows_an_open_pull_request(cx: &mut TestAppContext) {
         Some("https://github.com/o/alpha/pull/7"),
         "an open pull request copies its own page"
     );
+}
+
+#[gpui::test]
+fn a_history_commit_that_is_not_on_the_remote_falls_back(cx: &mut TestAppContext) {
+    let dir = committed_repo("unpushed-history");
+    let first = git_stdout(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("src/lib.rs"), "fn main() { let _ = 1; }\n").expect("edit");
+    git(&dir, &["add", "src/lib.rs"]);
+    git(&dir, &["commit", "--quiet", "-m", "second"]);
+    let second = git_stdout(&dir, &["rev-parse", "HEAD"]);
+    // The remote branch still stands on the first commit: the second is local
+    // only, exactly what the History list marks with its up arrow.
+    git(&dir, &["update-ref", "refs/remotes/origin/main", &first]);
+
+    let mut alpha = entry("alpha", &dir);
+    alpha.github_web_url = Some("https://github.com/o/alpha".into());
+    let (store, _net_rx) = scratch_store(cx, "unpushed-history", vec![alpha]);
+    let cx = open_window(&store, cx);
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        store.update_settings(|settings| settings.repos.enable_github = true);
+        store.set_history(vec![GitCommitInfo {
+            hash: second.clone(),
+            subject: "Second".into(),
+            author: Some("Probe".into()),
+            date: chrono::Local::now(),
+        }]);
+        store.detail_tab = WorkspaceTab::History;
+        cx.notify();
+    });
+    draw(cx);
+    let row: &'static str = Box::leak(format!("commit-{}", &second[..7]).into_boxed_str());
+    click(cx, row);
+    click(cx, "detail-copy-github");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("https://github.com/o/alpha/commits/main"),
+        "an unpushed commit has no remote page, so History falls back to the branch's commits"
+    );
+
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        store.commit_details = Some(std::sync::Arc::new(GitCommitDetails {
+            hash: second.clone(),
+            files: vec![changed_file("src/lib.rs", "M")],
+            body: None,
+            stats_truncated: false,
+        }));
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "detail-copy-github");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("https://github.com/o/alpha/commits/main"),
+        "a file on an unpushed commit falls back the same way"
+    );
+
+    // Once the remote branch reaches the commit, the link follows it.
+    git(&dir, &["update-ref", "refs/remotes/origin/main", &second]);
+    click(cx, "detail-copy-github");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some(format!("https://github.com/o/alpha/blob/{second}/src/lib.rs").as_str()),
+        "a pushed commit copies its blob page at that commit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
