@@ -529,9 +529,9 @@ fn palette_object_commands(store: &Store, needle: &str) -> Vec<PaletteCommand> {
             RepoVerb::Refresh,
             RepoVerb::CopyFolderPath,
         ];
-        if let Some(url) = overview::repo_web_url(store, repo) {
-            verbs.push(RepoVerb::CopyGitHubUrl(url.clone()));
-            verbs.push(RepoVerb::OpenGitHub(url));
+        if overview::repo_web_url(store, repo).is_some() {
+            verbs.push(RepoVerb::CopyGitHubUrl);
+            verbs.push(RepoVerb::OpenGitHub);
         }
         for verb in verbs {
             let spec = verb.spec();

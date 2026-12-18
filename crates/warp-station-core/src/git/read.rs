@@ -1313,6 +1313,21 @@ pub fn is_tracked(folder: &Path, path: &str) -> bool {
         .is_some_and(|set| !set.is_empty())
 }
 
+/// Whether HEAD's tree contains `path`. A changed path that is untracked,
+/// newly staged, renamed or deleted is not there, so a web blob link would
+/// 404; callers fall back to the branch tree instead.
+pub fn head_contains(folder: &Path, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    with_repo(folder, |repo| {
+        let tree = head_tree(repo)?;
+        tree.get_path(Path::new(path)).ok().map(|_| ())
+    })
+    .flatten()
+    .is_some()
+}
+
 // ---- shaping helpers --------------------------------------------------------
 
 fn with_repo<T>(folder: &Path, action: impl FnOnce(&Repository) -> Option<T>) -> Option<Option<T>> {
@@ -1996,6 +2011,20 @@ mod untracked_patch_tests {
         assert!(patch.contains("+line one"), "patch was: {patch}");
         assert!(patch.contains("+line two"), "patch was: {patch}");
         assert!(!patch.contains("-base"), "patch was: {patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_contains_knows_committed_and_untracked_paths() {
+        let dir = scratch_repo("head-contains");
+        assert!(head_contains(&dir, "base.txt"));
+        assert!(!head_contains(&dir, "new.txt"));
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        assert!(
+            !head_contains(&dir, "new.txt"),
+            "an untracked file is not in HEAD's tree"
+        );
+        assert!(!head_contains(&dir, ""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -27,6 +27,7 @@ pub mod repos_list;
 pub mod resize;
 pub mod settings;
 pub mod summary;
+pub mod web_links;
 pub mod window;
 pub mod windows_tools;
 pub mod worktrees;

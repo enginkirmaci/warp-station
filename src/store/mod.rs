@@ -475,6 +475,14 @@ pub struct Store {
     flow_cache_path: Option<std::path::PathBuf>,
     /// The tab open in the detail pane.
     pub detail_tab: WorkspaceTab,
+    /// The Changes view's selected file path, reported on its last draw for
+    /// the context-aware repo links. The view owns the selection; this is the
+    /// copy the click-time resolver reads.
+    pub(crate) web_changes_file: Option<String>,
+    /// The History view's drilled-in commit and the file selected on its
+    /// rail, reported the same way.
+    pub(crate) web_history_commit: Option<String>,
+    pub(crate) web_history_file: Option<String>,
     /// Repositories opened in a tab of their own, in strip order.
     pub repo_tabs: Vec<RepoTab>,
     /// Tabs from the last run whose repos haven't landed yet. The first full
@@ -766,6 +774,9 @@ impl Store {
                 .ok()
                 .and_then(|tab| WorkspaceTab::parse(&tab))
                 .unwrap_or_default(),
+            web_changes_file: None,
+            web_history_commit: None,
+            web_history_file: None,
             repo_tabs: Vec::new(),
             pending_tabs: Vec::new(),
             pending_views: std::collections::HashMap::new(),
@@ -982,6 +993,20 @@ impl Store {
     pub fn set_changes(&mut self, snapshot: Option<warp_station_core::model::GitChangeSnapshot>) {
         self.changes = snapshot;
         self.changes_generation += 1;
+    }
+
+    /// Records what the Changes and History views are showing so the
+    /// repo-level web links resolve against the same selection at click time.
+    /// The views own these selections; this copy changes no view state.
+    pub fn set_web_selection(
+        &mut self,
+        changes_file: Option<String>,
+        history_commit: Option<String>,
+        history_file: Option<String>,
+    ) {
+        self.web_changes_file = changes_file;
+        self.web_history_commit = history_commit;
+        self.web_history_file = history_file;
     }
 
     pub fn history(&self) -> &[warp_station_core::model::GitCommitInfo] {
@@ -7639,6 +7664,9 @@ impl Store {
         self.panel_refresh = None;
         self.set_changes(None);
         self.changes_loaded_for = None;
+        self.web_changes_file = None;
+        self.web_history_commit = None;
+        self.web_history_file = None;
         self.branches.clear();
         self.recent_commits.clear();
         self.set_history(Vec::new());

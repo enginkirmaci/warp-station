@@ -33,6 +33,7 @@ pub mod tags;
 pub mod terminal;
 pub mod warp;
 pub mod warp_notes;
+pub mod web;
 pub mod worktree;
 
 /// Unit tests that mutate the process-global HOME (or read it) share this

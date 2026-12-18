@@ -209,13 +209,10 @@ pub fn render(
             enable_azure,
         ))
         .children(overview::remote_links(
-            enable_github
-                .then(|| overview::repo_web_url(store, repo))
-                .flatten(),
-            enable_azure
-                .then(|| overview::repo_azure_url(store, repo))
-                .flatten(),
+            enable_github && overview::repo_web_url(store, repo).is_some(),
+            enable_azure && overview::repo_azure_url(store, repo).is_some(),
             entities,
+            &folder,
         ));
 
     let head = div()

@@ -1372,20 +1372,20 @@ impl ReposPage {
             folder,
             ReposPage::close_page_menu,
         ));
-        if let Some(url) = github_url {
+        if github_url.is_some() {
             let page = cx.entity();
             card = card.child(crate::ui::overview::verb_row(
-                crate::ui::overview::RepoVerb::OpenGitHub(url),
+                crate::ui::overview::RepoVerb::OpenGitHub,
                 &self.store,
                 &page,
                 folder,
                 ReposPage::close_page_menu,
             ));
         }
-        if let Some(url) = azure_url {
+        if azure_url.is_some() {
             let page = cx.entity();
             card = card.child(crate::ui::overview::verb_row(
-                crate::ui::overview::RepoVerb::OpenAzure(url),
+                crate::ui::overview::RepoVerb::OpenAzure,
                 &self.store,
                 &page,
                 folder,

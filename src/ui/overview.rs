@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use warp_station_core::rel_time;
 use warp_station_core::repo_store::RepoEntry;
-use warp_station_core::terminal;
+use warp_station_core::web::RemoteHost;
 use warpui_kit_core::actions::ActionSpec;
 use warpui_kit_core::{motion, shell};
 
@@ -498,9 +498,10 @@ fn menu_panel(id: &'static str) -> gpui::Stateful<gpui::Div> {
 pub(crate) enum RepoVerb {
     Refresh,
     CopyFolderPath,
-    CopyGitHubUrl(String),
-    OpenGitHub(String),
-    OpenAzure(String),
+    CopyGitHubUrl,
+    CopyAzureUrl,
+    OpenGitHub,
+    OpenAzure,
     Favorite(bool),
     Archive(bool),
     OpenInTab,
@@ -513,9 +514,10 @@ impl RepoVerb {
         match self {
             Self::Refresh => "insp-menu-refresh",
             Self::CopyFolderPath => "insp-menu-copy-path",
-            Self::CopyGitHubUrl(_) => "insp-menu-copy-url",
-            Self::OpenGitHub(_) => "insp-menu-github",
-            Self::OpenAzure(_) => "insp-menu-azure",
+            Self::CopyGitHubUrl => "insp-menu-copy-url",
+            Self::CopyAzureUrl => "insp-menu-copy-azure-url",
+            Self::OpenGitHub => "insp-menu-github",
+            Self::OpenAzure => "insp-menu-azure",
             Self::Favorite(_) => "insp-menu-favorite",
             Self::Archive(_) => "insp-menu-archive",
             Self::OpenInTab => "repo-menu-open-tab",
@@ -527,9 +529,10 @@ impl RepoVerb {
         match self {
             Self::Refresh => "Refresh repository",
             Self::CopyFolderPath => "Copy folder path",
-            Self::CopyGitHubUrl(_) => "Copy GitHub URL",
-            Self::OpenGitHub(_) => "Open on GitHub",
-            Self::OpenAzure(_) => "Open on Azure DevOps",
+            Self::CopyGitHubUrl => "Copy GitHub URL",
+            Self::CopyAzureUrl => "Copy Azure DevOps URL",
+            Self::OpenGitHub => "Open on GitHub",
+            Self::OpenAzure => "Open on Azure DevOps",
             Self::Favorite(true) => "Remove from favorites",
             Self::Favorite(false) => "Add to favorites",
             Self::Archive(true) => "Restore",
@@ -542,8 +545,10 @@ impl RepoVerb {
     pub(crate) fn icon(&self) -> &'static str {
         match self {
             Self::Refresh => "icons/icon-refresh.svg",
-            Self::CopyFolderPath | Self::CopyGitHubUrl(_) => "icons/icon-copy.svg",
-            Self::OpenGitHub(_) | Self::OpenAzure(_) => "icons/icon-open-in-new.svg",
+            Self::CopyFolderPath | Self::CopyGitHubUrl | Self::CopyAzureUrl => {
+                "icons/icon-copy.svg"
+            }
+            Self::OpenGitHub | Self::OpenAzure => "icons/icon-open-in-new.svg",
             Self::Favorite(_) => "icons/icon-star.svg",
             Self::Archive(_) => "icons/icon-package.svg",
             Self::OpenInTab => "icons/icon-tab-plus.svg",
@@ -561,9 +566,10 @@ impl RepoVerb {
             Self::OpenChanges => Some("Alt C"),
             Self::Refresh
             | Self::CopyFolderPath
-            | Self::CopyGitHubUrl(_)
-            | Self::OpenGitHub(_)
-            | Self::OpenAzure(_) => None,
+            | Self::CopyGitHubUrl
+            | Self::CopyAzureUrl
+            | Self::OpenGitHub
+            | Self::OpenAzure => None,
         }
     }
 
@@ -584,18 +590,17 @@ impl RepoVerb {
             Self::CopyFolderPath => {
                 copy_with_toast(folder.to_string(), "Folder path copied", entities, cx)
             }
-            Self::CopyGitHubUrl(url) => {
-                copy_with_toast(url.clone(), "GitHub URL copied", entities, cx)
+            Self::CopyGitHubUrl => {
+                crate::ui::web_links::copy(entities, folder, RemoteHost::GitHub, cx)
             }
-            Self::OpenGitHub(url) => {
-                if let Err(err) = terminal::open_url(url) {
-                    entities.update(cx, |s, _| s.notify_error(err));
-                }
+            Self::CopyAzureUrl => {
+                crate::ui::web_links::copy(entities, folder, RemoteHost::AzureDevOps, cx)
             }
-            Self::OpenAzure(url) => {
-                if let Err(err) = terminal::open_url(url) {
-                    entities.update(cx, |s, _| s.notify_error(err));
-                }
+            Self::OpenGitHub => {
+                crate::ui::web_links::open(entities, folder, RemoteHost::GitHub, cx)
+            }
+            Self::OpenAzure => {
+                crate::ui::web_links::open(entities, folder, RemoteHost::AzureDevOps, cx)
             }
             Self::Favorite(_) => entities.update(cx, |s, cx| s.toggle_favorite(folder, cx)),
             Self::Archive(_) => entities.update(cx, |s, cx| s.toggle_repo_archived(folder, cx)),
@@ -660,52 +665,111 @@ pub(crate) fn repo_azure_url(store: &Store, repo: &RepoEntry) -> Option<String> 
     ))
 }
 
-fn remote_link(
-    id: &'static str,
-    label: &'static str,
-    url: String,
-    entities: &Entity<Store>,
-) -> AnyElement {
-    let target = entities.clone();
+/// One host's link group: the open verb, a hairline and the copy icon. The
+/// copy icon and hairline sit in the layout at all times and appear only while
+/// the group is hovered; the group's hover area covers them, so moving the
+/// pointer from the label to the icon never hides it. Every state keeps the
+/// row from shifting.
+fn remote_link(host: RemoteHost, entities: &Entity<Store>, folder: &str) -> AnyElement {
+    let (open_id, copy_id, label, copy_label, group) = match host {
+        RemoteHost::GitHub => (
+            "detail-open-github",
+            "detail-copy-github",
+            "Open on GitHub",
+            "Copy GitHub link",
+            "detail-github-link",
+        ),
+        RemoteHost::AzureDevOps => (
+            "detail-open-azure",
+            "detail-copy-azure",
+            "Open on Azure DevOps",
+            "Copy Azure DevOps link",
+            "detail-azure-link",
+        ),
+    };
+    let open_target = entities.clone();
+    let open_folder = folder.to_string();
+    let copy_target = entities.clone();
+    let copy_folder = folder.to_string();
     div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .tooltip(crate::ui::tooltip_text(label))
-        .cursor_pointer()
-        .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(5.))
-        .h(px(26.))
-        .px(px(8.))
-        .rounded(px(6.))
-        .text_size(px(theme::font_meta()))
-        .text_color(theme::text_muted())
-        .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
-        .on_click(move |_, _, cx| {
-            if let Err(err) = terminal::open_url(&url) {
-                target.update(cx, |s, _| s.notify_error(err));
-            }
-        })
-        .child(icon(
-            "icons/icon-open-in-new.svg",
-            px(theme::icon_tiny()),
-            theme::text_muted(),
-        ))
-        .child(label)
+        .gap(px(2.))
+        .group(group)
+        .child(
+            div()
+                .id(open_id)
+                .debug_selector(move || open_id.into())
+                .a11y_button(label)
+                .tooltip(crate::ui::tooltip_text(label))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
+                .on_click(move |_, _, cx| {
+                    crate::ui::web_links::open(&open_target, &open_folder, host, cx);
+                })
+                .child(icon(
+                    "icons/icon-open-in-new.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(1.))
+                .h(px(12.))
+                .bg(theme::hairline())
+                .opacity(0.)
+                .group_hover(group, |d| d.opacity(1.)),
+        )
+        .child(
+            div()
+                .id(copy_id)
+                .debug_selector(move || copy_id.into())
+                .a11y_button(copy_label)
+                .tooltip(crate::ui::tooltip_text(copy_label))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .size(px(24.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.)
+                .group_hover(group, |d| d.opacity(1.))
+                .hover(|d| d.bg(theme::raised()))
+                .on_click(move |_, _, cx| {
+                    crate::ui::web_links::copy(&copy_target, &copy_folder, host, cx);
+                })
+                .child(icon(
+                    "icons/icon-copy.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                )),
+        )
         .into_any_element()
 }
 
 /// The enabled remote links at the right end of the detail head's summary
 /// line. GitHub needs the integration on and the repo's web URL; Azure DevOps
-/// needs its integration on and an Azure remote.
+/// needs its integration on and an Azure remote. The URLs passed here only
+/// decide whether a host has a link; the click resolves the page itself.
 pub(crate) fn remote_links(
-    github_url: Option<String>,
-    azure_url: Option<String>,
+    github: bool,
+    azure: bool,
     entities: &Entity<Store>,
+    folder: &str,
 ) -> Option<AnyElement> {
-    if github_url.is_none() && azure_url.is_none() {
+    if !github && !azure {
         return None;
     }
     let mut row = div()
@@ -714,21 +778,11 @@ pub(crate) fn remote_links(
         .flex_wrap()
         .gap(px(4.))
         .ml_auto();
-    if let Some(url) = github_url {
-        row = row.child(remote_link(
-            "detail-open-github",
-            "Open on GitHub",
-            url,
-            entities,
-        ));
+    if github {
+        row = row.child(remote_link(RemoteHost::GitHub, entities, folder));
     }
-    if let Some(url) = azure_url {
-        row = row.child(remote_link(
-            "detail-open-azure",
-            "Open on Azure DevOps",
-            url,
-            entities,
-        ));
+    if azure {
+        row = row.child(remote_link(RemoteHost::AzureDevOps, entities, folder));
     }
     Some(row.into_any_element())
 }
@@ -751,8 +805,8 @@ pub(crate) fn popup_menu(
             settings.repos.enable_azure_devops,
         )
     });
-    let github_url = enable_github.then(|| repo_web_url(store, repo)).flatten();
-    let azure_url = enable_azure.then(|| repo_azure_url(store, repo)).flatten();
+    let github = enable_github && repo_web_url(store, repo).is_some();
+    let azure = enable_azure && repo_azure_url(store, repo).is_some();
     let mut menu = menu_panel("insp-repo-menu");
 
     menu = menu.child(verb_row(
@@ -764,25 +818,32 @@ pub(crate) fn popup_menu(
     ));
     // a GitHub snapshot names the page once `gh` answers; the scanned entry's
     // own URL fills the gap a repo without `gh` would otherwise fall into
-    if let Some(url) = github_url {
+    if github {
         menu = menu.child(verb_row(
-            RepoVerb::CopyGitHubUrl(url.clone()),
+            RepoVerb::CopyGitHubUrl,
             entities,
             page,
             folder,
             ReposPage::close_repo_menu,
         ));
         menu = menu.child(verb_row(
-            RepoVerb::OpenGitHub(url),
+            RepoVerb::OpenGitHub,
             entities,
             page,
             folder,
             ReposPage::close_repo_menu,
         ));
     }
-    if let Some(url) = azure_url {
+    if azure {
         menu = menu.child(verb_row(
-            RepoVerb::OpenAzure(url),
+            RepoVerb::CopyAzureUrl,
+            entities,
+            page,
+            folder,
+            ReposPage::close_repo_menu,
+        ));
+        menu = menu.child(verb_row(
+            RepoVerb::OpenAzure,
             entities,
             page,
             folder,

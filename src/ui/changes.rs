@@ -637,6 +637,10 @@ pub struct ChangesView {
     history_open: bool,
     /// Hash of the drilled-in commit (None = the list view).
     drilled_commit: Option<String>,
+    /// Whether the drilled commit was chosen by the user rather than the
+    /// newest commit standing in for the History list. The repo-level web
+    /// links keep pointing at the branch's history until a commit is picked.
+    history_explicit: bool,
     /// The commit an embedded detail last asked for, so a repaint while the
     /// answer is in flight does not ask again.
     standalone_detail_requested: Option<String>,
@@ -1003,6 +1007,7 @@ impl ChangesView {
             commit_message,
             history_open: false,
             drilled_commit: None,
+            history_explicit: false,
             standalone_detail_requested: None,
             detail_armed: None,
             detail_patches: std::collections::HashMap::new(),
@@ -1101,6 +1106,7 @@ impl ChangesView {
         self.history_return_focus = false;
         self.history_open = false;
         self.drilled_commit = None;
+        self.history_explicit = false;
         self.standalone_detail_requested = None;
         self.commit_menu = None;
         self.file_menu = None;
@@ -2235,6 +2241,7 @@ impl ChangesView {
         self.history_open = true;
         self.diff_expanded = false;
         self.drilled_commit = None;
+        self.history_explicit = false;
         self.standalone_detail_requested = None;
         self.commit_file = 0;
         self.reset_commit_rail();
@@ -2256,6 +2263,17 @@ impl ChangesView {
 
     /// Drills into one commit's detail.
     pub fn drill_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
+        self.set_drilled_commit(hash, true, cx);
+    }
+
+    /// The newest commit stands in for the History list until the user picks
+    /// a commit; it is shown but not treated as the user's selection.
+    fn auto_drill_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
+        self.set_drilled_commit(hash, false, cx);
+    }
+
+    fn set_drilled_commit(&mut self, hash: &str, explicit: bool, cx: &mut Context<Self>) {
+        self.history_explicit = explicit;
         self.drilled_commit = Some(hash.to_string());
         self.commit_file = 0;
         // the destructive verbs are armed for one commit; a different commit
@@ -2791,6 +2809,45 @@ impl ChangesView {
         }
     }
 
+    /// Reports the selection this view is showing to the store, so the
+    /// repo-level web links resolve against the same file and drilled commit
+    /// at click time. The visible list is the source of truth: a retained
+    /// selection that has left the list is not reported.
+    fn sync_web_context(&self, cx: &mut Context<Self>) {
+        let changes_file = self
+            .selected_file
+            .as_ref()
+            .filter(|(path, staged)| {
+                self.groups_cache.as_ref().is_some_and(|(_, files)| {
+                    let side = if *staged {
+                        &files.groups.0
+                    } else {
+                        &files.groups.1
+                    };
+                    side.iter().any(|file| &file.path == path)
+                })
+            })
+            .map(|(path, _)| path.clone());
+        let history_commit = self
+            .history_explicit
+            .then(|| self.drilled_commit.clone())
+            .flatten();
+        let history_file = history_commit.as_ref().and_then(|hash| {
+            let store = self.store.read(cx);
+            let details = store.commit_details.as_ref()?;
+            if !details.hash.starts_with(&hash[..hash.len().min(7)]) {
+                return None;
+            }
+            details
+                .files
+                .get(self.commit_file)
+                .map(|file| file.path.clone())
+        });
+        self.store.update(cx, |store, _| {
+            store.set_web_selection(changes_file, history_commit, history_file);
+        });
+    }
+
     /// Keeps a live row selected: the first file stands in until the user picks
     /// another, and again when the selected one leaves the lists.
     fn ensure_file_selected(&mut self, groups: &GroupedFiles, cx: &mut Context<Self>) {
@@ -2863,6 +2920,7 @@ impl Render for ChangesView {
             } else {
                 self.history_open = false;
                 self.drilled_commit = None;
+                self.history_explicit = false;
                 self.standalone_detail_requested = None;
                 self.commit_menu = None;
                 // an armed verb belonged to the commit that is leaving the pane
@@ -2979,6 +3037,7 @@ impl Render for ChangesView {
         // working-tree groups; the History return below must happen after this
         // so its rail still selects/loads the file it shows
         self.ensure_commit_file_selected(cx);
+        self.sync_web_context(cx);
         if self.history_open {
             if !self.diff_expanded {
                 self.pane_nav.register(&self.history_focus);
@@ -3041,6 +3100,7 @@ impl Render for ChangesView {
         };
         let groups = &file_groups.groups;
         self.ensure_file_selected(groups, cx);
+        self.sync_web_context(cx);
         // A clean tree is not a file table with nothing in it: it is one
         // statement, so it takes the body and the commit box steps aside
         // until there is something to commit (the design's empty state). A
