@@ -5691,7 +5691,7 @@ impl ChangesView {
         if self.drilled_commit.is_none()
             && let Some(first) = self.history_rows.first().map(|row| row.hash.clone())
         {
-            self.drill_commit(&first, cx);
+            self.auto_drill_commit(&first, cx);
         }
         let detail = match self.drilled_commit.clone() {
             Some(hash) => {
