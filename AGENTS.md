@@ -56,9 +56,13 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   ones and never removing existing tags. The tag prompt carries the repository
   name and path plus the app's current tag vocabulary, which the model reuses
   before inventing new names. Settings' **Tag all repositories** (same switch
-  and warp-agent gate) proposes derived + AI tags for every repository in an
-  approval table; **Apply tags** replaces every repository's non-marker tags
-  with the proposal (keeping `favorites`/`archived`) and **Cancel** leaves
+  and warp-agent gate) sends every repository in **one** batch prompt: short
+  ids, names, folders, README paths (never README contents) and derived/current
+  tags; warp-agent reads the files and answers with one shared vocabulary plus
+  per-repository assignments, filling the approval table in one event. A
+  bad/partial answer is retried once; a row still missing keeps its current
+  tags. **Apply tags** replaces every repository's non-marker tags with the
+  derived + assigned set (keeping `favorites`/`archived`) and **Cancel** leaves
   them as they were. The README content-hash cache in
   `~/.warp/station/cache/ai_tags.json` is regenerable.
 - **Diff scroll gate.** Every diff surface (Changes, History commit, stash

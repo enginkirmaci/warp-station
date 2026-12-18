@@ -194,6 +194,29 @@ Existing tags in the app: {existing_tags}
 README: {readme}
 "#,
     },
+    PromptTemplate {
+        id: "repo-tags-batch",
+        title: "Repository tags (batch)",
+        file_name: "repo-tags-batch.md",
+        placeholders: &["{repos}", "{existing_tags}"],
+        default: r#"You are tagging every repository in a user's list in one pass so they share a consistent tag vocabulary.
+
+RULES:
+- Read each repository's README from the README path shown below; use your file-reading tools. If a row says (no README), tag it from its name, folder, derived tags and current tags only.
+- First choose one shared vocabulary of 10-25 short lowercase tags for the whole list.
+- Then assign 5-8 tags to every repository, preferring tags from that shared vocabulary; add a new tag only when none fits.
+- Each tag has 1-2 words, with hyphens instead of spaces; never use generic words like "code", "project", "software", or "repository"; do not repeat the repo name as a tag.
+- Prefer tags from EXISTING TAGS IN THE APP when they are accurate; reuse their exact spelling.
+- Output ONLY one JSON object with this exact shape (use the ids from the REPOSITORIES block):
+{"vocabulary": ["..."], "repos": {"r01": ["..."], "r02": ["..."]}}
+- No markdown fences, no explanation.
+
+REPOSITORIES (id | name | folder | README path | derived tags | current tags):
+{repos}
+
+EXISTING TAGS IN THE APP: {existing_tags}
+"#,
+    },
 ];
 
 /// The `repo-tags` default before the repository path and the app's tag
@@ -392,6 +415,17 @@ pub fn repo_tags_prompt(
         ));
     }
     prompt + NO_TOOLS_SUFFIX
+}
+
+/// The all-repositories batch prompt: the repository lines carry README
+/// paths (never their content), the agent opens the files itself, and the
+/// answer is one shared vocabulary plus per-repository assignments. Unlike
+/// [repo_tags_prompt] it deliberately leaves the agent's tools available.
+pub fn repo_tags_batch_prompt(repos: &str, existing_tags: &str) -> String {
+    fill_placeholders(
+        &load_template("repo-tags-batch"),
+        &[("{repos}", repos), ("{existing_tags}", existing_tags)],
+    )
 }
 
 /// The README prompt's file tree: a recursive listing capped at
@@ -795,7 +829,8 @@ mod tests {
                 "readme",
                 "daily-summary-all",
                 "pull-request-description",
-                "repo-tags"
+                "repo-tags",
+                "repo-tags-batch"
             ]
         );
         // the registry's files are exactly the ones the builders load
@@ -809,6 +844,9 @@ mod tests {
                 .is_some_and(|p| p.ends_with("pull-request-description.md"))
         );
         assert!(template_path("repo-tags").is_some_and(|p| p.ends_with("repo-tags.md")));
+        assert!(
+            template_path("repo-tags-batch").is_some_and(|p| p.ends_with("repo-tags-batch.md"))
+        );
         assert!(template_path("unknown").is_none());
         let pr = template_by_id("pull-request-description").expect("PR template registered");
         assert_eq!(pr.title, "Pull request description");
@@ -831,6 +869,13 @@ mod tests {
         assert_eq!(
             tags.placeholders,
             ["{repo_name}", "{repo_path}", "{existing_tags}", "{readme}"].as_slice()
+        );
+        let batch = template_by_id("repo-tags-batch").expect("batch repo tags registered");
+        assert_eq!(batch.title, "Repository tags (batch)");
+        assert_eq!(batch.file_name, "repo-tags-batch.md");
+        assert_eq!(
+            batch.placeholders,
+            ["{repos}", "{existing_tags}"].as_slice()
         );
         // every default documents its own placeholders
         for template in PROMPT_TEMPLATES {
@@ -939,6 +984,37 @@ mod tests {
         );
         assert!(prompt.contains("Existing tags in the app: cli"));
         assert!(!is_customized("repo-tags"));
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+
+    #[test]
+    fn repo_tags_batch_builder_gives_paths_and_keeps_tools_available() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps the sibling builder tests from reading this HOME
+        let original = std::env::var("HOME").ok();
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        let lines = "r01 | alpha | /x/alpha | /x/alpha/README.md | rust | old";
+        let prompt = repo_tags_batch_prompt(lines, "cli, rust");
+        assert!(prompt.contains(lines));
+        assert!(prompt.contains("EXISTING TAGS IN THE APP: cli, rust"));
+        assert!(
+            prompt.to_lowercase().contains("read"),
+            "the prompt tells the agent to read the README paths"
+        );
+        assert!(
+            !prompt.contains("do not use any tools"),
+            "the batch run needs the agent's file-reading tools"
+        );
+        assert!(!prompt.ends_with(NO_TOOLS_SUFFIX));
 
         match original {
             Some(home) => unsafe { std::env::set_var("HOME", home) },

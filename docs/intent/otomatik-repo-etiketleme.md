@@ -73,3 +73,15 @@ Elle etiketlemek bakım yükü; filtre ancak etiketler dolu olunca işe yarıyor
   değiştirir, **Cancel** hiçbir şeyi değiştirmez. Tablo AI anahtarı açık ve
   warp-agent kullanılabilirken görünür.
 - Status kartındaki tek repo **Tag with AI** hâlâ eksikleri ekler, silmez.
+
+## Revizyon 3 (2026-12-18)
+
+- **Tag all repositories** artık tüm repolar için **tek çağrı** yapar: prompt'ta
+  kısa id, ad, klasör yolu, README yolu (içerik değil) ve türetilmiş/mevcut
+  etiketler vardır. warp-agent README'leri yollardan kendisi okur; cevap tek
+  JSON'da ortak `vocabulary` + repo başına etiket atamalarıdır. Tablo tek
+  seferde dolar; `shared vocabulary` tablonun üstünde gösterilir.
+- Bozuk/eksik cevap bir kez yeniden denenir; hâlâ eksik satırlar eski
+  etiketini korur ve hata gösterir. Apply/Cancel davranışı değişmedi.
+- Yeni repo ekleme ve Status kartındaki tek repo **Tag with AI** akışı repo
+  başına prompt kullanmaya devam eder.

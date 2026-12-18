@@ -17,6 +17,9 @@ pub const README_MAX_BYTES: usize = 16_000;
 /// Most tags accepted from one AI answer.
 pub const MAX_AI_TAGS: usize = 8;
 
+/// Most entries accepted in a batch answer's shared vocabulary.
+pub const MAX_BATCH_VOCABULARY: usize = 64;
+
 /// Longest normalized tag, in characters.
 const MAX_TAG_CHARS: usize = 32;
 
@@ -26,6 +29,34 @@ const MAX_TAG_CHARS: usize = 32;
 pub struct Readme {
     pub text: String,
     pub hash: String,
+}
+
+/// One repository in the all-repositories batch prompt. The model sees the
+/// short id, the path and the README path (which it opens itself); the store
+/// keeps the id → folder mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchTagRepo {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub readme_path: Option<String>,
+    pub derived_tags: Vec<String>,
+    pub current_tags: Vec<String>,
+}
+
+/// One repository's assignment in the parsed batch answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchRepoAssignment {
+    pub id: String,
+    pub tags: Vec<String>,
+}
+
+/// The parsed answer of the all-repositories batch prompt: the shared
+/// vocabulary and the per-repository assignments, sorted by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchTagAnswer {
+    pub vocabulary: Vec<String>,
+    pub repos: Vec<BatchRepoAssignment>,
 }
 
 /// A root entry, with its lowercased name for case-insensitive matching.
@@ -86,16 +117,22 @@ const README_PRIORITY: &[&str] = &[
     "readme",
 ];
 
-/// Reads the root README, capped at [`README_MAX_BYTES`] on a character
-/// boundary, decoded lossily, and hashed with a stable FNV-1a 64-bit hex.
-pub fn read_readme(folder: &Path) -> Option<Readme> {
+/// The root README path the scan gives the batch prompt, in the same
+/// priority order [read_readme] reads.
+pub fn readme_path(folder: &Path) -> Option<PathBuf> {
     let entries = root_entries(folder);
-    let path = README_PRIORITY.iter().find_map(|wanted| {
+    README_PRIORITY.iter().find_map(|wanted| {
         entries
             .iter()
             .find(|entry| entry.lower == *wanted && entry.path.is_file())
             .map(|entry| entry.path.clone())
-    })?;
+    })
+}
+
+/// Reads the root README, capped at [`README_MAX_BYTES`] on a character
+/// boundary, decoded lossily, and hashed with a stable FNV-1a 64-bit hex.
+pub fn read_readme(folder: &Path) -> Option<Readme> {
+    let path = readme_path(folder)?;
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take((README_MAX_BYTES + 1) as u64)
@@ -366,6 +403,35 @@ pub fn format_tag_vocabulary(tags: &[String]) -> String {
     }
 }
 
+fn joined_tags_or_none(tags: &[String]) -> String {
+    if tags.is_empty() {
+        "(none)".to_string()
+    } else {
+        tags.join(", ")
+    }
+}
+
+/// The `{repos}` block of the all-repositories batch prompt: one line per
+/// repository, `id | name | folder | README path | derived tags | current tags`.
+/// The prompt carries the README path, never its content; the agent reads it.
+pub fn batch_repo_lines(repos: &[BatchTagRepo]) -> String {
+    repos
+        .iter()
+        .map(|repo| {
+            format!(
+                "{} | {} | {} | {} | {} | {}",
+                repo.id,
+                repo.name,
+                repo.folder,
+                repo.readme_path.as_deref().unwrap_or("(no README)"),
+                joined_tags_or_none(&repo.derived_tags),
+                joined_tags_or_none(&repo.current_tags),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The first JSON array of strings anywhere in the answer, if there is one.
 fn first_json_string_array(answer: &str) -> Option<Vec<String>> {
     for (index, ch) in answer.char_indices() {
@@ -379,6 +445,35 @@ fn first_json_string_array(answer: &str) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// The first JSON object anywhere in the answer that carries a `repos` key.
+fn first_json_object_with_repos(answer: &str) -> Option<serde_json::Value> {
+    for (index, ch) in answer.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_str(&answer[index..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(value)) = stream.next()
+            && value.get("repos").is_some()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn string_items(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn strip_numbering(token: &str) -> Option<&str> {
@@ -418,9 +513,13 @@ fn clean_answer_token(raw: &str) -> String {
 }
 
 fn collect_tags(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    collect_tags_limited(raw, MAX_AI_TAGS)
+}
+
+fn collect_tags_limited(raw: impl IntoIterator<Item = String>, limit: usize) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for token in raw {
-        if tags.len() >= MAX_AI_TAGS {
+        if tags.len() >= limit {
             break;
         }
         let Some(tag) = normalize_tag(&token) else {
@@ -435,6 +534,68 @@ fn collect_tags(raw: impl IntoIterator<Item = String>) -> Vec<String> {
         tags.push(tag);
     }
     tags
+}
+
+/// Parses the all-repositories batch answer: the first JSON object carrying a
+/// `repos` key, with a `vocabulary` string array and either
+/// `repos: { id: [tags] }` or `repos: [{ id, tags }]`. Assignments are sorted
+/// by id; tags are normalized, deduplicated, reserved-skipped and capped like
+/// any other AI answer. None means the answer was not usable and the caller
+/// should retry once.
+pub fn parse_batch_tags(answer: &str) -> Option<BatchTagAnswer> {
+    let object = first_json_object_with_repos(answer)?;
+    let vocabulary = object
+        .get("vocabulary")
+        .map(string_items)
+        .map(|raw| collect_tags_limited(raw, MAX_BATCH_VOCABULARY))
+        .unwrap_or_default();
+    let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    match object.get("repos")? {
+        serde_json::Value::Object(map) => {
+            for (id, tags) in map {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                by_id
+                    .entry(id.to_string())
+                    .or_default()
+                    .extend(collect_tags(string_items(tags)));
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for entry in entries {
+                let Some(id) = entry
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let tags = entry.get("tags").map(string_items).unwrap_or_default();
+                by_id
+                    .entry(id.to_string())
+                    .or_default()
+                    .extend(collect_tags(tags));
+            }
+        }
+        _ => return None,
+    }
+    let repos = by_id
+        .into_iter()
+        .map(|(id, tags)| {
+            let mut unique: Vec<String> = Vec::new();
+            for tag in tags {
+                if !unique.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
+                    unique.push(tag);
+                }
+            }
+            unique.truncate(MAX_AI_TAGS);
+            BatchRepoAssignment { id, tags: unique }
+        })
+        .collect();
+    Some(BatchTagAnswer { vocabulary, repos })
 }
 
 /// Parses an AI answer into at most [`MAX_AI_TAGS`] normalized tags. A JSON
@@ -960,5 +1121,97 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a directory").unwrap();
         assert!(save_ai_tag_cache(&blocker.join("ai_tags.json"), &AiTagCache::default()).is_err());
+    }
+
+    #[test]
+    fn readme_path_finds_the_same_file_read_readme_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(readme_path(dir.path()).is_none());
+        let readme = dir.path().join("README.TXT");
+        std::fs::write(&readme, "hello").unwrap();
+        assert_eq!(readme_path(dir.path()), Some(readme));
+    }
+
+    #[test]
+    fn batch_repo_lines_name_paths_and_tags_in_a_stable_format() {
+        let repos = vec![
+            BatchTagRepo {
+                id: "r01".into(),
+                name: "alpha".into(),
+                folder: "/x/alpha".into(),
+                readme_path: Some("/x/alpha/README.md".into()),
+                derived_tags: vec!["rust".into(), "cli".into()],
+                current_tags: vec!["old".into()],
+            },
+            BatchTagRepo {
+                id: "r02".into(),
+                name: "beta".into(),
+                folder: "/x/beta".into(),
+                readme_path: None,
+                derived_tags: Vec::new(),
+                current_tags: Vec::new(),
+            },
+        ];
+        let lines = batch_repo_lines(&repos);
+        assert!(lines.contains("r01 | alpha | /x/alpha | /x/alpha/README.md | rust, cli | old"));
+        assert!(lines.contains("r02 | beta | /x/beta | (no README) | (none) | (none)"));
+    }
+
+    #[test]
+    fn batch_answer_parses_vocabulary_and_repo_assignments() {
+        let answer = "Here is the batch:\n```json\n{\"vocabulary\":[\"Rust\",\"CLI\",\"favorites\",\"Rust\"],\"repos\":{\"r01\":[\"Rust\",\"tray-app\",\"favorites\"],\"r02\":[\"CLI\",\"rust\"]}}\n```\n";
+        let parsed = parse_batch_tags(answer).expect("batch answer");
+        assert_eq!(parsed.vocabulary, vec!["rust", "cli"]);
+        assert_eq!(parsed.repos.len(), 2);
+        let tags_of = |id: &str| {
+            parsed
+                .repos
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.tags.clone())
+        };
+        assert_eq!(
+            tags_of("r01"),
+            Some(vec!["rust".to_string(), "tray-app".to_string()])
+        );
+        assert_eq!(
+            tags_of("r02"),
+            Some(vec!["cli".to_string(), "rust".to_string()])
+        );
+    }
+
+    #[test]
+    fn batch_answer_accepts_an_array_of_repo_assignments() {
+        let answer = r#"{"vocabulary":["rust"],"repos":[{"id":"r01","tags":["rust","cli"]},{"id":"r02","tags":["cli"]}]}"#;
+        let parsed = parse_batch_tags(answer).expect("batch answer");
+        let tags_of = |id: &str| {
+            parsed
+                .repos
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.tags.clone())
+        };
+        assert_eq!(
+            tags_of("r01"),
+            Some(vec!["rust".to_string(), "cli".to_string()])
+        );
+        assert_eq!(tags_of("r02"), Some(vec!["cli".to_string()]));
+    }
+
+    #[test]
+    fn batch_answer_without_a_repos_object_is_unparseable() {
+        assert!(parse_batch_tags("{\"vocabulary\":[\"rust\"]}").is_none());
+        assert!(parse_batch_tags("no json here").is_none());
+        let partial =
+            parse_batch_tags("{\"vocabulary\":[\"rust\"],\"repos\":{\"r01\":[\"rust\"]}}")
+                .expect("partial batch answer");
+        assert_eq!(partial.repos.len(), 1);
+        assert_eq!(
+            partial.repos[0],
+            BatchRepoAssignment {
+                id: "r01".into(),
+                tags: vec!["rust".into()]
+            }
+        );
     }
 }

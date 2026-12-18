@@ -323,13 +323,25 @@ pub enum NetCommand {
     CancelWand {
         id: String,
     },
-    /// The README tag pass: a new repository (cache-backed), one forced run
-    /// the Status card asked for, or a forced bulk proposal for the Settings
-    /// table. Each repository that actually runs answers with
-    /// [UiEvent::RepoTagsDone].
+    /// The README tag pass for a new repository (cache-backed) or one forced
+    /// run the Status card asked for. Each repository that actually runs
+    /// answers with [UiEvent::RepoTagsDone].
     TagRepos {
         folders: Vec<PathBuf>,
         mode: TagMode,
+        /// The tags currently used in the app, so the model reuses the
+        /// vocabulary instead of inventing unrelated names.
+        existing_tags: Vec<String>,
+        choice: ModelChoice,
+        warp_exe: String,
+    },
+    /// The Settings bulk pass: one prompt for all repositories, README paths
+    /// given to warp-agent so it reads them itself, one shared vocabulary and
+    /// per-repository assignments in a single answer. The whole table settles
+    /// with one [UiEvent::TagBatchDone].
+    TagReposBatch {
+        run: u64,
+        repos: Vec<warp_station_core::tags::BatchTagRepo>,
         /// The tags currently used in the app, so the model reuses the
         /// vocabulary instead of inventing unrelated names.
         existing_tags: Vec<String>,
@@ -439,14 +451,13 @@ pub enum TemplateOp {
     Reset,
 }
 
-/// Why a README tag run was started: a newly added repository (cache-backed
-/// merge), the Status card's action (forced merge) or the Settings bulk table
-/// (forced proposals carrying the run id the store matches).
+/// Why a per-repository README tag run was started: a newly added repository
+/// (cache-backed merge) or the Status card's action (forced merge). The
+/// Settings bulk passes run as one batch through [NetCommand::TagReposBatch].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagMode {
     Auto,
     Manual,
-    Bulk(u64),
 }
 
 /// Which generator a wand run is.
@@ -961,6 +972,13 @@ pub enum UiEvent {
         error: Option<String>,
         mode: TagMode,
     },
+    /// One all-repositories batch settled: the shared vocabulary and the
+    /// per-repository assignments, or why no usable answer arrived after the
+    /// single retry.
+    TagBatchDone {
+        run: u64,
+        result: Result<warp_station_core::tags::BatchTagAnswer, String>,
+    },
     ModelsLoaded {
         harness: String,
         catalog: warp_station_core::opencode::ModelCatalog,
@@ -1132,7 +1150,8 @@ impl UiEvent {
             | UiEvent::WandLog { .. }
             | UiEvent::SummaryDone { .. }
             | UiEvent::WandDone { .. }
-            | UiEvent::RepoTagsDone { .. } => UiEventGroup::Wand,
+            | UiEvent::RepoTagsDone { .. }
+            | UiEvent::TagBatchDone { .. } => UiEventGroup::Wand,
             UiEvent::TemplateLoaded { .. }
             | UiEvent::CodeSearchSettled { .. }
             | UiEvent::FocusRequested
@@ -2586,7 +2605,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 let scan_lock = tag_scan_lock.clone();
                 tokio::spawn(async move {
                     let manual = matches!(mode, TagMode::Manual);
-                    let bulk = matches!(mode, TagMode::Bulk(_));
                     let force = !matches!(mode, TagMode::Auto);
                     // a manual Status-card run never waits behind a scan's
                     // batch; two automatic batches run one after the other
@@ -2620,22 +2638,15 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         .ok()
                         .flatten();
                         // no README, nothing for the prompt to read: silently
-                        // skipped by the new-repository pass, but a manual or
-                        // bulk request must still answer (the busy label and
-                        // the approval table wait for every row)
+                        // skipped by the new-repository pass, but a manual
+                        // request must still answer or its busy label never
+                        // clears
                         let Some(readme) = readme else {
                             if manual {
                                 let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
                                     folder: folder_text,
                                     tags: Vec::new(),
                                     error: Some("this repository has no README to read".into()),
-                                    mode,
-                                });
-                            } else if bulk {
-                                let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
-                                    folder: folder_text,
-                                    tags: Vec::new(),
-                                    error: None,
                                     mode,
                                 });
                             }
@@ -2707,6 +2718,141 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                             }
                         }
                     }
+                });
+            }
+            NetCommand::TagReposBatch {
+                run,
+                repos,
+                existing_tags,
+                choice,
+                warp_exe,
+            } => {
+                let evt_tx = evt_tx.clone();
+                let scan_lock = tag_scan_lock.clone();
+                tokio::spawn(async move {
+                    // a bulk proposal is an automatic batch: it serializes
+                    // with the new-repo passes, never with the Status card
+                    let _pass = scan_lock.lock().await;
+                    let expected_ids: Vec<String> =
+                        repos.iter().map(|repo| repo.id.clone()).collect();
+                    // the store hands the folders over; finding each root
+                    // README path is directory I/O, off the UI and async lanes
+                    let repos = match tokio::task::spawn_blocking(move || {
+                        repos
+                            .into_iter()
+                            .map(|mut repo| {
+                                repo.readme_path = warp_station_core::tags::readme_path(
+                                    std::path::Path::new(&repo.folder),
+                                )
+                                .map(|path| path.to_string_lossy().to_string());
+                                repo
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    {
+                        Ok(repos) => repos,
+                        Err(err) => {
+                            let _ = evt_tx.send_blocking(UiEvent::TagBatchDone {
+                                run,
+                                result: Err(format!("the batch path lookup failed: {err}")),
+                            });
+                            return;
+                        }
+                    };
+                    let lines = warp_station_core::tags::batch_repo_lines(&repos);
+                    let existing_tags_text =
+                        warp_station_core::tags::format_tag_vocabulary(&existing_tags);
+                    let prompt = warp_station_core::opencode::repo_tags_batch_prompt(
+                        &lines,
+                        &existing_tags_text,
+                    );
+                    let mut client = match warp_station_core::warp::connect_or_launch(
+                        std::path::Path::new(&warp_exe),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(connected) => connected,
+                        Err(err) => {
+                            let _ = evt_tx.send_blocking(UiEvent::TagBatchDone {
+                                run,
+                                result: Err(format!("{err:#}")),
+                            });
+                            return;
+                        }
+                    };
+                    // one attempt plus one retry: a partial or unreadable
+                    // answer gets a second chance, then the rows it did carry
+                    // still reach the table
+                    let mut answer = None;
+                    let mut partial: Option<warp_station_core::tags::BatchTagAnswer> = None;
+                    let mut last_error = "the batch answer could not be parsed".to_string();
+                    for attempt in 0..2 {
+                        let attempt_prompt = if attempt == 0 {
+                            prompt.clone()
+                        } else {
+                            let missing: Vec<String> = expected_ids
+                                .iter()
+                                .filter(|id| {
+                                    !partial.as_ref().is_some_and(|answer| {
+                                        answer.repos.iter().any(|entry| &entry.id == *id)
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            let missing_note = if missing.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nThe missing repository ids are: {}.", missing.join(", "))
+                            };
+                            format!(
+                                "{prompt}\n\nYour previous reply could not be used. Reply again with ONLY the required JSON object and include every repository id from the list above.{missing_note}"
+                            )
+                        };
+                        match run_tag_prompt(&mut client, &attempt_prompt, &choice).await {
+                            Ok(text) => match warp_station_core::tags::parse_batch_tags(&text) {
+                                Some(parsed) => {
+                                    let complete = expected_ids
+                                        .iter()
+                                        .all(|id| parsed.repos.iter().any(|entry| &entry.id == id));
+                                    if complete || attempt == 1 {
+                                        answer = Some(parsed);
+                                        break;
+                                    }
+                                    last_error =
+                                        "the batch answer missed some repositories".to_string();
+                                    partial = Some(parsed);
+                                    tracing::warn!(
+                                        "AI batch tags missed repositories on attempt {}",
+                                        attempt + 1
+                                    );
+                                }
+                                None => {
+                                    last_error = "the batch answer could not be parsed".to_string();
+                                    tracing::warn!(
+                                        "AI batch tags: unparseable answer (attempt {})",
+                                        attempt + 1
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                last_error = err;
+                                tracing::warn!(
+                                    "AI batch tags failed (attempt {}): {last_error}",
+                                    attempt + 1
+                                );
+                            }
+                        }
+                    }
+                    let result = match answer {
+                        Some(answer) => Ok(answer),
+                        None => match partial {
+                            Some(answer) => Ok(answer),
+                            None => Err(last_error),
+                        },
+                    };
+                    let _ = evt_tx.send_blocking(UiEvent::TagBatchDone { run, result });
                 });
             }
             NetCommand::Worktrees { folder } => {

@@ -36,10 +36,12 @@ the usual Wayland/Vulkan development packages.
   Warp Agent also reads its README and adds AI tags. Later scans leave the tags
   alone; the Status card's **Tag with AI** action forces a fresh README run for
   one repository. Settings' **Tag all repositories** proposes fresh tags for
-  every repository in a table and replaces all of them once you approve; the
-  prompt sees the app's current tags so the model reuses their names. All tags
-  are ordinary editable chips: the per-repository AI action only adds missing
-  ones and never removes existing tags.
+  every repository in one batch: Warp Agent reads the README paths it is
+  given, returns a shared vocabulary and per-repository tags, and the table
+  replaces all tags once you approve. The prompt also sees the app's current
+  tags so the model reuses their names. All tags are ordinary editable chips:
+  the per-repository AI action only adds missing ones and never removes
+  existing tags.
 - **Diff scroll gate.** At the bottom or top of a diff, continuing to scroll
   after a short rest at the edge fills a bar that names the next or previous
   changed file and moves to it — the next file opens at its top, the previous

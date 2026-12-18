@@ -161,10 +161,13 @@ aile etiketleri, GitHub topics, hiyerarşik etiketler.
   Repository list → Tags altındaki **Tag all repositories** tüm repolar için türetilmiş + AI
   etiketlerini bir onay tablosunda gösterir; **Apply tags** tüm repo etiketlerini (favorites/
   archived hariç) bu kümeyle değiştirir, **Cancel** hiçbir şeyi değiştirmez.
-- **Bu revizyonla değişecek:** Şu anki **Tag all repositories** komutu tek olsa da net tarafında
-  repo başına ayrı prompt gönderiyor; bu yüzden ortak sözlük oluşmuyor. Yeni yön tek çağrıdır.
-- **Henüz uygulanmadı:** tek çağrılı ortak batch, sözlük temizliği haritası, `{reuse,new}` çıktısı
-  ve tek repo `Tag with AI` için onaylı tam küme. Şu an `Tag with AI` hâlâ eksikleri ekler.
+- **Uygulandı (tek çağrı revizyonu):** **Tag all repositories** tüm repoları tek
+  `repo-tags-batch` prompt'unda listeler (kısa id, ad, klasör, README yolu, türetilmiş/mevcut
+  etiketler); README içeriği gömülmez, warp-agent dosyaları kendisi okur. Cevap tek JSON'da
+  ortak `vocabulary` + repo atamalarıdır; tablo tek seferde dolar. Bozuk/eksik cevap bir kez
+  yeniden denenir, eksik satırlar eski etiketini korur.
+- **Henüz uygulanmadı:** sözlük temizliği haritası, `{reuse,new}` çıktısı ve tek repo
+  `Tag with AI` için onaylı tam küme. Şu an `Tag with AI` hâlâ eksikleri ekler.
 
 ## Tek Çağrıda Ortak Etiketleme (2026-12-18 revizyonu)
 

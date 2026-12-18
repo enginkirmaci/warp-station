@@ -116,6 +116,8 @@ pub struct WandRequest {
 /// the AI tags from the run that just answered.
 #[derive(Clone, Debug)]
 pub struct BulkTagItem {
+    /// Short id the batch prompt uses and the answer echoes ("r01").
+    pub id: String,
     pub folder: String,
     pub name: String,
     /// The repository's current tags, without the system markers.
@@ -143,6 +145,9 @@ pub struct BulkTagRun {
     pub id: u64,
     pub items: Vec<BulkTagItem>,
     pub pending: usize,
+    /// The shared vocabulary the batch answer settled on, shown above the
+    /// table; empty while the run is in flight or when it failed.
+    pub vocabulary: Vec<String>,
 }
 
 impl BulkTagRun {
@@ -2857,62 +2862,96 @@ impl Store {
                 error,
                 mode,
             } => {
-                if let TagMode::Bulk(id) = mode {
-                    // the approval table collects the answer; nothing reaches
-                    // a repository until Apply
-                    let mut finished = false;
-                    if let Some(run) = self.bulk_tags.as_mut().filter(|run| run.id == id)
-                        && let Some(item) = run.items.iter_mut().find(|item| item.folder == folder)
-                    {
-                        if !item.done {
-                            item.done = true;
-                            item.ai = tags;
-                            item.error = error;
-                            run.pending = run.pending.saturating_sub(1);
-                        }
-                        finished = run.pending == 0;
-                    }
-                    if finished {
-                        self.notify_info("Tag proposal ready — review and apply it in Settings");
+                let manual = matches!(mode, TagMode::Manual);
+                if manual {
+                    self.ai_tag_busy.remove(&folder);
+                }
+                let name = self.repo_name(&folder);
+                if let Some(err) = error {
+                    tracing::warn!("AI tags failed for {folder}: {err}");
+                    if manual {
+                        self.notify_error(format!("Could not generate tags for {name}"));
                     }
                 } else {
-                    let manual = matches!(mode, TagMode::Manual);
+                    let added = match self
+                        .repos
+                        .iter_mut()
+                        .find(|repo| repo.folder_path.to_string_lossy() == folder)
+                    {
+                        Some(repo) => warp_station_core::tags::merge_tags(&mut repo.tags, &tags),
+                        None => 0,
+                    };
+                    if added > 0 {
+                        self.reproject();
+                        // the README hash cache is already on disk, and an AI
+                        // run is expensive: write the tags now, not after a
+                        // debounce that a close could outrun
+                        self.save_cache_now();
+                    }
                     if manual {
-                        self.ai_tag_busy.remove(&folder);
-                    }
-                    let name = self.repo_name(&folder);
-                    if let Some(err) = error {
-                        tracing::warn!("AI tags failed for {folder}: {err}");
-                        if manual {
-                            self.notify_error(format!("Could not generate tags for {name}"));
-                        }
-                    } else {
-                        let added = match self
-                            .repos
-                            .iter_mut()
-                            .find(|repo| repo.folder_path.to_string_lossy() == folder)
-                        {
-                            Some(repo) => {
-                                warp_station_core::tags::merge_tags(&mut repo.tags, &tags)
-                            }
-                            None => 0,
-                        };
-                        if added > 0 {
-                            self.reproject();
-                            // the README hash cache is already on disk, and an
-                            // AI run is expensive: write the tags now, not
-                            // after a debounce that a close could outrun
-                            self.save_cache_now();
-                        }
-                        if manual {
-                            if added == 0 {
-                                self.notify_info(format!("No new tags for {name}"));
-                            } else {
-                                let noun = if added == 1 { "tag" } else { "tags" };
-                                self.notify_success(format!("Added {added} AI {noun} to {name}"));
-                            }
+                        if added == 0 {
+                            self.notify_info(format!("No new tags for {name}"));
+                        } else {
+                            let noun = if added == 1 { "tag" } else { "tags" };
+                            self.notify_success(format!("Added {added} AI {noun} to {name}"));
                         }
                     }
+                }
+                cx.notify();
+            }
+            UiEvent::TagBatchDone { run, result } => {
+                let mut outcome: Option<Result<usize, String>> = None;
+                if let Some(active) = self.bulk_tags.as_mut().filter(|active| active.id == run) {
+                    match result {
+                        Ok(answer) => {
+                            active.vocabulary = answer.vocabulary;
+                            let mut missing = 0usize;
+                            for item in &mut active.items {
+                                if item.done {
+                                    continue;
+                                }
+                                match answer.repos.iter().find(|entry| entry.id == item.id) {
+                                    Some(entry) => {
+                                        item.ai = entry.tags.clone();
+                                        item.error = None;
+                                    }
+                                    None => {
+                                        item.ai = Vec::new();
+                                        item.error = Some(
+                                            "the AI did not return tags for this repository".into(),
+                                        );
+                                        missing += 1;
+                                    }
+                                }
+                                item.done = true;
+                            }
+                            active.pending = 0;
+                            outcome = Some(Ok(missing));
+                        }
+                        Err(err) => {
+                            for item in &mut active.items {
+                                item.done = true;
+                                item.ai = Vec::new();
+                                item.error = Some(err.clone());
+                            }
+                            active.pending = 0;
+                            outcome = Some(Err(err));
+                        }
+                    }
+                }
+                match outcome {
+                    Some(Ok(0)) => {
+                        self.notify_info("Tag proposal ready — review and apply it in Settings");
+                    }
+                    Some(Ok(missing)) => {
+                        self.notify_info(format!(
+                            "Tag proposal ready — {missing} repositories got no answer and will keep their current tags"
+                        ));
+                    }
+                    Some(Err(err)) => {
+                        self.notify_error(format!("Could not generate the tag proposal: {err}"));
+                    }
+                    None => {}
                 }
                 cx.notify();
             }
@@ -3976,39 +4015,52 @@ impl Store {
             return;
         }
         self.bulk_tag_seq += 1;
-        let id = self.bulk_tag_seq;
+        let run_id = self.bulk_tag_seq;
         let roots = settings.repos.repo_scan_folders.clone().unwrap_or_default();
         let mut items = Vec::with_capacity(self.repos.len());
-        let mut folders = Vec::with_capacity(self.repos.len());
-        for repo in &self.repos {
+        let mut repos = Vec::with_capacity(self.repos.len());
+        for (index, repo) in self.repos.iter().enumerate() {
             let root = repo_scan_root(&repo.folder_path, &roots);
             let derived =
                 warp_station_core::scan::repo_tags(&repo.folder_path, &root, &settings.repos);
-            items.push(BulkTagItem {
-                folder: repo.folder_path.to_string_lossy().to_string(),
+            let current: Vec<String> = repo
+                .tags
+                .iter()
+                .filter(|tag| !is_system_marker(tag))
+                .cloned()
+                .collect();
+            let folder = repo.folder_path.to_string_lossy().to_string();
+            let repo_id = format!("r{:02}", index + 1);
+            repos.push(warp_station_core::tags::BatchTagRepo {
+                id: repo_id.clone(),
                 name: repo.name.clone(),
-                current: repo
-                    .tags
-                    .iter()
-                    .filter(|tag| !is_system_marker(tag))
-                    .cloned()
-                    .collect(),
+                folder: folder.clone(),
+                // the net thread finds the README path off the UI thread
+                readme_path: None,
+                derived_tags: derived.clone(),
+                current_tags: current.clone(),
+            });
+            items.push(BulkTagItem {
+                id: repo_id,
+                folder,
+                name: repo.name.clone(),
+                current,
                 derived,
                 ai: Vec::new(),
                 error: None,
                 done: false,
             });
-            folders.push(repo.folder_path.clone());
         }
         self.bulk_tags = Some(BulkTagRun {
-            id,
+            id: run_id,
             items,
-            pending: folders.len(),
+            pending: repos.len(),
+            vocabulary: Vec::new(),
         });
         let existing_tags = self.tag_vocabulary();
-        self.send_net(NetCommand::TagRepos {
-            folders,
-            mode: TagMode::Bulk(id),
+        self.send_net(NetCommand::TagReposBatch {
+            run: run_id,
+            repos,
             existing_tags,
             choice,
             warp_exe: exe.to_string_lossy().to_string(),

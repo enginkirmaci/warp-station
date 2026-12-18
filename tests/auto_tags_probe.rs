@@ -14,6 +14,7 @@ use warp_station::ui::window::MainWindow;
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::scan::ScannedRepo;
 use warp_station_core::settings::SettingsService;
+use warp_station_core::tags::{BatchRepoAssignment, BatchTagAnswer, BatchTagRepo};
 
 /// Serializes the HOME-swapping probes in this binary.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -132,6 +133,24 @@ fn tag_command(
         } = command
         {
             found = Some((folders, mode, existing_tags));
+        }
+    }
+    found
+}
+
+fn batch_tag_command(
+    rx: &async_channel::Receiver<NetCommand>,
+) -> Option<(u64, Vec<BatchTagRepo>, Vec<String>)> {
+    let mut found = None;
+    while let Ok(command) = rx.try_recv() {
+        if let NetCommand::TagReposBatch {
+            run,
+            repos,
+            existing_tags,
+            ..
+        } = command
+        {
+            found = Some((run, repos, existing_tags));
         }
     }
     found
@@ -397,10 +416,10 @@ fn scan_tags_only_newly_added_repos(cx: &mut TestAppContext) {
     );
 }
 
-/// The Settings "Tag all repositories" flow: the button sends one bulk run
-/// with the app's current tag vocabulary in the prompt, the table shows the
-/// proposed tags, Apply replaces every repository's tags (keeping favorites),
-/// and Cancel leaves them untouched.
+/// The Settings "Tag all repositories" flow: the button sends ONE batch run
+/// for every repository with the app's current tag vocabulary, the table shows
+/// the proposed tags (and the shared vocabulary), Apply replaces every
+/// repository's tags (keeping favorites), and Cancel leaves them untouched.
 #[gpui_kit::gpui::test]
 fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContext) {
     let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -441,15 +460,26 @@ fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContex
     );
     click(&mut wcx, "settings-tag-all");
 
-    let sent = tag_command(&net_rx).expect("the button queues the bulk run");
+    let (run_id, repos, vocabulary) =
+        batch_tag_command(&net_rx).expect("the button queues one batch run");
+    assert_eq!(repos.len(), 2, "both repositories travel in the same batch");
+    assert_eq!(repos[0].id, "r01");
+    assert_eq!(repos[1].id, "r02");
+    assert_eq!(repos[0].folder, "/probe/alpha");
+    assert_eq!(repos[1].folder, "/probe/beta");
     assert_eq!(
-        sent.0,
-        vec![PathBuf::from("/probe/alpha"), PathBuf::from("/probe/beta")]
+        repos[0].current_tags,
+        vec!["old".to_string(), "rust".to_string()]
     );
-    let TagMode::Bulk(bulk_id) = sent.1 else {
-        panic!("the button starts a bulk run, got {:?}", sent.1);
-    };
-    let vocabulary = sent.2;
+    assert_eq!(
+        repos[0].derived_tags,
+        vec!["probe".to_string()],
+        "the derived tag comes from the repository's location"
+    );
+    assert!(
+        repos.iter().all(|repo| repo.readme_path.is_none()),
+        "the README path is found off the UI lane, in the net thread"
+    );
     assert!(
         vocabulary.iter().any(|tag| tag == "rust")
             && vocabulary.iter().any(|tag| tag == "old")
@@ -464,27 +494,28 @@ fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContex
 
     assert!(
         wcx.debug_bounds("tag-approval-table").is_some(),
-        "the approval table renders while the proposal fills in"
+        "the approval table renders while the batch is in flight"
     );
     assert!(wcx.debug_bounds("tag-approval-row-alpha").is_some());
     assert!(wcx.debug_bounds("tag-approval-row-beta").is_some());
 
     store.update(&mut wcx, |s, cx| {
         s.on_net_event(
-            UiEvent::RepoTagsDone {
-                folder: "/probe/alpha".into(),
-                tags: vec!["notes".into(), "shared".into()],
-                error: None,
-                mode: TagMode::Bulk(bulk_id),
-            },
-            cx,
-        );
-        s.on_net_event(
-            UiEvent::RepoTagsDone {
-                folder: "/probe/beta".into(),
-                tags: vec!["shared".into(), "cli".into()],
-                error: None,
-                mode: TagMode::Bulk(bulk_id),
+            UiEvent::TagBatchDone {
+                run: run_id,
+                result: Ok(BatchTagAnswer {
+                    vocabulary: vec!["shared".into(), "rust".into()],
+                    repos: vec![
+                        BatchRepoAssignment {
+                            id: "r01".into(),
+                            tags: vec!["notes".into(), "shared".into()],
+                        },
+                        BatchRepoAssignment {
+                            id: "r02".into(),
+                            tags: vec!["shared".into(), "cli".into()],
+                        },
+                    ],
+                }),
             },
             cx,
         );
@@ -494,7 +525,19 @@ fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContex
         !wcx.read_entity(&store, |s, _| {
             s.bulk_tags.as_ref().is_some_and(|run| run.is_running())
         }),
-        "both rows answered, the proposal waits for approval"
+        "the one batch answer settles the whole table"
+    );
+    assert_eq!(
+        wcx.read_entity(&store, |s, _| s
+            .bulk_tags
+            .as_ref()
+            .map(|r| r.vocabulary.clone())),
+        Some(vec!["shared".to_string(), "rust".to_string()]),
+        "the shared vocabulary is kept for the table"
+    );
+    assert!(
+        wcx.debug_bounds("tag-approval-vocabulary").is_some(),
+        "the shared vocabulary shows above the table"
     );
     assert!(
         wcx.read_entity(&store, |s, _| s.repos[0].tags
@@ -532,22 +575,27 @@ fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContex
 
     // a second proposal cancelled leaves the tags untouched
     click(&mut wcx, "settings-tag-all");
-    let sent = tag_command(&net_rx).expect("a second bulk run");
-    let TagMode::Bulk(second_id) = sent.1 else {
-        panic!("bulk mode expected");
-    };
+    let (second_id, _, _) = batch_tag_command(&net_rx).expect("a second batch run");
     store.update(&mut wcx, |s, cx| {
-        for folder in ["/probe/alpha", "/probe/beta"] {
-            s.on_net_event(
-                UiEvent::RepoTagsDone {
-                    folder: folder.into(),
-                    tags: vec!["other".into()],
-                    error: None,
-                    mode: TagMode::Bulk(second_id),
-                },
-                cx,
-            );
-        }
+        s.on_net_event(
+            UiEvent::TagBatchDone {
+                run: second_id,
+                result: Ok(BatchTagAnswer {
+                    vocabulary: vec!["other".into()],
+                    repos: vec![
+                        BatchRepoAssignment {
+                            id: "r01".into(),
+                            tags: vec!["other".into()],
+                        },
+                        BatchRepoAssignment {
+                            id: "r02".into(),
+                            tags: vec!["other".into()],
+                        },
+                    ],
+                }),
+            },
+            cx,
+        );
     });
     draw(&mut wcx);
     click(&mut wcx, "tag-approval-cancel");
@@ -576,8 +624,9 @@ fn settings_tag_all_shows_a_table_and_applies_on_approval(cx: &mut TestAppContex
     );
 }
 
-/// A row whose README run failed keeps the repository's current tags when the
-/// table is approved; the rest of the proposal still applies.
+/// One batch answer can be missing a repository (or fail outright): the missing
+/// row keeps its current tags when the table is approved, while the rows that
+/// answered are still applied. A failed batch keeps every row's current tags.
 #[gpui_kit::gpui::test]
 fn bulk_tag_failure_keeps_the_current_tags(cx: &mut TestAppContext) {
     let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -605,26 +654,18 @@ fn bulk_tag_failure_keeps_the_current_tags(cx: &mut TestAppContext) {
     while net_rx.try_recv().is_ok() {}
 
     store.update(cx, |s, cx| s.start_bulk_repo_tags(cx));
-    let sent = tag_command(&net_rx).expect("the bulk run is queued");
-    let TagMode::Bulk(id) = sent.1 else {
-        panic!("bulk mode expected");
-    };
+    let (run_id, _, _) = batch_tag_command(&net_rx).expect("the batch run is queued");
     store.update(cx, |s, cx| {
         s.on_net_event(
-            UiEvent::RepoTagsDone {
-                folder: "/probe/alpha".into(),
-                tags: Vec::new(),
-                error: Some("warp-agent is unavailable".into()),
-                mode: TagMode::Bulk(id),
-            },
-            cx,
-        );
-        s.on_net_event(
-            UiEvent::RepoTagsDone {
-                folder: "/probe/beta".into(),
-                tags: vec!["cli".into()],
-                error: None,
-                mode: TagMode::Bulk(id),
+            UiEvent::TagBatchDone {
+                run: run_id,
+                result: Ok(BatchTagAnswer {
+                    vocabulary: vec!["cli".into()],
+                    repos: vec![BatchRepoAssignment {
+                        id: "r02".into(),
+                        tags: vec!["cli".into()],
+                    }],
+                }),
             },
             cx,
         );
@@ -633,11 +674,35 @@ fn bulk_tag_failure_keeps_the_current_tags(cx: &mut TestAppContext) {
     assert_eq!(
         cx.read_entity(&store, |s, _| s.repos[0].tags.clone()),
         vec!["favorites".to_string(), "old".to_string()],
-        "a failed row keeps its current tags"
+        "a row missing from the batch keeps its current tags"
     );
     assert_eq!(
         cx.read_entity(&store, |s, _| s.repos[1].tags.clone()),
         vec!["probe".to_string(), "cli".to_string()],
         "the rows that answered are still applied"
+    );
+
+    // a failed batch (after the net thread's retry) keeps every row's tags
+    store.update(cx, |s, cx| s.start_bulk_repo_tags(cx));
+    let (failed_id, _, _) = batch_tag_command(&net_rx).expect("the second batch run is queued");
+    store.update(cx, |s, cx| {
+        s.on_net_event(
+            UiEvent::TagBatchDone {
+                run: failed_id,
+                result: Err("the batch answer could not be parsed".into()),
+            },
+            cx,
+        );
+    });
+    store.update(cx, |s, cx| s.apply_bulk_repo_tags(cx));
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.repos[0].tags.clone()),
+        vec!["favorites".to_string(), "old".to_string()],
+        "a failed batch keeps the first repository's tags"
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.repos[1].tags.clone()),
+        vec!["probe".to_string(), "cli".to_string()],
+        "a failed batch keeps the second repository's tags"
     );
 }

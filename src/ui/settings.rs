@@ -2209,7 +2209,6 @@ impl SettingsPage {
             return div().into_any_element();
         };
         let total = run.items.len();
-        let done = total.saturating_sub(run.pending);
         let running = run.pending > 0;
 
         let mut apply = div();
@@ -2298,7 +2297,8 @@ impl SettingsPage {
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_dim())
                             .child(if running {
-                                format!("Tagging {done} of {total}… the table fills in as READMEs answer")
+                                "Tagging… warp-agent is reading the repositories in one pass"
+                                    .to_string()
                             } else {
                                 format!("{total} repositories — review the proposed tags before applying")
                             }),
@@ -2306,6 +2306,17 @@ impl SettingsPage {
                     .child(cancel)
                     .child(apply),
             );
+        if !run.vocabulary.is_empty() {
+            table = table.child(
+                div()
+                    .debug_selector(|| "tag-approval-vocabulary".into())
+                    .px_3()
+                    .pb_2()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(format!("Shared vocabulary: {}", run.vocabulary.join(", "))),
+            );
+        }
 
         let head_cell = |label: &'static str| {
             div()
@@ -2348,7 +2359,7 @@ impl SettingsPage {
                     proposed.join(", ")
                 }
             } else {
-                "reading README…".to_string()
+                "waiting for the batch answer…".to_string()
             };
             let row_id = format!("tag-approval-row-{}", item.name);
             let selector = row_id.clone();
