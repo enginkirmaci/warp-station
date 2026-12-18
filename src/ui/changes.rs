@@ -4921,6 +4921,14 @@ impl ChangesView {
         idle_selector: &'static str,
         trailing: Option<gpui::AnyElement>,
     ) -> impl IntoElement {
+        let label_id = SharedString::from(format!(
+            "{}-label",
+            if focused {
+                focused_selector
+            } else {
+                idle_selector
+            }
+        ));
         div()
             .flex_shrink_0()
             .flex()
@@ -4948,7 +4956,24 @@ impl ChangesView {
                     idle_selector.to_string()
                 }
             })
-            .child(label)
+            .child(
+                div()
+                    .id(label_id)
+                    .debug_selector(move || {
+                        format!(
+                            "{}-label",
+                            if focused {
+                                focused_selector
+                            } else {
+                                idle_selector
+                            }
+                        )
+                    })
+                    .role(gpui::Role::Label)
+                    .aria_label(label)
+                    .test_support()
+                    .child(label),
+            )
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
@@ -5167,7 +5192,7 @@ impl ChangesView {
                 }),
             )
             .child(Self::list_head(
-                "Merge Changes",
+                "Conflicts",
                 rows.len(),
                 focused,
                 "merge-head-focused",
@@ -9915,7 +9940,7 @@ fn merge_conflict_state(
                 .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
-                .child("Merge conflict"),
+                .child("Unresolved conflict"),
         )
         .child(
             div()
@@ -9925,7 +9950,7 @@ fn merge_conflict_state(
         )
         .child(crate::ui::primary_button(
             "changes-open-merge",
-            "Open merge editor",
+            "Resolve conflicts",
             true,
             move |_, _, cx| {
                 store.update(cx, |store, cx| store.open_merge_editor(cx));

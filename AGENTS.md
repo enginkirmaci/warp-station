@@ -88,7 +88,13 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   not part of the workspace load, while pop/apply/drop resolve the live
   reference from the OID at the moment the verb runs. The composer supports a
   message and Include untracked (on by default); the sheet's files follow the
-  app-wide `files.tree_view` switch.
+  app-wide `files.tree_view` switch. A conflicting apply or pop is never a
+  success: git writes the conflict to stdout and keeps the entry, so the
+  outcome carries the unmerged paths, the resolver opens on that repository
+  (or a toast offers Open conflicts), and the conflict persists as an
+  unmerged-only session with no Continue or Abort. Staging the last unmerged
+  path ends that session; Continue/Abort remain exclusive to stopped
+  operations.
 - **Pipelines follow.** `Store::check_run_follow` re-reads the open run every
   13 s on GitHub and 20 s on Azure, and the run list every 90 s. The measured
   costs and rate-limit reserve are in the commit that set the cadence: **do not
