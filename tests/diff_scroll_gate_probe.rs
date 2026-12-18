@@ -490,13 +490,17 @@ struct PullHost {
 
 impl Render for PullHost {
     fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.view.clone())
+        div().size_full().flex().flex_col().child(self.view.clone())
     }
 }
 
 fn github_patch(path: &str) -> String {
-    let mut text = format!("--- a/{path}\n+++ b/{path}\n@@ -1,{PATCH_ROWS} +1,{PATCH_ROWS} @@\n");
-    for index in 0..PATCH_ROWS {
+    github_patch_rows(path, PATCH_ROWS)
+}
+
+fn github_patch_rows(path: &str, rows: usize) -> String {
+    let mut text = format!("--- a/{path}\n+++ b/{path}\n@@ -1,{rows} +1,{rows} @@\n");
+    for index in 0..rows {
         text.push_str(&format!(" context line {index} of {path}\n"));
     }
     text
@@ -766,14 +770,14 @@ fn pull_request_commit_files_gate_and_keys_walk_the_commit(cx: &mut TestAppConte
             status: "M".into(),
             additions: 1,
             deletions: 1,
-            patch: github_patch("src/a.rs"),
+            patch: github_patch_rows("src/a.rs", 200),
         },
         GitHubFilePatch {
             path: "src/b.rs".into(),
             status: "M".into(),
             additions: 1,
             deletions: 1,
-            patch: github_patch("src/b.rs"),
+            patch: github_patch_rows("src/b.rs", 200),
         },
     ];
     let commit = GitHubCommit {
@@ -828,13 +832,9 @@ fn pull_request_commit_files_gate_and_keys_walk_the_commit(cx: &mut TestAppConte
         .debug_bounds("diff-y-scroll")
         .expect("the commit diff body draws")
         .center();
-    let before = cx.debug_bounds("diff-text").map(|b| b.origin);
-    eprintln!("DBG before={before:?} at={at:?}");
     for _ in 0..12 {
         wheel(cx, at, -400.);
     }
-    let after = cx.debug_bounds("diff-text").map(|b| b.origin);
-    eprintln!("DBG after={after:?} gate={}", gate_up(cx));
     assert!(
         !gate_up(cx),
         "a continuous commit scroll does not show the bar"

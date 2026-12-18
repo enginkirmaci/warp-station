@@ -342,6 +342,10 @@ fn history_and_drill_down_draw(cx: &mut TestAppContext) {
         cx.read_entity(&store, |s, _| s.history().len()) > 5,
         "probe repo should have history"
     );
+    // The rail's row-width check below names `commit-file-0`; in the tree the
+    // first row can be a folder and index 0 a root file below the fold, so
+    // this probe reads the flat rail where the first row is the first file.
+    store.update(cx, |store, _| store.set_tree_view(false));
 
     let (view_handle, cx) = cx.add_window_view(|window, cx| {
         warp_station::ui::changes::ChangesView::new(store.clone(), window, cx)
