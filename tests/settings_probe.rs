@@ -1027,8 +1027,8 @@ fn auto_refresh_rows_toggle_and_persist(cx: &mut TestAppContext) {
 }
 
 /// The repository-list card's "Tag repositories with AI" switch: a click
-/// flips and persists `repos.auto_tag_with_ai`, and saving requests a scan so
-/// the background AI tag pass starts without a separate Refresh press.
+/// flips and persists `repos.auto_tag_with_ai` without starting a scan (or a
+/// tag pass) — the next scan, or the Status card's action, is what tags.
 #[gpui_kit::gpui::test]
 fn auto_tag_with_ai_switch_toggles_and_persists(cx: &mut TestAppContext) {
     use warp_station::net::NetCommand;
@@ -1103,14 +1103,21 @@ fn auto_tag_with_ai_switch_toggles_and_persists(cx: &mut TestAppContext) {
     );
 
     let mut scans = 0;
+    let mut tag_runs = 0;
     while let Ok(command) = net_rx.try_recv() {
-        if matches!(command, NetCommand::Scan { .. }) {
-            scans += 1;
+        match command {
+            NetCommand::Scan { .. } => scans += 1,
+            NetCommand::TagRepos { .. } => tag_runs += 1,
+            _ => {}
         }
     }
     assert_eq!(
-        scans, 1,
-        "turning AI tagging on rescans so the background tag pass starts"
+        scans, 0,
+        "turning AI tagging on saves the switch without starting a scan"
+    );
+    assert_eq!(
+        tag_runs, 0,
+        "turning AI tagging on queues no README tag run"
     );
 
     let _ = std::fs::remove_dir_all(&home);

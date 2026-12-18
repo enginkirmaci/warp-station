@@ -251,10 +251,7 @@ fn save_effects(before: &AppSettings, after: &AppSettings) -> SaveEffects {
         || before.repos.git_folder_pattern != after.repos.git_folder_pattern
         || before.repos.solution_file_pattern != after.repos.solution_file_pattern
         || before.repos.platform_folder_name != after.repos.platform_folder_name
-        || before.repos.max_scan_depth != after.repos.max_scan_depth
-        // toggling the AI tags on (or off) rescans so the background tag pass
-        // starts (or stops) without waiting for the next refresh
-        || before.repos.auto_tag_with_ai != after.repos.auto_tag_with_ai;
+        || before.repos.max_scan_depth != after.repos.max_scan_depth;
     let github = before.repos.enable_github != after.repos.enable_github
         || before.repos.github_executable != after.repos.github_executable;
     let azure = before.repos.enable_azure_devops != after.repos.enable_azure_devops
@@ -2964,6 +2961,7 @@ mod tests {
         let mut after = before.clone();
         after.repos.branch_name_prefix = "feat/".into();
         after.general.show_tooltips = false;
+        after.repos.auto_tag_with_ai = true;
         assert_eq!(save_effects(&before, &after), SaveEffects::default());
     }
 
