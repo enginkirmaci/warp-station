@@ -39,9 +39,10 @@ the usual Wayland/Vulkan development packages.
   removes existing tags.
 - **Diff scroll gate.** At the bottom or top of a diff, continuing to scroll
   after a short rest at the edge fills a bar that names the next or previous
-  changed file and moves to it; turning back empties the bar, and `n`/`p` walk
-  the same files from the focused diff body. In the Changes file list,
-  `Space` stages or unstages the cursor row and moves to the next file.
+  changed file and moves to it — the next file opens at its top, the previous
+  file at its end; turning back empties the bar, and `n`/`p` walk the same
+  files from the focused diff body. In the Changes file list, `Space` stages or
+  unstages the cursor row and moves to the next file.
 - **The AI surface** — the commit-message and README wands, the daily summary,
   the harness/model/variant catalog — runs in Warp Agent. A missing Warp Agent
   binary turns those features off; a merely closed one is launched on demand.

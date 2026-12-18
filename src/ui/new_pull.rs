@@ -127,6 +127,9 @@ pub struct NewPullView {
     /// The scroll gate for the Files preview diff, and the focus that lets
     /// `n`/`p` walk the same order the bar names.
     diff_gate: std::cell::RefCell<diff_controls::DiffGate>,
+    /// Where the file picked by a gate step starts: the top when moving to
+    /// the next file, the end when moving back to the previous one.
+    scroll_landing: diff_controls::ScrollLanding,
     diff_focus: FocusHandle,
     /// The Files preview diff head's find session.
     diff_find: diff_features::DiffFind,
@@ -238,6 +241,7 @@ impl NewPullView {
             diff_wrap,
             file_scroll: DiffScrollHandles::default(),
             diff_gate: std::cell::RefCell::new(diff_controls::DiffGate::default()),
+            scroll_landing: diff_controls::ScrollLanding::default(),
             diff_focus: cx.focus_handle(),
             diff_find,
             file_paths: Vec::new(),
@@ -980,26 +984,14 @@ impl NewPullView {
         )
     }
 
-    /// Puts the Files preview diff's scroll handles back at the top left.
-    fn reset_gate_scroll(&mut self) {
-        for handle in [
-            &self.file_scroll.unified,
-            &self.file_scroll.left,
-            &self.file_scroll.right,
-            &self.file_scroll.vertical,
-        ] {
-            handle.set_offset(gpui::point(px(0.), px(0.)));
-        }
-        let _ = self.file_scroll.scroll_wrapped_to(0);
-    }
-
     /// One wheel event over the Files preview diff: fill or turn over.
-    fn gate_scroll(&mut self, delta: f32, cx: &mut Context<Self>) {
+    fn gate_scroll(&mut self, delta: f32, line_height: f32, cx: &mut Context<Self>) {
         let (prev, next) = self.gate_neighbors();
         let step = self.diff_gate.borrow_mut().on_scroll(
             &self.file_scroll,
             self.diff_wrap,
             delta,
+            line_height,
             prev.is_some(),
             next.is_some(),
         );
@@ -1020,7 +1012,8 @@ impl NewPullView {
         }
     }
 
-    /// Selects the neighbour the gate names and starts its diff at the top.
+    /// Selects the neighbour the gate names and plans to open its diff at
+    /// the top (next file) or the end (previous).
     fn gate_complete(
         &mut self,
         direction: diff_controls::GateDirection,
@@ -1031,14 +1024,14 @@ impl NewPullView {
             diff_controls::GateDirection::Next => next,
             diff_controls::GateDirection::Prev => prev,
         };
-        let Some((index, _path)) = target else {
+        let Some((index, path)) = target else {
             self.diff_gate.borrow_mut().reset();
             cx.notify();
             return false;
         };
         self.file_ix = index;
-        self.reset_gate_scroll();
         self.diff_gate.borrow_mut().reset();
+        self.scroll_landing.plan(direction, path);
         cx.notify();
         true
     }
@@ -1545,9 +1538,12 @@ impl NewPullView {
         let body = if has_patch {
             let patch = patch.unwrap_or_default();
             let content_key = format!("{prefix}|{path}");
-            self.diff_gate
-                .borrow_mut()
-                .sync(&self.file_scroll, self.diff_wrap, &content_key);
+            self.diff_gate.borrow_mut().sync(
+                &self.file_scroll,
+                self.diff_wrap,
+                &content_key,
+                f32::from(window.line_height()),
+            );
             let (gate_prev, gate_next) = self.gate_neighbors();
             let gate = diff_controls::gate_overlay(
                 &mut self.diff_gate.borrow_mut(),
@@ -1558,8 +1554,9 @@ impl NewPullView {
             wrapper = wrapper
                 .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
                     let delta = diff_controls::scroll_delta_y(event, window);
+                    let line_height = f32::from(window.line_height());
                     this_scroll.update(cx, |view, cx| {
-                        view.gate_scroll(delta, cx);
+                        view.gate_scroll(delta, line_height, cx);
                     });
                 })
                 .child(diff_controls::attach_filling(
@@ -1581,6 +1578,9 @@ impl NewPullView {
                     warpui_kit_core::text_menu::focus(cx),
                 ))
                 .children(gate);
+            if let Some(direction) = self.scroll_landing.take_for(path) {
+                diff_controls::land_scroll(&self.file_scroll, direction);
+            }
             wrapper.into_any_element()
         } else {
             self.diff_gate.borrow_mut().reset();

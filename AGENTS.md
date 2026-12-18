@@ -63,6 +63,11 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   diff body take the same step without scrolling. The kit reports the wrapped
   body's scroll range (`DiffScrollHandles::wrapped_scroll`); the rest before
   arming is what keeps a trackpad flick's momentum from turning over.
+  The threshold is nine lines (three wheel notches) at the window's line
+  height, so the count follows the text size. The step lands on the reading
+  edge it was heading for: the next file opens at its top, the previous file
+  at its end (the wrapped list via `DiffScrollHandles::scroll_wrapped_to_end`);
+  a target still loading its patch lands when the body appears.
 - **Changes list keys.** `Space` on a file row stages or unstages it and moves
   the cursor, and the diff, to the next visible file row; on a folder row it
   stages or unstages the subtree and steps past it to the next file. At the

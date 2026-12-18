@@ -107,8 +107,15 @@ sonraki yamayı önceden ısıtma; kısa dosyalarda barın davranışı (aşağ�
   yalnızca ters yöne kaydırma (ya da kenardan ayrılma) sıfırlar. Momentum koruması
   eşiğin önündeki **80 ms dinlenme** (kenara dayandıktan sonra sonraki itme sayılmadan
   önce) ile sağlanır; sürekli savurma barı hiç başlatmaz.
-- **Eşik 160 px**, bar yönüne göre gövdenin alt (Sonraki) ya da üst (Önceki) kenarında;
-  ilk/son dosyada o yönde bar yok. `n`/`p` odaktaki diff gövdesinde aynı adımı atar.
+- **Eşik 9 satır = 3 fare tekeri tıklaması.** Wayland ve X11 bir tıklamayı 3 satır
+  olarak gönderir; eşik pencerenin satır yüksekliğiyle px'e çevrilir (ör. 26 px'te
+  234 px), böylece yazı boyutundan bağımsız üç tıklama gerekir. Bar yönüne göre
+  gövdenin alt (Sonraki) ya da üst (Önceki) kenarında; ilk/son dosyada o yönde bar
+  yok. `n`/`p` odaktaki diff gövdesinde aynı adımı atar.
+- **Yön farkındalığı:** bir sonraki dosyaya geçiş onun **başından** (üstten), önceki
+  dosyaya dönüş onun **sonundan** (alttan) devam eder; `n`/`p` de aynı kuralı izler.
+  Hedef dosyanın yaması henüz yüklenmediyse iniş, gövde geldiğinde uygulanır; sarımlı
+  gövdede liste `scroll_wrapped_to_end` ile sona konumlanır.
 - **Changes listesinde `Space`:** dosya satırında staged/unstaged yapar ve imleci
   (ve diff'i) görünür listedeki bir sonraki dosyaya taşır; klasör satırında alt ağacı
   çevirir ve alt ağacın dışındaki ilk dosyaya geçer. Liste sonunda imleç, yeni

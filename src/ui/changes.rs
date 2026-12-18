@@ -539,6 +539,9 @@ pub struct ChangesView {
     /// The scroll gate: pushing past the bottom or top of the diff fills a
     /// bar that turns over to the next or previous changed file.
     diff_gate: RefCell<diff_controls::DiffGate>,
+    /// Where the file picked by a gate step starts: the top when moving to
+    /// the next file, the end when moving back to the previous one.
+    scroll_landing: diff_controls::ScrollLanding,
     /// The diff body's keyboard focus: clicking the body arms `n`/`p`, while
     /// the file list and the find field keep their own keys.
     diff_focus: FocusHandle,
@@ -966,6 +969,7 @@ impl ChangesView {
             hovered_file_verb: None,
             diff_scroll: DiffScrollHandles::default(),
             diff_gate: RefCell::new(diff_controls::DiffGate::default()),
+            scroll_landing: diff_controls::ScrollLanding::default(),
             diff_focus: cx.focus_handle(),
             diff_find,
             diff_find_open: false,
@@ -1361,6 +1365,7 @@ impl ChangesView {
     /// The user picked another file of the selected stash; the shared diff
     /// pane drops the old find term and scroll before it draws the new patch.
     fn select_stash_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.scroll_landing.clear();
         let Some(sheet) = self.stash_sheet.as_mut() else {
             return;
         };
@@ -2370,6 +2375,7 @@ impl ChangesView {
 
     /// Selects one file on the drilled commit's rail and loads its diff.
     fn select_commit_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.scroll_landing.clear();
         self.commit_file = index;
         let path = self
             .store
@@ -2704,6 +2710,7 @@ impl ChangesView {
     }
 
     fn select_file(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) {
+        self.scroll_landing.clear();
         let key = (path.to_string(), staged);
         self.selected_file = Some(key.clone());
         self.file_cursor = Some(RowKey {
@@ -3364,15 +3371,7 @@ impl ChangesView {
     /// selection starts the new patch at its top left. The wrapped body's
     /// list owns its offset privately, so its door is `scroll_wrapped_to`.
     fn reset_diff_scroll(&mut self) {
-        for handle in [
-            &self.diff_scroll.unified,
-            &self.diff_scroll.left,
-            &self.diff_scroll.right,
-            &self.diff_scroll.vertical,
-        ] {
-            handle.set_offset(gpui::point(px(0.), px(0.)));
-        }
-        let _ = self.diff_scroll.scroll_wrapped_to(0);
+        diff_controls::land_scroll(&self.diff_scroll, diff_controls::GateDirection::Next);
     }
 
     /// The file list the diff pane is drawing right now.
@@ -3605,11 +3604,13 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) {
         let delta = diff_controls::scroll_delta_y(event, window);
+        let line_height = f32::from(window.line_height());
         let (prev, next) = self.gate_neighbors(host, cx);
         let step = self.diff_gate.borrow_mut().on_scroll(
             &self.diff_scroll,
             self.diff_wrap,
             delta,
+            line_height,
             prev.is_some(),
             next.is_some(),
         );
@@ -3663,8 +3664,9 @@ impl ChangesView {
                 self.scroll_stash_rail_to(target.index, cx);
             }
         }
-        self.reset_diff_scroll();
         self.diff_gate.borrow_mut().reset();
+        self.scroll_landing
+            .plan(direction, format!("{host:?}|{}", target.path));
         cx.notify();
         true
     }
@@ -3895,9 +3897,12 @@ impl ChangesView {
         // before any wheel event can be read against them.
         let content_key = row.map(|(key, staged)| format!("{pane_selector}|{key}|{staged}"));
         if let (Some(key), true) = (content_key.as_deref(), has_patch) {
-            self.diff_gate
-                .borrow_mut()
-                .sync(&self.diff_scroll, self.diff_wrap, key);
+            self.diff_gate.borrow_mut().sync(
+                &self.diff_scroll,
+                self.diff_wrap,
+                key,
+                f32::from(window.line_height()),
+            );
         } else {
             self.diff_gate.borrow_mut().reset();
         }
@@ -3941,6 +3946,12 @@ impl ChangesView {
         } else {
             inner
         };
+        if has_patch {
+            let landing_key = format!("{host:?}|{path}");
+            if let Some(direction) = self.scroll_landing.take_for(&landing_key) {
+                diff_controls::land_scroll(&self.diff_scroll, direction);
+            }
+        }
         // The file rail's tree/flat switch sits with the diff's view toggles:
         // both sides of the pane's controls live in the diff header now.
         let tree_toggle = self.render_tree_toggle(show_tooltips, cx);

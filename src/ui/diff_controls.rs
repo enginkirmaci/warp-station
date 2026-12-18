@@ -505,10 +505,13 @@ pub fn reveal_row(
 }
 
 /// How far past a diff body's edge the wheel has to travel before the gate
-/// turns over: about two or three mouse-wheel clicks. The bar fills over this
-/// distance, so the jump never happens on the tick that merely reaches the
-/// end of the body.
-pub const GATE_THRESHOLD: f32 = 160.;
+/// turns over: three mouse-wheel notches. Both Linux backends send one notch
+/// as three lines, so the threshold is nine lines; the pixel distance follows
+/// the window's line height (the same height the body's own scroll handler
+/// uses), so the count stays three notches at any text size. The bar fills
+/// over this distance, so the jump never happens on the tick that merely
+/// reaches the end of the body.
+pub const GATE_THRESHOLD_LINES: f32 = 9.;
 
 /// How long the wheel must rest at an edge before a following push may start
 /// filling the bar. A trackpad flick delivers events every frame while its
@@ -539,9 +542,76 @@ pub enum GateStep {
     Completed(GateDirection),
 }
 
+/// Where the body a gate step selected starts: the top when moving forward to
+/// the next file, the end when moving back to the previous file. The step
+/// plans it as soon as it selects the file; the render that first builds the
+/// file's patch applies it, because the new body's scroll range (and wrapped
+/// list) is only known then. A plan survives while the target's patch loads
+/// and is dropped when another body is built first.
+#[derive(Default)]
+pub struct ScrollLanding {
+    planned: std::cell::RefCell<Option<(GateDirection, String)>>,
+}
+
+impl ScrollLanding {
+    /// Plans the landing for the body identified by `key`.
+    pub fn plan(&self, direction: GateDirection, key: String) {
+        *self.planned.borrow_mut() = Some((direction, key));
+    }
+
+    /// Drops any plan (a reset or a selection that is not a gate step).
+    pub fn clear(&self) {
+        *self.planned.borrow_mut() = None;
+    }
+
+    /// Consumes the plan when the body just built for `key` is its target. A
+    /// plan for another body is dropped: it was superseded before the target
+    /// patch arrived.
+    pub fn take_for(&self, key: &str) -> Option<GateDirection> {
+        let mut planned = self.planned.borrow_mut();
+        match planned.as_ref() {
+            Some((direction, target)) if target == key => {
+                let direction = *direction;
+                *planned = None;
+                Some(direction)
+            }
+            Some(_) => {
+                *planned = None;
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+/// Puts a newly built body at the edge its direction continues from: the
+/// top when the gate moved forward to the next file, the end when it moved
+/// back to the previous file. The wrapped body owns its list offset, so it
+/// is asked directly; the unwrapped vertical handle is sent far past the
+/// end and left for the layout clamp to land on the bottom. The horizontal
+/// handles return to the left edge in either case.
+pub fn land_scroll(handles: &DiffScrollHandles, direction: GateDirection) {
+    for handle in [&handles.unified, &handles.left, &handles.right] {
+        handle.set_offset(gpui::point(px(0.), px(0.)));
+    }
+    match direction {
+        GateDirection::Next => {
+            handles.vertical.set_offset(gpui::point(px(0.), px(0.)));
+            let _ = handles.scroll_wrapped_to(0);
+        }
+        GateDirection::Prev => {
+            handles
+                .vertical
+                .set_offset(gpui::point(px(0.), px(-1_000_000.)));
+            let _ = handles.scroll_wrapped_to_end();
+        }
+    }
+}
+
 /// The scroll gate's state: a direction, the distance accumulated past that
-/// edge, and whether the wheel has rested there. The bar is a loading bar:
-/// the wheel fills it, and a turn back the other way empties it.
+/// edge, the line height the threshold follows, and whether the wheel has
+/// rested there. The bar is a loading bar: the wheel fills it, and a turn
+/// back the other way empties it.
 ///
 /// The wrapped body clamps its own offset inside its list's scroll handler, so
 /// the app cannot read how much of an event overflowed the edge afterwards.
@@ -552,6 +622,9 @@ pub enum GateStep {
 pub struct DiffGate {
     direction: Option<GateDirection>,
     progress: f32,
+    /// The window's line height in pixels, updated before every frame and
+    /// wheel event so the nine-line threshold follows it.
+    line_height: f32,
     content: String,
     wrapped: bool,
     at_bottom: bool,
@@ -605,14 +678,32 @@ impl DiffGate {
         self.direction
     }
 
+    /// The overflow in pixels that turns the gate over at the current line
+    /// height.
+    fn threshold(&self) -> f32 {
+        GATE_THRESHOLD_LINES * self.line_height
+    }
+
     /// The fill as a fraction of the threshold, clamped to 0..1.
     pub fn progress(&self) -> f32 {
-        (self.progress / GATE_THRESHOLD).clamp(0., 1.)
+        let threshold = self.threshold();
+        if threshold <= 0. {
+            0.
+        } else {
+            (self.progress / threshold).clamp(0., 1.)
+        }
     }
 
     /// Refreshes the edge state before a frame is drawn and resets the fill
     /// when the body now shows different content (another file or patch).
-    pub fn sync(&mut self, handles: &DiffScrollHandles, wrap: bool, content: &str) {
+    pub fn sync(
+        &mut self,
+        handles: &DiffScrollHandles,
+        wrap: bool,
+        content: &str,
+        line_height: f32,
+    ) {
+        self.line_height = line_height;
         if self.content != content || self.wrapped != wrap {
             self.content.clear();
             self.content.push_str(content);
@@ -645,7 +736,8 @@ impl DiffGate {
 
     /// Feeds one vertical wheel event, after the body's own scroll handler has
     /// run (bubble order). `delta_y` is the event's pixel delta: negative moves
-    /// the content up (scrolling down), positive moves it down.
+    /// the content up (scrolling down), positive moves it down. `line_height`
+    /// is the window's line height, the same one that delta was converted at.
     ///
     /// `can_prev`/`can_next` say whether a neighbour exists in each direction;
     /// at the first or last file the gate does not start at all, rather than
@@ -655,9 +747,11 @@ impl DiffGate {
         handles: &DiffScrollHandles,
         wrap: bool,
         delta_y: f32,
+        line_height: f32,
         can_prev: bool,
         can_next: bool,
     ) -> GateStep {
+        self.line_height = line_height;
         if delta_y == 0. {
             return GateStep::Idle;
         }
@@ -707,14 +801,22 @@ impl DiffGate {
             self.progress = 0.;
         }
         self.progress += overflow;
-        if self.progress >= GATE_THRESHOLD {
+        let threshold = self.threshold();
+        if self.progress >= threshold {
             self.direction = None;
             self.progress = 0.;
             self.armed = false;
             self.arm_generation = self.arm_generation.wrapping_add(1);
             return GateStep::Completed(direction);
         }
-        GateStep::Filling(direction, self.progress / GATE_THRESHOLD)
+        GateStep::Filling(
+            direction,
+            if threshold > 0. {
+                self.progress / threshold
+            } else {
+                0.
+            },
+        )
     }
 
     /// The distance a downward event went past the bottom edge, putting the
@@ -825,6 +927,12 @@ pub fn gate_overlay(
         GateDirection::Next => "Next",
         GateDirection::Prev => "Previous",
     };
+    // the visible band stays short (Next / Prev); the spoken label keeps the
+    // full word so a screen reader reads "Previous file: …"
+    let shown = match direction {
+        GateDirection::Next => "Next",
+        GateDirection::Prev => "Prev",
+    };
     let spoken = format!("{verb} file: {label}");
     let progress = gate.progress();
     let selector = format!("diff-scroll-gate-{verb}");
@@ -861,7 +969,7 @@ pub fn gate_overlay(
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(format!("{verb}: {label}")),
+                    .child(format!("{shown}: {label}")),
             )
             .child(
                 div()

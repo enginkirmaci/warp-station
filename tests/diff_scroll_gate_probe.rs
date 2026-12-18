@@ -114,6 +114,16 @@ fn wheel(cx: &mut VisualTestContext, at: Point<Pixels>, dy: f32) {
     draw(cx);
 }
 
+/// How far the diff text is scrolled up from its body's top: zero when the
+/// body opens at its beginning, negative when it opens at its end.
+fn scroll_shift(cx: &mut VisualTestContext) -> f32 {
+    let body = cx
+        .debug_bounds("diff-y-scroll")
+        .expect("the diff body draws");
+    let text = cx.debug_bounds("diff-text").expect("the diff text draws");
+    f32::from(text.origin.y - body.origin.y)
+}
+
 fn body_center(cx: &mut VisualTestContext) -> Point<Pixels> {
     cx.debug_bounds("changes-diff-body")
         .expect("the diff body draws")
@@ -218,7 +228,7 @@ fn continued_scroll_after_a_rest_turns_to_the_next_file(cx: &mut TestAppContext)
         "the bar is partially filled: {fill:?} of {bar:?}"
     );
 
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     assert!(!gate_up(cx), "the bar leaves when the threshold turns over");
     assert_eq!(
         take_change_patch_request(cx, &net_rx),
@@ -227,6 +237,11 @@ fn continued_scroll_after_a_rest_turns_to_the_next_file(cx: &mut TestAppContext)
     );
     inject(cx, &view_store, "b.rs");
     assert_eq!(head_path(cx), "b.rs", "the diff now shows the next file");
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "the next file opens at its beginning: shift {shift}"
+    );
 
     // At the last file there is no next neighbour: pushing past the end must
     // not show a bar that would go nowhere.
@@ -285,7 +300,7 @@ fn a_pause_keeps_the_partly_filled_bar(cx: &mut TestAppContext) {
         "a pause moves to no file"
     );
 
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     assert!(!gate_up(cx), "the push after the pause completes the fill");
     assert_eq!(
         take_change_patch_request(cx, &net_rx),
@@ -327,6 +342,11 @@ fn n_and_p_walk_the_files_from_the_focused_diff_body(cx: &mut TestAppContext) {
     );
     inject(cx, &view_store, "b.rs");
     assert_eq!(head_path(cx), "b.rs");
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "n opens the next file at its beginning: shift {shift}"
+    );
 
     cx.simulate_keystrokes("p");
     draw(cx);
@@ -338,6 +358,11 @@ fn n_and_p_walk_the_files_from_the_focused_diff_body(cx: &mut TestAppContext) {
     assert!(
         take_change_patch_request(cx, &net_rx).is_none(),
         "a file whose patch is already cached needs no new request"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "p opens the previous file at its end: shift {shift}"
     );
 }
 
@@ -417,12 +442,25 @@ fn scrolling_up_at_the_top_turns_to_the_previous_file(cx: &mut TestAppContext) {
         "the bar names the previous file"
     );
 
-    wheel(cx, at, 100.);
+    wheel(cx, at, 180.);
     draw(cx);
     assert_eq!(
         head_path(cx),
         "a.rs",
         "the top gate turns over to the previous file"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "the previous file opens at its end: shift {shift}"
+    );
+    let at = body_center(cx);
+    let before = scroll_shift(cx);
+    wheel(cx, at, 100.);
+    let after = scroll_shift(cx);
+    assert!(
+        after > before + 10.,
+        "scrolling up continues from the previous file's end: {before} -> {after}"
     );
 }
 
@@ -474,12 +512,42 @@ fn the_wrapped_body_gates_like_the_unwrapped_one(cx: &mut TestAppContext) {
         "Next file: b.rs",
         "the wrapped gate names the next file"
     );
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     draw(cx);
     assert_eq!(
         take_change_patch_request(cx, &net_rx),
         Some(("b.rs".into(), false)),
         "the wrapped body turns over to the next file"
+    );
+    inject(cx, &view_store, "b.rs");
+    assert!(
+        cx.debug_bounds("diff-wrap-code-0-u").is_some(),
+        "the next wrapped file opens at its first row"
+    );
+    assert!(
+        cx.debug_bounds("diff-wrap-code-79-u").is_none(),
+        "the next wrapped file's last row is below the fold"
+    );
+
+    // At the top of b.rs: rest, push up through the top edge to a.rs, which
+    // must open at its last wrapped row.
+    let at = body_center(cx);
+    wheel(cx, at, 50.);
+    cx.executor().advance_clock(diff_controls_arm_plus());
+    cx.run_until_parked();
+    wheel(cx, at, 80.);
+    assert!(gate_up(cx), "the top of the wrapped body shows the bar");
+    assert_eq!(gate_label(cx), "Previous file: a.rs");
+    wheel(cx, at, 180.);
+    draw(cx);
+    assert_eq!(head_path(cx), "a.rs");
+    assert!(
+        cx.debug_bounds("diff-wrap-code-79-u").is_some(),
+        "the previous wrapped file opens at its last row"
+    );
+    assert!(
+        cx.debug_bounds("diff-wrap-code-0-u").is_none(),
+        "the previous wrapped file's first row is above the fold"
     );
 }
 
@@ -609,11 +677,16 @@ fn pull_request_files_gate_and_keys_walk_the_rail_order(cx: &mut TestAppContext)
     wheel(cx, at, -80.);
     assert!(gate_up(cx), "the pull diff shows the gate after a rest");
     assert_eq!(gate_label(cx), "Next file: src/b.rs");
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     draw(cx);
     assert!(
         cx.debug_bounds("pull-diff-src/b.rs").is_some(),
         "the gate moves the pull request to the next file"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "the next pull file opens at its beginning: shift {shift}"
     );
 
     // The focused diff body walks the same order with the keys.
@@ -629,11 +702,21 @@ fn pull_request_files_gate_and_keys_walk_the_rail_order(cx: &mut TestAppContext)
         cx.debug_bounds("pull-diff-src/a.rs").is_some(),
         "p walks the pull request back to the previous file"
     );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "p opens the previous pull file at its end: shift {shift}"
+    );
     cx.simulate_keystrokes("n");
     draw(cx);
     assert!(
         cx.debug_bounds("pull-diff-src/b.rs").is_some(),
         "n walks the pull request forward again"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "n opens the next pull file at its beginning: shift {shift}"
     );
     let _ = view;
 }
@@ -730,12 +813,17 @@ fn commit_detail_gate_walks_the_commit_files(cx: &mut TestAppContext) {
     wheel(cx, at, -80.);
     assert!(gate_up(cx), "the commit diff shows the gate after a rest");
     assert_eq!(gate_label(cx), format!("Next file: {second}"));
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     draw(cx);
     assert_eq!(
         head_path_of(cx, "commit-diff-path"),
         second,
         "the commit gate moves to the next file of the commit"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "the next commit file opens at its beginning: shift {shift}"
     );
 
     // `n`/`p` walk the commit's files from the focused body.
@@ -752,12 +840,22 @@ fn commit_detail_gate_walks_the_commit_files(cx: &mut TestAppContext) {
         first,
         "p walks the commit back to the previous file"
     );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "p opens the previous commit file at its end: shift {shift}"
+    );
     cx.simulate_keystrokes("n");
     draw(cx);
     assert_eq!(
         head_path_of(cx, "commit-diff-path"),
         second,
         "n walks the commit forward again"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "n opens the next commit file at its beginning: shift {shift}"
     );
 }
 
@@ -852,11 +950,16 @@ fn pull_request_commit_files_gate_and_keys_walk_the_commit(cx: &mut TestAppConte
     wheel(cx, at, -80.);
     assert!(gate_up(cx), "the commit diff shows the gate after a rest");
     assert_eq!(gate_label(cx), "Next file: src/b.rs");
-    wheel(cx, at, -100.);
+    wheel(cx, at, -180.);
     draw(cx);
     assert!(
         cx.debug_bounds("pull-commit-diff-src/b.rs").is_some(),
         "the gate moves the commit to its next file"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "the next commit file opens at its beginning: shift {shift}"
     );
 
     let at = cx
@@ -871,11 +974,21 @@ fn pull_request_commit_files_gate_and_keys_walk_the_commit(cx: &mut TestAppConte
         cx.debug_bounds("pull-commit-diff-src/a.rs").is_some(),
         "p walks the commit back to the previous file"
     );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "p opens the previous commit file at its end: shift {shift}"
+    );
     cx.simulate_keystrokes("n");
     draw(cx);
     assert!(
         cx.debug_bounds("pull-commit-diff-src/b.rs").is_some(),
         "n walks the commit forward again"
+    );
+    let shift = scroll_shift(cx);
+    assert!(
+        shift.abs() <= 1.,
+        "n opens the next commit file at its beginning: shift {shift}"
     );
 }
 
@@ -981,4 +1094,136 @@ fn space_stages_a_file_and_moves_to_the_next_file(cx: &mut TestAppContext) {
         "the cursor is on the next file for the next Space"
     );
     assert_eq!(head_path(cx), "c.rs", "the second Space moves on to c.rs");
+}
+
+/// Three mouse-wheel notches after the rest fill the bar and turn the page.
+/// The platform sends one notch as three lines, so the gate measures nine
+/// lines at the window's line height, not a fixed pixel distance.
+#[gpui_kit::gpui::test]
+fn three_wheel_notches_after_a_rest_turn_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, scratch_service());
+        store.replace_repos(vec![entry()]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        store.set_changes(Some(snapshot()));
+        store
+    });
+    let view_store = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(cx);
+    inject(cx, &view_store, "a.rs");
+    while net_rx.try_recv().is_ok() {}
+    let at = body_center(cx);
+
+    // Reach the end with notches in quick succession: the wheel never rests,
+    // so the gate cannot fill.
+    for _ in 0..40 {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        draw(cx);
+    }
+    assert!(
+        !gate_up(cx),
+        "a continuous notch scroll never shows the bar"
+    );
+
+    cx.executor().advance_clock(diff_controls_arm_plus());
+    cx.run_until_parked();
+    for notch in 1..=3 {
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        draw(cx);
+        if notch < 3 {
+            assert!(gate_up(cx), "notch {notch} of 3 keeps the bar up");
+            assert_eq!(gate_label(cx), "Next file: b.rs");
+            assert!(
+                take_change_patch_request(cx, &net_rx).is_none(),
+                "notch {notch} of 3 moves to no file"
+            );
+        }
+    }
+    assert!(!gate_up(cx), "the third notch turns the page");
+    assert_eq!(
+        take_change_patch_request(cx, &net_rx),
+        Some(("b.rs".into(), false)),
+        "the third notch shows the next file"
+    );
+}
+
+/// Moving back to a file that was never opened has to wait for its patch:
+/// the landing survives the loading state and lands at the end once the
+/// body exists.
+#[gpui_kit::gpui::test]
+fn the_previous_file_waits_for_its_patch_and_opens_at_the_end(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, scratch_service());
+        store.replace_repos(vec![entry()]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        store.set_changes(Some(snapshot()));
+        store
+    });
+    let view_store = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(cx);
+
+    // Open b.rs directly so a.rs has never had its patch loaded.
+    let row = cx
+        .debug_bounds("u-b.rs")
+        .expect("the b.rs row draws")
+        .center();
+    cx.simulate_click(row, Modifiers::default());
+    draw(cx);
+    assert_eq!(head_path(cx), "b.rs");
+    assert_eq!(
+        take_change_patch_request(cx, &net_rx),
+        Some(("b.rs".into(), false))
+    );
+    inject(cx, &view_store, "b.rs");
+    while net_rx.try_recv().is_ok() {}
+
+    // At the top of b.rs, rest, then push up through the edge.
+    let at = body_center(cx);
+    wheel(cx, at, 50.);
+    cx.executor().advance_clock(diff_controls_arm_plus());
+    cx.run_until_parked();
+    wheel(cx, at, 80.);
+    assert!(gate_up(cx), "the top of b.rs shows the gate");
+    assert_eq!(gate_label(cx), "Previous file: a.rs");
+    wheel(cx, at, 180.);
+    draw(cx);
+    assert_eq!(head_path(cx), "a.rs");
+    assert_eq!(
+        take_change_patch_request(cx, &net_rx),
+        Some(("a.rs".into(), false)),
+        "the previous file's patch is requested"
+    );
+
+    // The target is still loading its patch; the landing must wait.
+    inject(cx, &view_store, "a.rs");
+    assert_eq!(head_path(cx), "a.rs");
+    let shift = scroll_shift(cx);
+    assert!(
+        shift < -100.,
+        "the previous file opens at its end once its patch loads: shift {shift}"
+    );
 }
