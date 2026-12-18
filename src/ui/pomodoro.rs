@@ -480,7 +480,7 @@ impl Render for PomodoroPage {
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
                     .child(
-                        "warp-pomodoro is not registered — run the suite installer or `warp-suite register`."
+                        "warp-pomodoro is not registered — run the suite installer or `warp-installer register`."
                     ),
             );
         }

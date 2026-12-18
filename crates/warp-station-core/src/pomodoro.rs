@@ -278,7 +278,7 @@ fn read_frame(reader: &mut BufReader<TcpStream>) -> Result<Value, String> {
 pub fn launch(start: bool) -> Result<(), String> {
     let Some(path) = sibling::launch_path("warp-pomodoro") else {
         return Err(
-            "warp-pomodoro is not registered; run the suite installer or `warp-suite register`"
+            "warp-pomodoro is not registered; run the suite installer or `warp-installer register`"
                 .to_string(),
         );
     };

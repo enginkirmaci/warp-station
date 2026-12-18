@@ -32,7 +32,7 @@ pub fn start() -> Result<(), String> {
         }
     }
     let path = warpui_kit_platform::sibling::launch_path("warp-snapit").ok_or_else(|| {
-        "warp-snapit is not registered; run the suite installer or `warp-suite register`"
+        "warp-snapit is not registered; run the suite installer or `warp-installer register`"
             .to_string()
     })?;
 

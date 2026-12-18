@@ -27,7 +27,7 @@ pub enum NotesScope<'a> {
 pub fn launch(store_root: &Path, scope: NotesScope<'_>, note: Option<&Path>) -> Result<(), String> {
     let Some(path) = sibling::launch_path("warp-notes") else {
         return Err(
-            "warp-notes is not registered; run the suite installer or `warp-suite register`"
+            "warp-notes is not registered; run the suite installer or `warp-installer register`"
                 .to_string(),
         );
     };

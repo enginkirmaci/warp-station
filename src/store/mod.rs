@@ -3348,7 +3348,7 @@ impl Store {
         }
         let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
             self.notify_error(
-                "warp-agent is not registered — run the suite installer or `warp-suite register`",
+                "warp-agent is not registered — run the suite installer or `warp-installer register`",
             );
             cx.notify();
             return;
@@ -3701,7 +3701,7 @@ impl Store {
         }
         let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
             return Err(
-                "Could not generate — warp-agent is not registered; run the suite installer or `warp-suite register`"
+                "Could not generate — warp-agent is not registered; run the suite installer or `warp-installer register`"
                     .to_string(),
             );
         };
