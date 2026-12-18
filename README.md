@@ -31,6 +31,12 @@ the usual Wayland/Vulkan development packages.
   editor for a stopped merge, rebase, cherry-pick or revert: pick each conflict
   line from the two sides, stage the file, and Complete or Abort the operation
   without leaving the app.
+- **Automatic repo tags.** Every scan derives folder, root, language and
+  platform tags; when *Tag repositories with AI* is on, Warp Agent also reads
+  each repository's README in the background and adds AI tags. The Status
+  card's **Tag with AI** action forces a fresh README run for one repository. All
+  tags are ordinary editable chips: AI only adds missing ones and never
+  removes existing tags.
 - **The AI surface** — the commit-message and README wands, the daily summary,
   the harness/model/variant catalog — runs in Warp Agent. A missing Warp Agent
   binary turns those features off; a merely closed one is launched on demand.
@@ -54,6 +60,7 @@ Everything lives under `~/.warp`:
 | --- | --- |
 | `~/.warp/station/settings.json` | this app's versioned settings |
 | `~/.warp/station/cache/` | the repository and model caches (disposable) |
+| `~/.warp/station/cache/ai_tags.json` | the README AI-tag cache, keyed by README content hash (regenerable) |
 | `~/.warp/station/assistant/` | the prompt templates |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 | `~/.warp/snapit/` | the SnapIt settings and layouts, shared with warp-snapit |

@@ -320,6 +320,18 @@ pub enum NetCommand {
     CancelWand {
         id: String,
     },
+    /// The automatic README tag pass: one batch for the whole list after a
+    /// scan (`manual` false, cache-backed) or one forced run for a repository
+    /// the Status card asked for (`manual` true). Each repository that
+    /// actually runs answers with [UiEvent::RepoTagsDone].
+    TagRepos {
+        folders: Vec<PathBuf>,
+        /// Ignore the README content hash cache and run the prompt anyway.
+        force: bool,
+        manual: bool,
+        choice: ModelChoice,
+        warp_exe: String,
+    },
     /// The warp-agent model catalog for one harness through its door (+
     /// cache). Passive: a closed door falls back to the cache, never a launch.
     LoadModels {
@@ -913,6 +925,15 @@ pub enum UiEvent {
         kind: WandKind,
         result: Result<String, String>,
     },
+    /// One repository's AI tag run settled: the parsed tags, or why it failed.
+    RepoTagsDone {
+        folder: String,
+        tags: Vec<String>,
+        error: Option<String>,
+        /// True for a Status-card request (the busy label clears and a failure
+        /// is worth a toast); false for the background scan pass.
+        manual: bool,
+    },
     ModelsLoaded {
         harness: String,
         catalog: warp_station_core::opencode::ModelCatalog,
@@ -1088,7 +1109,8 @@ impl UiEvent {
             | UiEvent::ModelsLoaded { .. }
             | UiEvent::WandLog { .. }
             | UiEvent::SummaryDone { .. }
-            | UiEvent::WandDone { .. } => UiEventGroup::Wand,
+            | UiEvent::WandDone { .. }
+            | UiEvent::RepoTagsDone { .. } => UiEventGroup::Wand,
             UiEvent::TemplateLoaded { .. }
             | UiEvent::CodeSearchSettled { .. }
             | UiEvent::FocusRequested
@@ -1990,6 +2012,9 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
     let wands: std::sync::Arc<
         tokio::sync::Mutex<std::collections::HashMap<String, async_channel::Sender<()>>>,
     > = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    // The automatic README tag passes serialize: a scan that settles while one
+    // is still running waits, then skips the READMEs the cache by then holds.
+    let tag_scan_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
     // the NuGet watch service outlives its page; its snapshots forward as
     // UiEvents on the same bridge
@@ -2533,6 +2558,123 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     let _ = kill.send(()).await;
                 }
             }
+            NetCommand::TagRepos {
+                folders,
+                force,
+                manual,
+                choice,
+                warp_exe,
+            } => {
+                let evt_tx = evt_tx.clone();
+                let scan_lock = tag_scan_lock.clone();
+                tokio::spawn(async move {
+                    // a manual Status-card run never waits behind a scan's
+                    // batch; two automatic batches run one after the other
+                    let _pass = if manual {
+                        None
+                    } else {
+                        Some(scan_lock.lock().await)
+                    };
+                    let cache_path = warp_station_core::paths::AppPaths::ai_tag_cache_file();
+                    let mut cache = tokio::task::spawn_blocking({
+                        let cache_path = cache_path.clone();
+                        move || warp_station_core::tags::load_ai_tag_cache(&cache_path)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut client: Option<warp_station_core::warp::Client> = None;
+                    let mut unreachable: Option<String> = None;
+                    for folder in folders {
+                        let folder_text = folder.to_string_lossy().to_string();
+                        let name = folder
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let readme = tokio::task::spawn_blocking({
+                            let folder = folder.clone();
+                            move || warp_station_core::tags::read_readme(&folder)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        // no README, nothing for the prompt to read: silently
+                        // skipped by the background pass, but a manual request
+                        // must still answer or its busy label never clears
+                        let Some(readme) = readme else {
+                            if manual {
+                                let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
+                                    folder: folder_text,
+                                    tags: Vec::new(),
+                                    error: Some("this repository has no README to read".into()),
+                                    manual,
+                                });
+                            }
+                            continue;
+                        };
+                        if !force
+                            && cache
+                                .repos
+                                .get(&folder_text)
+                                .is_some_and(|entry| entry.readme_hash == readme.hash)
+                        {
+                            continue;
+                        }
+                        let prompt =
+                            warp_station_core::opencode::repo_tags_prompt(&name, &readme.text);
+                        if client.is_none() && unreachable.is_none() {
+                            match warp_station_core::warp::connect_or_launch(
+                                std::path::Path::new(&warp_exe),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(connected) => client = Some(connected),
+                                Err(err) => unreachable = Some(format!("{err:#}")),
+                            }
+                        }
+                        let result = match (client.as_mut(), unreachable.as_deref()) {
+                            (Some(client), _) => run_tag_prompt(client, &prompt, &choice).await,
+                            (None, Some(err)) => Err(err.to_string()),
+                            (None, None) => Err("warp-agent is unavailable".to_string()),
+                        };
+                        match result {
+                            Ok(answer) => {
+                                let tags = warp_station_core::tags::parse_ai_tags(&answer);
+                                cache.repos.insert(
+                                    folder_text.clone(),
+                                    warp_station_core::tags::AiTagCacheEntry {
+                                        readme_hash: readme.hash.clone(),
+                                    },
+                                );
+                                let cache_path = cache_path.clone();
+                                let cache_for_save = cache.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    warp_station_core::tags::save_ai_tag_cache(
+                                        &cache_path,
+                                        &cache_for_save,
+                                    )
+                                })
+                                .await;
+                                let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
+                                    folder: folder_text,
+                                    tags,
+                                    error: None,
+                                    manual,
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!("AI tags failed for {folder_text}: {err}");
+                                let _ = evt_tx.send_blocking(UiEvent::RepoTagsDone {
+                                    folder: folder_text,
+                                    tags: Vec::new(),
+                                    error: Some(err),
+                                    manual,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
             NetCommand::Worktrees { folder } => {
                 let evt_tx = evt_tx.clone();
                 // the kit shells out to git and the probe reads in-process:
@@ -2856,6 +2998,27 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
     if let Some(door) = &single_instance {
         crate::ipc::unpublish(door);
     }
+}
+
+/// One README tag prompt on the shared warp-agent door connection. The run
+/// stays out of warp-agent's own UI, like every other background generation.
+async fn run_tag_prompt(
+    client: &mut warp_station_core::warp::Client,
+    prompt: &str,
+    choice: &ModelChoice,
+) -> Result<String, String> {
+    let (_kill_tx, kill_rx) = async_channel::unbounded::<()>();
+    client
+        .run_prompt(
+            warp_station_core::warp::GENERAL,
+            prompt,
+            choice,
+            true,
+            |_| {},
+            kill_rx,
+        )
+        .await
+        .map_err(|err| format!("{err:#}"))
 }
 
 /// Builds a wand prompt for the kind from local git state.

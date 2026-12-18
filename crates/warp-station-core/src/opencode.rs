@@ -125,6 +125,26 @@ Repository activity:
 {repos}
 "##,
     },
+    PromptTemplate {
+        id: "repo-tags",
+        title: "Repository tags",
+        file_name: "repo-tags.md",
+        placeholders: &["{repo_name}", "{readme}"],
+        default: r#"You are a repository tagger. Given a repository's name and README, return the tags that describe what the project is and does.
+
+RULES:
+- Output ONLY a JSON array of 2-5 short lowercase tags describing what the project is or does
+- Each tag has 1-2 words, with hyphens instead of spaces
+- Never use generic words like "code", "project", "software", or "repository"
+- Do not repeat the repo name as a tag
+- Prefer concrete topics, tools, and purposes over implementation details
+- Output ONLY the JSON array — no markdown fences, no explanation
+
+INPUT:
+Repository: {repo_name}
+README: {readme}
+"#,
+    },
 ];
 
 fn template_by_id(id: &str) -> Option<&'static PromptTemplate> {
@@ -241,6 +261,14 @@ pub fn daily_summary_prompt(date_label: &str, repositories_block: &str) -> Strin
     fill_placeholders(
         &load_template("daily-summary-all"),
         &[("{date}", date_label), ("{repos}", repositories_block)],
+    ) + NO_TOOLS_SUFFIX
+}
+
+/// The repo-tags wand's filled prompt (README-derived repository tags).
+pub fn repo_tags_prompt(repo_name: &str, readme: &str) -> String {
+    fill_placeholders(
+        &load_template("repo-tags"),
+        &[("{repo_name}", repo_name), ("{readme}", readme)],
     ) + NO_TOOLS_SUFFIX
 }
 
@@ -616,10 +644,10 @@ mod tests {
     }
 
     #[test]
-    fn registry_lists_the_three_builder_templates() {
+    fn registry_lists_the_builder_templates() {
         assert_eq!(
             PROMPT_TEMPLATES.iter().map(|t| t.id).collect::<Vec<_>>(),
-            ["commit-message", "readme", "daily-summary-all"]
+            ["commit-message", "readme", "daily-summary-all", "repo-tags"]
         );
         // the registry's files are exactly the ones the builders load
         assert!(template_path("commit-message").is_some_and(|p| p.ends_with("commit-message.md")));
@@ -627,7 +655,12 @@ mod tests {
         assert!(
             template_path("daily-summary-all").is_some_and(|p| p.ends_with("daily-summary-all.md"))
         );
+        assert!(template_path("repo-tags").is_some_and(|p| p.ends_with("repo-tags.md")));
         assert!(template_path("unknown").is_none());
+        let tags = template_by_id("repo-tags").expect("repo tags template registered");
+        assert_eq!(tags.title, "Repository tags");
+        assert_eq!(tags.file_name, "repo-tags.md");
+        assert_eq!(tags.placeholders, ["{repo_name}", "{readme}"].as_slice());
         // every default documents its own placeholders
         for template in PROMPT_TEMPLATES {
             assert!(
@@ -642,6 +675,33 @@ mod tests {
                     template.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repo_tags_builder_fills_readme_and_guards_tools() {
+        let _guard = crate::test_support::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = tempfile::tempdir().expect("scratch home");
+        // SAFETY: process-global env, held only for this test's body; the
+        // lock keeps the sibling builder tests from reading this HOME
+        let original = std::env::var("HOME").ok();
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        let prompt = repo_tags_prompt("my-app", "A CLI for static sites. {repo_name}");
+        assert!(prompt.contains("Repository: my-app"));
+        assert!(prompt.contains("README: A CLI for static sites. {repo_name}"));
+        assert_eq!(
+            prompt.matches("{repo_name}").count(),
+            1,
+            "a placeholder-looking token in the README stays literal"
+        );
+        assert!(prompt.ends_with(NO_TOOLS_SUFFIX));
+
+        match original {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
         }
     }
 

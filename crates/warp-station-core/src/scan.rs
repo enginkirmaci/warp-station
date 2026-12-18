@@ -1,8 +1,9 @@
 //! Repo discovery: walks configured folders to the depth the caller asks for —
 //! the listing scan takes `repos.max_scan_depth`, the Add-Repositories dialog
 //! takes its own stepper, and both clamp to [MAX_SCAN_DEPTH] — honoring
-//! leaf-name exclusions, and auto-tags repos whose path contains the platform
-//! folder name.
+//! leaf-name exclusions, and auto-tags every repo: the platform folder name
+//! when the path contains it, plus the derived root, parent-folder and
+//! language tags from `crate::tags`.
 
 use crate::settings::ReposSettings;
 use std::path::{Path, PathBuf};
@@ -84,6 +85,11 @@ pub fn scan(settings: &ReposSettings, max_depth: Option<i32>) -> RepoScanResult 
             let mut tags = Vec::new();
             if path_str.to_lowercase().contains(&platform.to_lowercase()) {
                 tags.push(PLATFORM_TAG.to_string());
+            }
+            for tag in crate::tags::derived_tags(parent, Some(root_path)) {
+                if !tags.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
+                    tags.push(tag);
+                }
             }
             repos.push(ScannedRepo {
                 name: parent
@@ -246,7 +252,11 @@ mod tests {
             result.repos[0].solution_path.as_deref(),
             tmp.join("repo-a").join("a.slnx").to_str()
         );
-        assert!(result.repos[0].tags.is_empty());
+        let parent_tag = tmp
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert_eq!(result.repos[0].tags, vec![parent_tag, "csharp".to_string()]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -327,7 +337,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("platform/repo-p/.git")).unwrap();
         let result = scan(&settings(vec![tmp.to_string_lossy().to_string()]), Some(3));
-        assert_eq!(result.repos[0].tags, vec![PLATFORM_TAG.to_string()]);
+        let root_tag = tmp
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            result.repos[0].tags,
+            vec![PLATFORM_TAG.to_string(), root_tag]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_derives_root_folder_and_language_tags() {
+        let tmp = std::env::temp_dir().join(format!("dt-scan-derived-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("work");
+        let repo = root.join("group").join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+
+        let result = scan(&settings(vec![root.to_string_lossy().to_string()]), Some(3));
+        assert_eq!(result.repos.len(), 1);
+        assert_eq!(
+            result.repos[0].tags,
+            vec!["work".to_string(), "group".to_string(), "rust".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scan_root_equal_to_the_repo_tags_parent_folder_and_language_only() {
+        let tmp = std::env::temp_dir().join(format!("dt-scan-root-eq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("work").join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "").unwrap();
+
+        let result = scan(&settings(vec![repo.to_string_lossy().to_string()]), Some(1));
+        assert_eq!(result.repos.len(), 1);
+        assert_eq!(
+            result.repos[0].tags,
+            vec!["work".to_string(), "rust".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

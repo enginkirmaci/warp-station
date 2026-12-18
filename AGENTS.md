@@ -43,6 +43,14 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   new app.
 - **Settings.** Repo tags live in `settings.json` (`repos.repo_tags`), not in
   the cache. The contract is `../../docs/agents/settings-schema.md`.
+- **Automatic tags.** Every scan derives folder, root, language and platform
+  tags; `repos.auto_tag_with_ai` (off by default) gates only the README AI
+  tags, which run in the background during scans. When the switch is off or
+  warp-agent is unavailable the Status card's **Tag with AI** action is hidden;
+  when shown it forces a fresh README run for that repo. AI tags merge into
+  `repos.repo_tags` beside manual tags, adding only missing ones and never
+  removing existing tags. The README content-hash cache in
+  `~/.warp/station/cache/ai_tags.json` is regenerable.
 - **Folder groups.** `repos.group_repos_by_root` groups each repo under the
   folder `repos.group_root_depth` levels above it; scan roots only decide
   membership. A repo outside every root lands in "Other".

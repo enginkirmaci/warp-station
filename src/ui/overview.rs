@@ -748,15 +748,18 @@ pub(crate) fn display_path(repo: &RepoEntry) -> String {
     path
 }
 
-fn tag_row(
-    repo: &RepoEntry,
-    page: &Entity<ReposPage>,
-    tag_draft: Option<&Entity<InputState>>,
-    entities: &Entity<Store>,
-    folder: &str,
-    window: &Window,
-    cx: &App,
-) -> AnyElement {
+/// What the tag row needs besides the repo: the page's inline editor, the
+/// store, and whether the AI tags action is available or already running.
+struct TagRow<'a> {
+    page: &'a Entity<ReposPage>,
+    tag_draft: Option<&'a Entity<InputState>>,
+    entities: &'a Entity<Store>,
+    folder: &'a str,
+    ai_tags: bool,
+    ai_busy: bool,
+}
+
+fn tag_row(repo: &RepoEntry, target: &TagRow, window: &Window, cx: &App) -> AnyElement {
     let mut row = div()
         .flex()
         .items_center()
@@ -764,9 +767,9 @@ fn tag_row(
         .gap(px(6.))
         .min_h(px(24.));
     for tag in repo.tags.iter().filter(|tag| !is_system_tag(tag)) {
-        row = row.child(tag_chip(tag, entities, folder));
+        row = row.child(tag_chip(tag, target.entities, target.folder));
     }
-    if let Some(input) = tag_draft {
+    if let Some(input) = target.tag_draft {
         // the prototype's compact tag box: `.field`, 26 high and 120 wide
         let handle = input.read(cx).focus_handle(cx);
         row = row.child(
@@ -781,7 +784,7 @@ fn tag_row(
             ),
         );
     } else {
-        let target = page.clone();
+        let page = target.page.clone();
         row = row.child(
             div()
                 .id("insp-add-tag")
@@ -795,10 +798,62 @@ fn tag_row(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::accent_ink())
                 .on_click(move |_, _, cx| {
-                    target.update(cx, |this, cx| this.begin_tag_edit(cx));
+                    page.update(cx, |this, cx| this.begin_tag_edit(cx));
                 })
                 .child("Add tag"),
         );
+        if target.ai_tags {
+            let store = target.entities.clone();
+            let folder = target.folder.to_string();
+            let busy = target.ai_busy;
+            row = row.child(
+                div()
+                    .id("insp-ai-tags")
+                    .debug_selector(|| "insp-ai-tags".into())
+                    .a11y_button(if busy {
+                        "Tagging with AI"
+                    } else {
+                        "Tag with AI"
+                    })
+                    .tooltip(crate::ui::tooltip_text(
+                        "Read the README and add tags with warp-agent",
+                    ))
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if busy {
+                        theme::text_muted()
+                    } else {
+                        theme::accent_ink()
+                    })
+                    .when(busy, |button| {
+                        button.child(status_spinner(
+                            SharedString::from("insp-ai-tags-spin"),
+                            "icons/icon-spinner.svg",
+                            px(theme::icon_tiny()),
+                            theme::text_muted(),
+                        ))
+                    })
+                    .when(!busy, |button| {
+                        button.child(icon(
+                            "icons/icon-wand.svg",
+                            px(theme::icon_tiny()),
+                            theme::accent_ink(),
+                        ))
+                    })
+                    .on_click(move |_, _, cx| {
+                        if busy {
+                            return;
+                        }
+                        store.update(cx, |s, cx| s.generate_repo_tags(&folder, cx));
+                    })
+                    .child(if busy { "Tagging…" } else { "Tag with AI" }),
+            );
+        }
     }
     row.into_any_element()
 }
@@ -1003,16 +1058,24 @@ fn status_section(
         .text_ellipsis()
         .child(last_commit);
 
+    let ai_tags =
+        store.settings_with(|settings| settings.repos.auto_tag_with_ai) && store.wand_available();
+    let tags = TagRow {
+        page,
+        tag_draft,
+        entities,
+        folder,
+        ai_tags,
+        ai_busy: store.repo_tags_busy(folder),
+    };
+
     shell::card()
         .pb_2()
         .child(shell::card_head("Status"))
         .child(fact("Branch", branch_line))
         .child(fact("Sync", sync))
         .child(fact("Last commit", last_commit_line))
-        .child(fact(
-            "Tags",
-            tag_row(repo, page, tag_draft, entities, folder, window, cx),
-        ))
+        .child(fact("Tags", tag_row(repo, &tags, window, cx)))
         .into_any_element()
 }
 

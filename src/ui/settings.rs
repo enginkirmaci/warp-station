@@ -93,7 +93,7 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 10] = [
         "Repositories",
         "settings-list",
         "Repository list",
-        "Grouping and automatic refresh",
+        "Grouping, tags and automatic refresh",
     ),
     (
         Section::Workflow,
@@ -164,6 +164,9 @@ pub struct SettingsPage {
     group_depth: usize,
     auto_refresh_on_focus: bool,
     auto_refresh_minutes: Entity<InputState>,
+    /// Tag scanned repositories from their README with warp-agent; folder and
+    /// language tags are derived regardless of this switch.
+    auto_tag_with_ai: bool,
     // Git
     branch_name_prefix: Entity<InputState>,
     // Workflow
@@ -248,7 +251,10 @@ fn save_effects(before: &AppSettings, after: &AppSettings) -> SaveEffects {
         || before.repos.git_folder_pattern != after.repos.git_folder_pattern
         || before.repos.solution_file_pattern != after.repos.solution_file_pattern
         || before.repos.platform_folder_name != after.repos.platform_folder_name
-        || before.repos.max_scan_depth != after.repos.max_scan_depth;
+        || before.repos.max_scan_depth != after.repos.max_scan_depth
+        // toggling the AI tags on (or off) rescans so the background tag pass
+        // starts (or stops) without waiting for the next refresh
+        || before.repos.auto_tag_with_ai != after.repos.auto_tag_with_ai;
     let github = before.repos.enable_github != after.repos.enable_github
         || before.repos.github_executable != after.repos.github_executable;
     let azure = before.repos.enable_azure_devops != after.repos.enable_azure_devops
@@ -774,6 +780,7 @@ impl SettingsPage {
                     .map(|minutes| minutes.to_string())
                     .unwrap_or_default(),
             ),
+            auto_tag_with_ai: repos.auto_tag_with_ai,
             branch_name_prefix: field(window, cx, &repos.branch_name_prefix),
             flow_auto_advance: settings.workflow.auto_advance,
             flow_open_pull: settings.workflow.open_pull_request_after_push,
@@ -1091,6 +1098,7 @@ impl SettingsPage {
         let branch_prefix = Self::value(&self.branch_name_prefix, cx);
         let group_by_root = self.group_by_root;
         let group_depth = self.group_depth;
+        let auto_tag_with_ai = self.auto_tag_with_ai;
         let code_search_enabled = self.enable_code_search;
         let code_search_exe = Self::value(&self.code_search_executable, cx);
 
@@ -1124,6 +1132,7 @@ impl SettingsPage {
                 s.repos.group_root_depth = Some(group_depth as u8);
                 s.repos.auto_refresh_on_focus = auto_refresh_on_focus;
                 s.repos.auto_refresh_minutes = auto_refresh_minutes;
+                s.repos.auto_tag_with_ai = auto_tag_with_ai;
                 // enabled stays absent: absence IS the enabled state, so the
                 // only meaningful write is the opt-out
                 s.repos.enable_code_search = (!code_search_enabled).then_some(false);
@@ -1729,6 +1738,20 @@ impl SettingsPage {
                     }),
                 );
                 rows.filtered(auto_refresh_minutes_row(self, window, cx, false));
+                rows.topic("Tags");
+                rows.switch_row_with_desc(
+                    "set-auto-tag-ai",
+                    "Tag repositories with AI",
+                    "settings-row-Tag repositories with AI".to_string(),
+                    "During a scan, tag each repository from its README with warp-agent; folder and language tags always come from the scan",
+                    self.auto_tag_with_ai,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.auto_tag_with_ai = !this.auto_tag_with_ai;
+                        this.save(cx);
+                        cx.notify();
+                    }),
+                );
             }
             Section::Workflow => {
                 // the branch name, then what the app does with the branch

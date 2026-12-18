@@ -426,6 +426,10 @@ pub struct Store {
     /// Requests waiting for the one wand slot, oldest first; the live run's
     /// end starts the next.
     pub wand_queue: std::collections::VecDeque<WandRequest>,
+    /// Folders with a Status-card AI tag run in flight; the tag action shows
+    /// a busy label while its folder is in here. The background scan pass does
+    /// not take this slot, so its work never blocks (or reads as) a click.
+    ai_tag_busy: std::collections::HashSet<String>,
     /// warp-agent's harness options; the door is the source, with a built-in
     /// fallback until its first answer or a cache exists.
     pub harnesses: Vec<warp_station_core::opencode::CatalogHarness>,
@@ -734,6 +738,7 @@ impl Store {
             readme_draft: None,
             wand_drafts: std::collections::HashMap::new(),
             wand_queue: std::collections::VecDeque::new(),
+            ai_tag_busy: std::collections::HashSet::new(),
             harnesses,
             harness_states: Vec::new(),
             catalog,
@@ -1152,6 +1157,9 @@ impl Store {
                 self.list_version += 1;
                 self.scanning = false;
                 self.reproject();
+                // The AI README tag pass rides a settle: the net thread skips
+                // every repository whose README hash the cache already holds.
+                self.kick_auto_tags();
                 // Explicit scans (launch, Refresh, registration) re-probe the
                 // whole list so every row's badges are current. The automatic
                 // pass already reloads the selected repo's status through its
@@ -2634,6 +2642,48 @@ impl Store {
                 // starts now
                 self.start_next_wand(cx);
             }
+            UiEvent::RepoTagsDone {
+                folder,
+                tags,
+                error,
+                manual,
+            } => {
+                if manual {
+                    self.ai_tag_busy.remove(&folder);
+                }
+                let name = self.repo_name(&folder);
+                if let Some(err) = error {
+                    tracing::warn!("AI tags failed for {folder}: {err}");
+                    if manual {
+                        self.notify_error(format!("Could not generate tags for {name}"));
+                    }
+                } else {
+                    let added = match self
+                        .repos
+                        .iter_mut()
+                        .find(|repo| repo.folder_path.to_string_lossy() == folder)
+                    {
+                        Some(repo) => warp_station_core::tags::merge_tags(&mut repo.tags, &tags),
+                        None => 0,
+                    };
+                    if added > 0 {
+                        self.reproject();
+                        // the README hash cache is already on disk, and an AI
+                        // run is expensive: write the tags now, not after a
+                        // debounce that a close could outrun
+                        self.save_cache_now();
+                    }
+                    if manual {
+                        if added == 0 {
+                            self.notify_info(format!("No new tags for {name}"));
+                        } else {
+                            let noun = if added == 1 { "tag" } else { "tags" };
+                            self.notify_success(format!("Added {added} AI {noun} to {name}"));
+                        }
+                    }
+                }
+                cx.notify();
+            }
             // unreachable through the dispatcher: `group()` and this match
             // are the two halves of one mapping, and `debug_assert_eq!` above
             // catches a drift between them in a debug build
@@ -3533,6 +3583,74 @@ impl Store {
     /// True when the AI surface can run (gates every wand button).
     pub fn wand_available(&self) -> bool {
         self.warp_ready().is_some()
+    }
+
+    /// True while the Status card's AI tags action for this repository is
+    /// waiting on its manual run.
+    pub fn repo_tags_busy(&self, folder: &str) -> bool {
+        self.ai_tag_busy.contains(folder)
+    }
+
+    /// The Status card's "AI tags": one forced README run for this repository.
+    /// The action is hidden unless `repos.auto_tag_with_ai` is on and
+    /// warp-agent can run; the gate is checked here too, like the wand launch.
+    pub fn generate_repo_tags(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if !self.settings().repos.auto_tag_with_ai || self.ai_tag_busy.contains(folder) {
+            return;
+        }
+        match self.wand_launch() {
+            Ok((exe, choice)) => {
+                self.ai_tag_busy.insert(folder.to_string());
+                self.send_net(NetCommand::TagRepos {
+                    folders: vec![std::path::PathBuf::from(folder)],
+                    force: true,
+                    manual: true,
+                    choice,
+                    warp_exe: exe.to_string_lossy().to_string(),
+                });
+                cx.notify();
+            }
+            Err(message) => {
+                self.notify_error(message);
+                cx.notify();
+            }
+        }
+    }
+
+    /// After a listing scan: queue the background README tag pass for the
+    /// live repositories, when the AI tag switch is on and warp-agent can
+    /// run. The net thread skips every README whose content hash the cache
+    /// already holds; folder, root, language and platform tags are already on
+    /// the entries from the scan itself.
+    fn kick_auto_tags(&mut self) {
+        let settings = self.settings();
+        if !settings.repos.auto_tag_with_ai {
+            return;
+        }
+        let Some(exe) = self.warp_ready() else {
+            return;
+        };
+        let folders: Vec<std::path::PathBuf> = self
+            .repos
+            .iter()
+            .filter(|repo| !repo.is_archived())
+            .filter(|repo| {
+                let folder = repo.folder_path.to_string_lossy();
+                !self.ai_tag_busy.contains(folder.as_ref())
+            })
+            .map(|repo| repo.folder_path.clone())
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        let choice = warp_station_core::warp::ModelChoice::from_settings(&settings);
+        self.send_net(NetCommand::TagRepos {
+            folders,
+            force: false,
+            manual: false,
+            choice,
+            warp_exe: exe.to_string_lossy().to_string(),
+        });
     }
 
     /// Opens a repo as a warp-agent workspace (added there when missing).

@@ -1025,6 +1025,96 @@ fn auto_refresh_rows_toggle_and_persist(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The repository-list card's "Tag repositories with AI" switch: a click
+/// flips and persists `repos.auto_tag_with_ai`, and saving requests a scan so
+/// the background AI tag pass starts without a separate Refresh press.
+#[gpui_kit::gpui::test]
+fn auto_tag_with_ai_switch_toggles_and_persists(cx: &mut TestAppContext) {
+    use warp_station::net::NetCommand;
+
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-auto-tag-switch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).unwrap();
+    // SAFETY: process-global env; set before the store reads settings;
+    // serialized against the sibling HOME probes by HOME_ENV_LOCK
+    unsafe {
+        std::env::set_var("HOME", &home);
+        // USERPROFILE too: Windows resolves the data root from it first
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
+
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        );
+        // the constructor's startup scan is not this probe's subject
+        store.scanning = false;
+        store
+    });
+    while net_rx.try_recv().is_ok() {}
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2400.)),
+        |window, cx| SettingsPage::new(store, window, cx),
+    );
+    let wcx = gpui::VisualTestContext::from_window(handle.into(), cx).into_mut();
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(wcx, "settings-list");
+
+    assert!(
+        wcx.debug_bounds("settings-row-Tag repositories with AI")
+            .is_some(),
+        "the AI tags switch row renders in the repository-list section"
+    );
+
+    // the row ends with its control: a click near the right edge flips it,
+    // and the toggle commits itself
+    let row = wcx
+        .debug_bounds("settings-row-Tag repositories with AI")
+        .expect("AI tags switch row bounds");
+    wcx.simulate_click(
+        gpui::point(row.right() - gpui::px(20.), row.center().y),
+        gpui::Modifiers::default(),
+    );
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    let json = std::fs::read_to_string(&scratch).expect("saved settings");
+    assert!(
+        json.contains("\"auto_tag_with_ai\": true"),
+        "the AI tags switch persisted (got {json})"
+    );
+
+    let mut scans = 0;
+    while let Ok(command) = net_rx.try_recv() {
+        if matches!(command, NetCommand::Scan { .. }) {
+            scans += 1;
+        }
+    }
+    assert_eq!(
+        scans, 1,
+        "turning AI tagging on rescans so the background tag pass starts"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The group-depth picker: it renders only while grouping is on, a segment
 /// click selects that depth, and Save persists GroupRootDepth — still
 /// without a rescan, like the grouping toggle.

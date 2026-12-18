@@ -42,6 +42,11 @@ impl AppPaths {
     pub fn models_cache_file() -> PathBuf {
         Self::app_dir().join("cache").join("models.json")
     }
+    /// The README content-hash cache for AI-derived repo tags. Regenerable:
+    /// deleting it only makes the next AI tag pass run again.
+    pub fn ai_tag_cache_file() -> PathBuf {
+        Self::app_dir().join("cache").join("ai_tags.json")
+    }
     /// The per-branch flow record behind the Changes strip. Regenerable: it
     /// carries no user setting and a deleted file only loses the strip's
     /// remembered step until the passes answer again.
@@ -104,6 +109,10 @@ mod tests {
         assert_eq!(
             AppPaths::models_cache_file(),
             AppPaths::app_dir().join("cache").join("models.json")
+        );
+        assert_eq!(
+            AppPaths::ai_tag_cache_file(),
+            AppPaths::app_dir().join("cache").join("ai_tags.json")
         );
         assert_eq!(AppPaths::notes_dir(), home().join("notes"));
     }

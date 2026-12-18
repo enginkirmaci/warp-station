@@ -29,6 +29,7 @@ pub mod repo_store;
 pub mod scan;
 pub mod settings;
 pub mod snapit;
+pub mod tags;
 pub mod terminal;
 pub mod warp;
 pub mod warp_notes;
