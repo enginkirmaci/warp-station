@@ -3441,7 +3441,7 @@ fn the_repo_head_menu_prints_the_alt_chords(cx: &mut TestAppContext) {
         "archive prints the sheet's Alt A"
     );
     assert!(
-        cx.debug_bounds("insp-menu-refresh").is_some(),
+        cx.debug_bounds("insp-menu-copy-path").is_some(),
         "a row with no binding still draws"
     );
     assert!(

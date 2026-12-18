@@ -460,10 +460,26 @@ pub fn compare(folder: &Path, base: &str, head: &str) -> Option<ComparePreview> 
         for (file, delta) in files.iter_mut().zip(diff.deltas()) {
             file.status_code = delta_letter(delta.status()).to_string();
         }
+        let patches = files
+            .iter()
+            .map(|file| {
+                (
+                    file.path.clone(),
+                    patch_for_path(
+                        &diff,
+                        &file.path,
+                        FILE_PATCH_READ_CAP,
+                        PATCH_TRUNCATION_SUFFIX,
+                    )
+                    .unwrap_or_default(),
+                )
+            })
+            .collect();
         Some(ComparePreview {
             files,
             commits: compare_commits(repo, head_oid, merge_base),
             stats_truncated,
+            patches,
         })
     })
     .flatten()
@@ -2601,7 +2617,7 @@ mod compare_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let repo = git2::Repository::init(&dir).unwrap();
         repo.set_head("refs/heads/main").ok();
-        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("base.txt"), "base\nsecond\nthird\nfourth\n").unwrap();
         let sig = git2::Signature::now("t", "t@example.com").unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(Path::new("base.txt")).unwrap();
@@ -2645,6 +2661,61 @@ mod compare_tests {
         assert!(preview.commits[0].committed_at.is_some());
         assert_eq!(preview.line_counts(), Some((3, 0)));
         assert!(!preview.stats_truncated);
+        assert_eq!(preview.patches.len(), preview.files.len());
+        let patch = preview.patch_for("feat.txt").expect("feat.txt patch");
+        assert!(
+            patch.contains("diff --git a/feat.txt b/feat.txt"),
+            "{patch}"
+        );
+        assert!(patch.contains("@@ -0,0 +1,3 @@"), "{patch}");
+        assert!(patch.contains("+one\n+two\n+three"), "{patch}");
+        assert!(preview.patch_for("missing.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rename detection runs before patches are built, so a renamed file is
+    /// keyed by its new row path and its patch carries the rename headers.
+    #[test]
+    fn a_renamed_file_patch_is_keyed_by_its_new_path() {
+        let dir = forked_repo("rename");
+        let repo = git2::Repository::open(&dir).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        std::fs::remove_file(dir.join("base.txt")).unwrap();
+        std::fs::write(dir.join("renamed.txt"), "base\nsecond\nthird\nchanged\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("base.txt")).unwrap();
+        index.add_path(Path::new("renamed.txt")).unwrap();
+        index.write().unwrap();
+        let feat = repo
+            .find_commit(repo.revparse_single("feat").unwrap().id())
+            .unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(
+            Some("refs/heads/feat"),
+            &sig,
+            &sig,
+            "rename base",
+            &tree,
+            &[&feat],
+        )
+        .unwrap();
+
+        let preview = compare(&dir, "main", "feat").expect("a compare");
+        let renamed = preview
+            .files
+            .iter()
+            .find(|file| file.path == "renamed.txt")
+            .expect("the renamed row");
+        assert_eq!(renamed.status_code, "R");
+        assert!(preview.files.iter().all(|file| file.path != "base.txt"));
+        let patch = preview
+            .patch_for("renamed.txt")
+            .expect("the patch under the new path");
+        assert!(patch.contains("rename from base.txt"), "{patch}");
+        assert!(patch.contains("rename to renamed.txt"), "{patch}");
+        assert!(patch.contains("-fourth"), "{patch}");
+        assert!(patch.contains("+changed"), "{patch}");
+        assert!(preview.patch_for("base.txt").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

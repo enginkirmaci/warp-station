@@ -583,7 +583,7 @@ impl ReposPage {
         }
         self.views
             .changes
-            .update(cx, crate::ui::changes::ChangesView::dismiss_menus)
+            .update(cx, crate::ui::changes::ChangesView::dismiss_escape)
     }
 
     /// Opens the selected repository's Stash sheet from the palette. The
@@ -823,7 +823,7 @@ impl Render for ReposPage {
         self.store.update(cx, |store, _| {
             store.pane_width = pane_width;
         });
-        let strip = self.render_strip(cx);
+        let strip = self.render_strip(list_visible, list_width, cx);
         let page = cx.entity();
         let list_rows = {
             let store = self.store.read(cx);
@@ -920,43 +920,31 @@ impl Render for ReposPage {
 }
 
 impl ReposPage {
-    /// The strip of opened repositories over the panes.
-    fn render_strip(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The stage's top bar: the list column's own heading with Add repo and
+    /// Clone over the list, then the strip of opened repositories directly
+    /// above the repository view. A hidden list takes its heading with it.
+    fn render_strip(
+        &mut self,
+        list_visible: bool,
+        list_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let store = self.store.read(cx);
         let active = store.active_repo_tab.clone();
-        // the strip's children count from Repositories
+        // the strip's children are the opened repo tabs only
         let active_ix = active
             .as_ref()
-            .and_then(|folder| store.repo_tabs.iter().position(|tab| &tab.folder == folder))
-            .map(|ix| ix + 1);
+            .and_then(|folder| store.repo_tabs.iter().position(|tab| &tab.folder == folder));
         if std::mem::replace(&mut self.strip_active, active_ix) != active_ix {
             self.strip_scroll.scroll_to_item(active_ix.unwrap_or(0));
         }
-        let home_target = self.store.clone();
         let mut strip = shell::tab_strip()
             .id("repo-tab-strip")
             .debug_selector(|| "repo-tab-strip".into())
+            .flex_1()
+            .min_w_0()
             .overflow_x_scroll()
-            .track_scroll(&self.strip_scroll)
-            .child(
-                shell::strip_tab(
-                    "repo-tab-home",
-                    "Repositories",
-                    active.is_none(),
-                    theme::surface(),
-                )
-                .debug_selector(|| "repo-tab-home".into())
-                .flex_shrink_0()
-                .on_click(move |_, _, cx| {
-                    home_target.update(cx, |s, cx| s.show_repo_tab(None, cx));
-                })
-                .child(icon(
-                    "icons/icon-folder.svg",
-                    px(theme::icon_small()),
-                    theme::text_dim(),
-                ))
-                .child("Repositories"),
-            );
+            .track_scroll(&self.strip_scroll);
         for (ix, tab) in store.repo_tabs.iter().enumerate() {
             let selected = active.as_deref() == Some(tab.folder.as_str());
             let repo = store
@@ -1078,7 +1066,94 @@ impl ReposPage {
                 ),
             ));
         }
-        strip.into_any_element()
+        let mut bar = div().flex().flex_row().flex_none().items_center();
+        if list_visible {
+            let home_target = self.store.clone();
+            let heading = div()
+                .id("repo-tab-home")
+                .debug_selector(|| "repo-tab-home".into())
+                .a11y_button("All repositories")
+                .tooltip(crate::ui::tooltip_text("All repositories"))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .h(px(30.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .hover(|d| d.bg(theme::panel()))
+                .on_click(move |_, _, cx| {
+                    home_target.update(cx, |s, cx| s.show_repo_tab(None, cx));
+                })
+                .child(icon(
+                    "icons/icon-folder.svg",
+                    px(theme::icon_medium()),
+                    theme::text_dim(),
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(theme::font_list_title()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child("Repositories"),
+                );
+            let add = icon_action(
+                "add-repo-button",
+                "Add repo",
+                "Add repo",
+                "icons/icon-plus.svg",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    let depth = this
+                        .store
+                        .read(cx)
+                        .settings_with(|settings| settings.repos.max_scan_depth);
+                    this.dialog = Some(Dialog::AddRepo(AddRepoDialog::new(window, depth, cx)));
+                    cx.notify();
+                }),
+            );
+            let cloning = !self.store.read(cx).cloning.is_empty();
+            let clone = icon_action(
+                "clone-button",
+                "Clone",
+                "Cloning",
+                "icons/icon-cloud-download.svg",
+                cloning,
+                cx.listener(|this, _, window, cx| {
+                    let store = this.store.clone();
+                    this.dialog = Some(Dialog::Clone(CloneDialog::new(&store, window, cx)));
+                    cx.notify();
+                }),
+            );
+            let lead_height =
+                warpui_kit_core::shell::scaled(warpui_kit_core::shell::TAB_STRIP_HEIGHT);
+            bar = bar.child(
+                div()
+                    .debug_selector(|| "repo-tab-lead".into())
+                    .w(px(list_width))
+                    .flex_none()
+                    .min_w_0()
+                    .h(px(lead_height))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(heading)
+                    .child(div().flex_1().min_w_0())
+                    .child(add)
+                    .child(clone),
+            );
+        }
+        bar.child(strip).into_any_element()
     }
 
     /// The page's pointer card over a scrim: a press anywhere else or Escape
@@ -1241,7 +1316,7 @@ impl ReposPage {
         remove_armed: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let (favorite, archived, url) = {
+        let (favorite, archived, github_url, azure_url) = {
             let store = self.store.read(cx);
             let Some(repo) = store
                 .repos
@@ -1251,10 +1326,21 @@ impl ReposPage {
                 self.page_menu = None;
                 return None;
             };
+            let (enable_github, enable_azure) = store.settings_with(|settings| {
+                (
+                    settings.repos.enable_github,
+                    settings.repos.enable_azure_devops,
+                )
+            });
             (
                 repo.is_favorite(),
                 repo.is_archived(),
-                crate::ui::overview::repo_web_url(store, repo),
+                enable_github
+                    .then(|| crate::ui::overview::repo_web_url(store, repo))
+                    .flatten(),
+                enable_azure
+                    .then(|| crate::ui::overview::repo_azure_url(store, repo))
+                    .flatten(),
             )
         };
         let mut card = crate::ui::pull_request::menu_shell("repo-row-menu");
@@ -1282,10 +1368,20 @@ impl ReposPage {
             folder,
             ReposPage::close_page_menu,
         ));
-        if let Some(url) = url {
+        if let Some(url) = github_url {
             let page = cx.entity();
             card = card.child(crate::ui::overview::verb_row(
                 crate::ui::overview::RepoVerb::OpenGitHub(url),
+                &self.store,
+                &page,
+                folder,
+                ReposPage::close_page_menu,
+            ));
+        }
+        if let Some(url) = azure_url {
+            let page = cx.entity();
+            card = card.child(crate::ui::overview::verb_row(
+                crate::ui::overview::RepoVerb::OpenAzure(url),
                 &self.store,
                 &page,
                 folder,
@@ -1429,35 +1525,11 @@ impl ReposPage {
                 "icons/icon-refresh.svg",
                 scanning,
                 move |_, _, cx| {
-                    store_refresh.update(cx, |s, cx| s.refresh(cx));
+                    store_refresh.update(cx, |s, cx| {
+                        s.refresh(cx);
+                        s.refresh_panel(cx);
+                    });
                 },
-            ))
-            .child(icon_action(
-                "add-repo-button",
-                "Add repo",
-                "Add repo",
-                "icons/icon-plus.svg",
-                false,
-                cx.listener(|this, _, window, cx| {
-                    let depth = this
-                        .store
-                        .read(cx)
-                        .settings_with(|settings| settings.repos.max_scan_depth);
-                    this.dialog = Some(Dialog::AddRepo(AddRepoDialog::new(window, depth, cx)));
-                    cx.notify();
-                }),
-            ))
-            .child(icon_action(
-                "clone-button",
-                "Clone",
-                "Cloning",
-                "icons/icon-cloud-download.svg",
-                !self.store.read(cx).cloning.is_empty(),
-                cx.listener(|this, _, window, cx| {
-                    let store = this.store.clone();
-                    this.dialog = Some(Dialog::Clone(CloneDialog::new(&store, window, cx)));
-                    cx.notify();
-                }),
             ));
 
         // The summary line: what needs a hand first, then the two totals that
@@ -1935,6 +2007,7 @@ fn icon_action(
         .on_click(on_click)
         .child(if busy {
             div()
+                .debug_selector(move || format!("{id}-busy"))
                 .flex()
                 .items_center()
                 .gap_1p5()

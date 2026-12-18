@@ -629,11 +629,12 @@ fn prompt_templates_list_edit_reset(cx: &mut TestAppContext) {
     wcx.update(|window, cx| drop(window.draw(cx)));
     click(&mut wcx, "settings-ai");
 
-    // the three registry rows render; none is customized yet
+    // the four registry rows render; none is customized yet
     for selector in [
         "template-row-commit-message",
         "template-row-readme",
         "template-row-daily-summary-all",
+        "template-row-pull-request-description",
     ] {
         assert!(wcx.debug_bounds(selector).is_some(), "{selector} renders");
     }

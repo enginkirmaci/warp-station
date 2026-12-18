@@ -1,14 +1,15 @@
-//! The diff viewer's shared controls: the header's wrap and unified/split
-//! toggles, the pinned horizontal bars under the body, the Copy-menu wrapper
-//! and the one empty state. Changes, History and the pull request's Files and
-//! Commits tabs all draw these, so the choice a user makes in one of them holds
-//! in the rest — the mode and the wrap are settings, not per-view state.
+//! The diff viewer's shared controls: the header's wrap, unified/split and
+//! expand/restore toggles, the pinned horizontal bars under the body, the
+//! Copy-menu wrapper and the one empty state. Changes, History and the pull
+//! request's Files and Commits tabs all draw these, so the choice a user makes
+//! in one of them holds in the rest — the mode and the wrap are settings, not
+//! per-view state, while expand is a session-local layout flag on each view.
 
 use crate::store::Store;
 use crate::theme;
 use crate::ui::{A11y, icon, with_tooltip};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, ScrollHandle, div, px};
+use gpui::{AnyElement, App, Entity, ScrollHandle, SharedString, div, px, relative};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -116,17 +117,81 @@ pub fn wrap_toggle(
     crate::ui::with_tooltip(button, show_tooltips, label).into_any_element()
 }
 
+/// The header's expand/restore button: the same diff, drawn across the active
+/// tab with its sibling lists hidden. The view owns the layout and Escape; the
+/// focus stays on this handle across the swap so the keyboard keeps its place.
+pub fn expand_toggle(
+    prefix: &'static str,
+    expanded: bool,
+    focus: gpui::FocusHandle,
+    on_pick: impl Fn(bool, &mut App) + Clone + 'static,
+    show_tooltips: bool,
+) -> AnyElement {
+    let label = if expanded {
+        "Restore diff"
+    } else {
+        "Expand diff"
+    };
+    let icon_path = if expanded {
+        "icons/icon-window-full-screen-off.svg"
+    } else {
+        "icons/icon-window-full-screen.svg"
+    };
+    let selector = format!("{prefix}-expand-toggle");
+    let on_pick_click = on_pick.clone();
+    let on_pick_key = on_pick;
+    let focus_for_click = focus.clone();
+    let focus_for_key = focus.clone();
+    let button = div()
+        .id(selector.clone())
+        .debug_selector(move || selector.clone())
+        .a11y_button(label)
+        .track_focus(&focus)
+        .cursor_pointer()
+        .rounded_md()
+        .p_1()
+        .flex()
+        .items_center()
+        .when(expanded, |d| d.bg(theme::raised()))
+        .hover(|d| d.bg(theme::raised()))
+        .on_click(move |_, window, cx| {
+            window.focus(&focus_for_click, cx);
+            on_pick_click(!expanded, cx);
+        })
+        .on_key_down(move |event, window, cx| {
+            if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                return;
+            }
+            window.focus(&focus_for_key, cx);
+            on_pick_key(!expanded, cx);
+            cx.stop_propagation();
+        })
+        .child(icon(
+            icon_path,
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ));
+    with_tooltip(button, show_tooltips, label).into_any_element()
+}
+
 /// Pinned horizontal bars under the diff body. The kit tracks each viewport
 /// with the matching handle; the bars live here, outside the vertical
 /// scroller, so they stay visible while the diff scrolls.
-pub fn scrollbars(prefix: &'static str, handles: &DiffScrollHandles, split: bool) -> AnyElement {
+pub fn scrollbars(prefix: &'static str, handles: &DiffScrollHandles) -> AnyElement {
+    let split = handles.effective_mode() == warpui_kit_diff::DiffMode::Split;
     let bar = |handle: &ScrollHandle, id: String| {
-        div().flex_1().min_w_0().relative().child(
-            Scrollbar::horizontal(handle)
-                .id(id)
-                .mode(ScrollbarMode::Always)
-                .viewport_from_layout(),
-        )
+        let selector = id.clone();
+        div()
+            .debug_selector(move || selector.clone())
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .child(
+                Scrollbar::horizontal(handle)
+                    .id(id)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
     };
     let mut footer = div()
         .debug_selector(move || format!("{prefix}-scrollbars"))
@@ -154,12 +219,7 @@ pub fn scrollbars(prefix: &'static str, handles: &DiffScrollHandles, split: bool
 /// split body pairs two rows into one. Metadata and hunk headers draw no row,
 /// so they are left out here too.
 pub fn find_rows(document: &warpui_kit_diff::DiffDocument, split: bool) -> Vec<String> {
-    let split_file = (split
-        && document.files.len() == 1
-        && !document.files[0].binary
-        && !document.files[0].truncated
-        && !document.files[0].hunks.is_empty())
-    .then(|| &document.files[0]);
+    let split_file = split.then(|| document.split_file()).flatten();
     if let Some(file) = split_file {
         let mut rows = Vec::new();
         for hunk in &file.hunks {
@@ -442,4 +502,428 @@ pub fn reveal_row(
     let target = px(-centred.max(0.)).min(px(0.)).max(-max);
     handle.set_offset(gpui::point(px(0.), target));
     true
+}
+
+/// How far past a diff body's edge the wheel has to travel before the gate
+/// turns over: about two or three mouse-wheel clicks. The bar fills over this
+/// distance, so the jump never happens on the tick that merely reaches the
+/// end of the body.
+pub const GATE_THRESHOLD: f32 = 160.;
+
+/// How long the wheel may rest before a partially filled gate gives up. The
+/// pause is what separates a deliberate push through the edge from a trackpad
+/// flick's momentum, which keeps delivering ticks after the body has stopped.
+pub const GATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long the wheel must rest at an edge before a following push may start
+/// filling the bar. A trackpad flick delivers events every frame while its
+/// momentum lasts; the rest is what separates a deliberate second push from
+/// that momentum, so a flick that reaches the end cannot roll straight into
+/// the next file. Mouse-wheel clicks, which arrive well apart, arm the gate
+/// between clicks.
+pub const GATE_ARM: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Which neighbouring file the gate is filling towards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateDirection {
+    Next,
+    Prev,
+}
+
+/// What one wheel event did to the gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GateStep {
+    /// Not at an edge, no vertical travel, or no neighbour in that direction.
+    Idle,
+    /// The wheel is at the edge but has not rested yet; a push that follows
+    /// after the rest starts the fill. No bar is drawn yet.
+    Arming,
+    /// The bar is showing at this fraction of the threshold (0..1).
+    Filling(GateDirection, f32),
+    /// The threshold is reached; the caller should select the neighbour.
+    Completed(GateDirection),
+}
+
+/// The scroll gate's state: a direction, the distance accumulated past that
+/// edge, and a generation that lets a pause timer tell whether it is still the
+/// newest push. The bar is a loading bar: the wheel fills it, and a pause or
+/// a turn back the other way empties it.
+///
+/// The wrapped body clamps its own offset inside its list's scroll handler, so
+/// the app cannot read how much of an event overflowed the edge afterwards.
+/// For that body the gate tracks whether the previous event already sat on the
+/// edge; the unwrapped `ScrollHandle` is not clamped until layout, so its
+/// overflow is read exactly and the handle is put back on the edge at once.
+#[derive(Default)]
+pub struct DiffGate {
+    direction: Option<GateDirection>,
+    progress: f32,
+    generation: u64,
+    content: String,
+    wrapped: bool,
+    at_bottom: bool,
+    at_top: bool,
+    /// Whether the wheel has rested at an edge since the last push away. A
+    /// fill only counts pushes after that rest.
+    armed: bool,
+    arm_generation: u64,
+}
+
+impl DiffGate {
+    /// Drops any running fill and invalidates a pending pause timer.
+    pub fn reset(&mut self) {
+        self.clear_fill();
+        self.armed = false;
+        self.arm_generation = self.arm_generation.wrapping_add(1);
+    }
+
+    fn clear_fill(&mut self) {
+        self.direction = None;
+        self.progress = 0.;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Forgets a partly filled bar (a pause, a scroll back from the edge, or
+    /// no neighbour in the direction). An idle gate is left untouched.
+    pub fn cancel(&mut self) {
+        if self.direction.is_some() || self.progress > 0. {
+            self.clear_fill();
+        }
+    }
+
+    /// The newest arm request's generation. A rest timer armed with it arms
+    /// the gate only if no later wheel event replaced it.
+    pub fn arm_generation(&self) -> u64 {
+        self.arm_generation
+    }
+
+    /// Arms the gate when the rest timer fires and the wheel has not moved
+    /// since. The next push at the edge then starts the fill. Answers whether
+    /// the gate changed.
+    pub fn expire_arm(&mut self, generation: u64) -> bool {
+        if self.arm_generation == generation && !self.armed && (self.at_bottom || self.at_top) {
+            self.armed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The newest accepted push's generation. A timer armed with it cancels
+    /// the fill only if no later event replaced it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn direction(&self) -> Option<GateDirection> {
+        self.direction
+    }
+
+    /// The fill as a fraction of the threshold, clamped to 0..1.
+    pub fn progress(&self) -> f32 {
+        (self.progress / GATE_THRESHOLD).clamp(0., 1.)
+    }
+
+    /// Cancels the fill when its timer fires and no newer push has replaced
+    /// it. Answers whether the bar changed, so the caller knows to redraw.
+    pub fn expire(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.direction.is_some() {
+            self.clear_fill();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refreshes the edge state before a frame is drawn and resets the fill
+    /// when the body now shows different content (another file or patch).
+    pub fn sync(&mut self, handles: &DiffScrollHandles, wrap: bool, content: &str) {
+        if self.content != content || self.wrapped != wrap {
+            self.content.clear();
+            self.content.push_str(content);
+            self.wrapped = wrap;
+            self.reset();
+        }
+        if wrap {
+            match handles.wrapped_scroll() {
+                Some((offset, max)) => {
+                    let top = (-offset).max(px(0.)).min(max);
+                    self.at_bottom = top >= max - px(0.5);
+                    self.at_top = top <= px(0.5);
+                }
+                None => {
+                    self.at_bottom = false;
+                    self.at_top = false;
+                }
+            }
+        } else {
+            let offset = handles.vertical.offset().y;
+            let max = handles.vertical.max_offset().y;
+            let top = (-offset).max(px(0.)).min(max);
+            self.at_bottom = top >= max - px(0.5);
+            self.at_top = top <= px(0.5);
+        }
+        if !self.at_bottom && !self.at_top {
+            self.armed = false;
+        }
+    }
+
+    /// Feeds one vertical wheel event, after the body's own scroll handler has
+    /// run (bubble order). `delta_y` is the event's pixel delta: negative moves
+    /// the content up (scrolling down), positive moves it down.
+    ///
+    /// `can_prev`/`can_next` say whether a neighbour exists in each direction;
+    /// at the first or last file the gate does not start at all, rather than
+    /// filling a bar that would go nowhere.
+    pub fn on_scroll(
+        &mut self,
+        handles: &DiffScrollHandles,
+        wrap: bool,
+        delta_y: f32,
+        can_prev: bool,
+        can_next: bool,
+    ) -> GateStep {
+        if delta_y == 0. {
+            return GateStep::Idle;
+        }
+        let (overflow, direction) = if delta_y < 0. {
+            (
+                self.overflow_down(handles, wrap, -delta_y),
+                GateDirection::Next,
+            )
+        } else {
+            (
+                self.overflow_up(handles, wrap, delta_y),
+                GateDirection::Prev,
+            )
+        };
+        let allowed = match direction {
+            GateDirection::Next => can_next,
+            GateDirection::Prev => can_prev,
+        };
+        if !allowed {
+            self.cancel();
+            return GateStep::Idle;
+        }
+        let at_edge = match direction {
+            GateDirection::Next => self.at_bottom,
+            GateDirection::Prev => self.at_top,
+        };
+        if overflow <= 0. {
+            self.cancel();
+            if at_edge {
+                // The push reached the edge (or sat on it); a rest after it
+                // arms the next push.
+                self.arm_generation = self.arm_generation.wrapping_add(1);
+                return GateStep::Arming;
+            }
+            self.armed = false;
+            return GateStep::Idle;
+        }
+        if !self.armed {
+            // This push reached the edge and overran it; it is not counted
+            // until the wheel has rested, so a flick's momentum cannot fill
+            // the bar by itself.
+            self.arm_generation = self.arm_generation.wrapping_add(1);
+            return GateStep::Arming;
+        }
+        if self.direction != Some(direction) {
+            self.direction = Some(direction);
+            self.progress = 0.;
+        }
+        self.progress += overflow;
+        self.generation = self.generation.wrapping_add(1);
+        if self.progress >= GATE_THRESHOLD {
+            self.direction = None;
+            self.progress = 0.;
+            self.armed = false;
+            self.arm_generation = self.arm_generation.wrapping_add(1);
+            return GateStep::Completed(direction);
+        }
+        GateStep::Filling(direction, self.progress / GATE_THRESHOLD)
+    }
+
+    /// The distance a downward event went past the bottom edge, putting the
+    /// unwrapped handle back on that edge so the next event cannot count the
+    /// same overflow twice before layout clamps it.
+    fn overflow_down(&mut self, handles: &DiffScrollHandles, wrap: bool, travel: f32) -> f32 {
+        if wrap {
+            let (at_bottom, at_top) = self.wrapped_edges(handles);
+            let already = self.at_bottom;
+            self.at_bottom = at_bottom;
+            self.at_top = at_top;
+            if at_bottom && already { travel } else { 0. }
+        } else {
+            let handle = &handles.vertical;
+            let offset = handle.offset();
+            let max = handle.max_offset().y;
+            let overflow = (-offset.y - max).max(px(0.));
+            let clamped = offset.y.max(-max).min(px(0.));
+            if clamped != offset.y {
+                handle.set_offset(gpui::point(offset.x, clamped));
+            }
+            let top = (-clamped).max(px(0.)).min(max);
+            self.at_bottom = top >= max - px(0.5);
+            self.at_top = top <= px(0.5);
+            f32::from(overflow)
+        }
+    }
+
+    /// The distance an upward event went past the top edge, putting the
+    /// unwrapped handle back on that edge.
+    fn overflow_up(&mut self, handles: &DiffScrollHandles, wrap: bool, travel: f32) -> f32 {
+        if wrap {
+            let (at_bottom, at_top) = self.wrapped_edges(handles);
+            let already = self.at_top;
+            self.at_bottom = at_bottom;
+            self.at_top = at_top;
+            if at_top && already { travel } else { 0. }
+        } else {
+            let handle = &handles.vertical;
+            let offset = handle.offset();
+            let max = handle.max_offset().y;
+            let overflow = offset.y.max(px(0.));
+            let clamped = offset.y.max(-max).min(px(0.));
+            if clamped != offset.y {
+                handle.set_offset(gpui::point(offset.x, clamped));
+            }
+            let top = (-clamped).max(px(0.)).min(max);
+            self.at_bottom = top >= max - px(0.5);
+            self.at_top = top <= px(0.5);
+            f32::from(overflow)
+        }
+    }
+
+    /// The wrapped body's edges right after its list handler ran. `None` (the
+    /// list has not been built yet) reads as not on either edge.
+    fn wrapped_edges(&self, handles: &DiffScrollHandles) -> (bool, bool) {
+        match handles.wrapped_scroll() {
+            Some((offset, max)) => {
+                let top = (-offset).max(px(0.)).min(max);
+                (top >= max - px(0.5), top <= px(0.5))
+            }
+            None => (false, false),
+        }
+    }
+}
+
+/// The vertical pixel delta of one scroll event. Negative scrolls down, the
+/// same convention as the body's own offset.
+pub fn scroll_delta_y(event: &gpui::ScrollEvent, window: &gpui::Window) -> f32 {
+    f32::from(event.delta.pixel_delta(window.line_height()).y)
+}
+
+/// Arms the pause timer for the gate's newest generation. The timer is cheap
+/// and the generation check makes all but the last one a no-op, so every
+/// accepted event can arm its own without cancelling the previous task.
+pub fn arm_gate_pause<T: 'static>(
+    cx: &mut gpui::Context<T>,
+    expire: impl Fn(&mut T) -> bool + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(GATE_PAUSE).await;
+        let _ = this.update(cx, |this, cx| {
+            if expire(this) {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Arms the rest timer for the gate's newest arm request. The timer is cheap
+/// and the generation check makes all but the last one a no-op, so every
+/// edge push can arm its own.
+pub fn arm_gate_rest<T: 'static>(
+    cx: &mut gpui::Context<T>,
+    expire: impl Fn(&mut T) -> bool + 'static,
+) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(GATE_ARM).await;
+        let _ = this.update(cx, |this, _| {
+            expire(this);
+        });
+    })
+    .detach();
+}
+
+/// The gate's loading bar, when it has a direction and a neighbour to name.
+/// The label says exactly where the jump will land; the bar shows how far the
+/// wheel has pushed. No animation: the fill is stepped by the wheel, so
+/// reduced motion keeps the whole indicator.
+pub fn gate_overlay(
+    gate: &mut DiffGate,
+    prev: Option<&str>,
+    next: Option<&str>,
+) -> Option<AnyElement> {
+    let direction = gate.direction()?;
+    let label = match direction {
+        GateDirection::Next => next,
+        GateDirection::Prev => prev,
+    };
+    let Some(label) = label else {
+        gate.cancel();
+        return None;
+    };
+    let verb = match direction {
+        GateDirection::Next => "Next",
+        GateDirection::Prev => "Previous",
+    };
+    let spoken = format!("{verb} file: {label}");
+    let progress = gate.progress();
+    let selector = format!("diff-scroll-gate-{verb}");
+    Some(
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| "diff-scroll-gate".into())
+            .absolute()
+            .left_0()
+            .right_0()
+            .when(direction == GateDirection::Next, |bar| {
+                bar.bottom_0().border_t_1()
+            })
+            .when(direction == GateDirection::Prev, |bar| {
+                bar.top_0().border_b_1()
+            })
+            .h(px(26.))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(theme::panel())
+            .border_color(theme::hairline())
+            .font_family(theme::code_font())
+            .text_size(px(theme::font_mono_meta()))
+            .text_color(theme::text_muted())
+            .role(gpui::Role::Label)
+            .aria_label(spoken)
+            .test_support()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("{verb}: {label}")),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "diff-scroll-gate-bar".into())
+                    .flex_shrink_0()
+                    .w(px(120.))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(theme::hairline())
+                    .child(
+                        div()
+                            .debug_selector(|| "diff-scroll-gate-fill".into())
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(theme::accent()),
+                    ),
+            )
+            .into_any_element(),
+    )
 }

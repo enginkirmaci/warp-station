@@ -5,6 +5,9 @@ only the app-specific facts. The user-facing description is in
 [`README.md`](README.md); the deep UI guides are in
 [`../warp-suite/docs/agents/`](../warp-suite/docs/agents/).
 
+Read [`CONSTRAINTS.md`](CONSTRAINTS.md) before writing code. Do not weaken it to
+make a change pass.
+
 ## Shape
 
 Two packages: the app at the root (`src/`, `tests/`) and the headless service
@@ -51,6 +54,16 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   `repos.repo_tags` beside manual tags, adding only missing ones and never
   removing existing tags. The README content-hash cache in
   `~/.warp/station/cache/ai_tags.json` is regenerable.
+- **Diff scroll gate.** Every diff surface (Changes, History commit, stash
+  sheet, pull request Files/Commits, Azure Files, New PR Files) lets a push
+  past the bottom or top edge, after a short rest at that edge, fill a bar
+  that names the next or previous changed file in rail order. The bar is a
+  loading bar: the wheel fills it, a pause or a turn back empties it, and the
+  first/last file has no gate in the direction with no neighbour. `n`/`p` on
+  the focused diff body take the same step without scrolling. The kit reports
+  the wrapped body's scroll range (`DiffScrollHandles::wrapped_scroll`); the
+  rest before arming is what keeps a trackpad flick's momentum from turning
+  over.
 - **Folder groups.** `repos.group_repos_by_root` groups each repo under the
   folder `repos.group_root_depth` levels above it; scan roots only decide
   membership. A repo outside every root lands in "Other".

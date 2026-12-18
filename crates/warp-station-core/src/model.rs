@@ -324,11 +324,22 @@ pub struct ComparePreview {
     /// past the budget keep their row with `None` counts, and the totals are
     /// not exact.
     pub stats_truncated: bool,
+    /// Each changed file's unified diff text, keyed by its row path (the new
+    /// path for a rename), capped per file. Lets the preview render a file
+    /// without another git read; binary or mode-only rows map to an empty
+    /// string.
+    pub patches: std::collections::HashMap<String, String>,
 }
 
 impl ComparePreview {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.commits.is_empty()
+    }
+
+    /// The capped unified diff for one changed file row, when that path is in
+    /// the preview.
+    pub fn patch_for(&self, path: &str) -> Option<&str> {
+        self.patches.get(path).map(String::as_str)
     }
 
     /// `+adds −dels` across the preview, or `None` when the line-stat cap

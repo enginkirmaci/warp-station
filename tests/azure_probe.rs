@@ -110,6 +110,21 @@ fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
+fn find_counter(cx: &mut gpui::VisualTestContext) -> String {
+    use gpui_kit::test::TestQueryExt as _;
+    let bounds = cx
+        .debug_bounds("diff-find-count")
+        .expect("the find counter draws while a term is live");
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .find(|element| element.bounds() == bounds)
+            .and_then(|element| element.label().or(element.value()).map(str::to_string))
+            .unwrap_or_default()
+    })
+}
+
 fn open_window<'a>(
     store: &gpui::Entity<Store>,
     cx: &'a mut TestAppContext,
@@ -1093,6 +1108,90 @@ fn the_azure_files_tab_asks_for_the_diff_it_shows(cx: &mut TestAppContext) {
         cx.debug_bounds("azure-pull-diff-scroll").is_some(),
         "the patch draws"
     );
+    let diff_head = cx
+        .debug_bounds("azure-pull-diff-src/main.rs")
+        .expect("the diff head draws");
+    let tree_toggle = cx
+        .debug_bounds("files-tree-toggle")
+        .expect("the tree toggle draws");
+    assert!(
+        tree_toggle.origin.x >= diff_head.origin.x,
+        "the tree toggle lives in the diff header"
+    );
+    assert!(cx.debug_bounds("diff-copy-path").is_some());
+    assert!(
+        cx.debug_bounds("diff-hunks").is_some()
+            && cx.debug_bounds("diff-added").is_some()
+            && cx.debug_bounds("diff-removed").is_some(),
+        "the Azure diff head states its hunks and line counts"
+    );
+    let tree_before = cx.read_entity(&store, |store, _| store.settings().files.tree_view);
+    click(cx, "files-tree-toggle");
+    assert_ne!(
+        cx.read_entity(&store, |store, _| store.settings().files.tree_view),
+        tree_before,
+        "the diff head's tree toggle persists the app-wide choice"
+    );
+    click(cx, "files-tree-toggle");
+    click(cx, "diff-copy-path");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("src/main.rs"),
+        "the Azure diff head copies the selected file's path"
+    );
+    click(cx, "diff-find");
+    cx.simulate_input("new");
+    draw(cx);
+    assert_eq!(
+        find_counter(cx),
+        "1 of 1",
+        "the Azure file diff searches its parsed rows"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("diff-find-count").is_none(),
+        "Escape closes the find band first"
+    );
+    assert!(cx.debug_bounds("azure-pull-files").is_some());
+
+    // The diff expands over the Files rail without losing the selected file;
+    // Escape and a tab change bring the rail back.
+    let collapsed_width = cx
+        .debug_bounds("azure-pull-diff-src/main.rs")
+        .expect("the diff head draws")
+        .size
+        .width;
+    click(cx, "azure-pull-expand-toggle");
+    assert!(
+        cx.debug_bounds("azure-pull-files").is_none(),
+        "the Files rail steps aside"
+    );
+    assert!(cx.debug_bounds("azure-pull-diff-scroll").is_some());
+    let expanded_width = cx
+        .debug_bounds("azure-pull-diff-src/main.rs")
+        .expect("the expanded diff head draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the rail's width: {expanded_width} vs {collapsed_width}"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("azure-pull-files").is_some());
+    assert!(cx.debug_bounds("azure-pull-diff-src/main.rs").is_some());
+
+    click(cx, "azure-pull-expand-toggle");
+    assert!(cx.debug_bounds("azure-pull-files").is_none());
+    click(cx, "azure-pull-tab-overview");
+    click(cx, "azure-pull-tab-files");
+    assert!(
+        cx.debug_bounds("azure-pull-files").is_some(),
+        "returning to Files shows the normal layout"
+    );
 }
 
 /// The Overview's composer sends the typed text as one comment verb and
@@ -1542,6 +1641,57 @@ fn the_azure_new_pull_form_keeps_the_platform_caps_visible(cx: &mut TestAppConte
         .filter(|command| matches!(command, NetCommand::AzurePullCreate { .. }))
         .count();
     assert_eq!(creates, 0, "Create is dead while a field is over its cap");
+}
+
+/// The Azure form asks for the organization's people and offers them in the
+/// Reviewer completion once the answer lands in the shared people cache.
+#[gpui::test]
+fn the_azure_new_pull_form_offers_reviewers_from_the_people_list(cx: &mut TestAppContext) {
+    let (store, net_rx) = scratch_store(cx, "azure-new-pull-reviewers");
+    let cx = open_window(&store, cx);
+    seed_azure(
+        &store,
+        AzureSnapshot {
+            available: true,
+            url: Some("https://dev.azure.com/o/p/_git/r".into()),
+            ..Default::default()
+        },
+        cx,
+    );
+    enable_azure(&store, cx);
+    click(cx, "detail-tab-pulls");
+    click(cx, "list-new");
+    assert!(cx.debug_bounds("new-pull").is_some(), "the form draws");
+
+    let mut asked = false;
+    while let Ok(command) = net_rx.try_recv() {
+        if matches!(command, NetCommand::AzureUsers { .. }) {
+            asked = true;
+        }
+    }
+    assert!(asked, "opening the Azure form asks for the people list");
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::AzureUsersLoaded {
+                folder: "/probe/alpha".into(),
+                users: Some(vec![AzureUser {
+                    descriptor: "msa.G".into(),
+                    display_name: "Günkut Zeybek".into(),
+                    unique_name: "g@example.com".into(),
+                }]),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    click(cx, "new-pull-reviewer");
+    cx.simulate_input("g");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("new-pull-reviewer-suggestion-0").is_some(),
+        "the Azure people list completes the Reviewer field"
+    );
 }
 
 /// The merged run list is a projection: a repaint with the same snapshot

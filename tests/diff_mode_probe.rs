@@ -244,6 +244,63 @@ fn the_toggles_switch_and_save_the_layout(cx: &mut TestAppContext) {
     );
 }
 
+/// A newly added file has no old-side rows. Split would paint the left column
+/// as one run of hatch, so the body stays a single unified column and the
+/// pinned footer follows it instead of drawing two dead bars.
+#[gpui_kit::gpui::test]
+fn a_new_file_stays_unified_while_split_is_selected(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let settings = scratch("new-file-split");
+    let store = seeded_store(cx, settings.clone());
+    let patch_store = store.clone();
+    let (_window, vcx) = cx.add_window_view(|window, cx| ChangesView::new(store, window, cx));
+    draw(vcx);
+
+    let patch = "\
+diff --git a/src/x.rs b/src/x.rs
+new file mode 100644
+--- /dev/null
++++ b/src/x.rs
+@@ -0,0 +1,2 @@
++fn a() {}
++fn b() {}
+";
+    inject_patch_text(vcx, &patch_store, patch);
+
+    click(vcx, "diff-view-toggle");
+    assert!(
+        vcx.debug_bounds("diff-split").is_none(),
+        "a new file does not draw an empty old-side column"
+    );
+    assert!(
+        vcx.debug_bounds("diff-left-text").is_none(),
+        "the hatched left side is gone"
+    );
+    assert!(
+        vcx.debug_bounds("diff-right-text").is_none(),
+        "the right side is not a split column either"
+    );
+    assert!(
+        vcx.debug_bounds("diff-text").is_some(),
+        "the new file draws as one unified column"
+    );
+    assert!(
+        vcx.debug_bounds("diff-scrollbar-unified").is_some(),
+        "the footer keeps the one bar that scrolls the body"
+    );
+    assert!(
+        vcx.debug_bounds("diff-scrollbar-left").is_none()
+            && vcx.debug_bounds("diff-scrollbar-right").is_none(),
+        "no split bars are drawn for the unified fallback"
+    );
+    assert_eq!(
+        SettingsService::at(settings).get().changes.diff_view,
+        DiffViewMode::Split,
+        "the toggle still records the person's split choice for other files"
+    );
+}
+
 #[gpui_kit::gpui::test]
 fn a_large_wrapped_diff_virtualises_its_rows_and_scrolls(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);

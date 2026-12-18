@@ -319,6 +319,42 @@ fn the_toolbar_stash_entry_shows_the_count_and_opens_the_sheet(cx: &mut TestAppC
     );
 }
 
+/// The sheet's width is a share of the pane, not a fixed 820 px: it spans 90%
+/// of the pane at every window size.
+#[gpui::test]
+fn the_stash_sheet_always_covers_ninety_percent_of_the_pane(cx: &mut TestAppContext) {
+    let (_store, _net_rx, cx) = open_changes(
+        cx,
+        "sheet-ninety-percent",
+        vec![stash(0, HASH_A, "first")],
+        Some(staged()),
+        true,
+    );
+    click(cx, "rail-Stash");
+
+    for (width, height) in [(1100., 760.), (1500., 960.)] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        draw(cx);
+        let layer = cx
+            .debug_bounds("stash-scrim")
+            .expect("the scrim fills the pane");
+        let sheet = cx
+            .debug_bounds("stash-sheet")
+            .expect("the sheet draws over the pane");
+        let ratio = f32::from(sheet.size.width) / f32::from(layer.size.width);
+        assert!(
+            (ratio - 0.9).abs() < 0.01,
+            "at {width}px the sheet covers {ratio:.3} of the pane: sheet {sheet:?}, layer {layer:?}"
+        );
+        let layer_right = layer.origin.x + layer.size.width;
+        let sheet_right = sheet.origin.x + sheet.size.width;
+        assert!(
+            (sheet_right - layer_right).abs() < gpui::px(0.5),
+            "the sheet stays right-anchored: sheet {sheet:?}, layer {layer:?}"
+        );
+    }
+}
+
 #[gpui::test]
 fn the_toolbar_stash_entry_is_present_before_a_snapshot_and_when_clean(cx: &mut TestAppContext) {
     let (_store, _net_rx, cx) = open_changes(cx, "stash-no-snapshot", Vec::new(), None, false);
@@ -495,6 +531,49 @@ fn the_sheet_lists_stashes_and_browses_one_files_tree_and_diff(cx: &mut TestAppC
     assert!(
         cx.debug_bounds("diff-added").is_some() && cx.debug_bounds("diff-removed").is_some(),
         "the stash patch reaches the shared diff pane"
+    );
+
+    // The stash diff expands over the sheet's rail and its own Files band;
+    // Escape restores both without closing the sheet, and the icon restores
+    // them on a second round trip.
+    let collapsed_width = cx
+        .debug_bounds("stash-diff")
+        .expect("the stash diff pane draws")
+        .size
+        .width;
+    click(cx, "diff-expand-toggle");
+    assert!(
+        cx.debug_bounds("stash-files").is_none(),
+        "the detail's file band steps aside"
+    );
+    assert!(
+        cx.debug_bounds(row_b).is_none(),
+        "the sheet's stash rail steps aside"
+    );
+    let expanded_width = cx
+        .debug_bounds("stash-diff")
+        .expect("the expanded stash diff pane draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the rail's width: {expanded_width} vs {collapsed_width}"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("stash-sheet").is_some(),
+        "Escape restores the layout without closing the sheet"
+    );
+    assert!(cx.debug_bounds("stash-files").is_some());
+    assert!(cx.debug_bounds(row_b).is_some());
+
+    click(cx, "diff-expand-toggle");
+    assert!(cx.debug_bounds("stash-files").is_none());
+    click(cx, "diff-expand-toggle");
+    assert!(
+        cx.debug_bounds("stash-files").is_some(),
+        "the icon restores the band again"
     );
 
     // The folder folds in the sheet's own tree; the selection stays on a.rs.
@@ -854,8 +933,11 @@ fn composer_sends_the_message_and_untracked_choice(cx: &mut TestAppContext) {
     assert!(
         matches!(
             git_actions(&drain_net(&net_rx)).as_slice(),
-            [GitAction::StashPush { message, include_untracked }]
-                if message == "park it" && *include_untracked
+            [GitAction::StashPush {
+                message,
+                include_untracked,
+                staged_only
+            }] if message == "park it" && *include_untracked && !*staged_only
         ),
         "the first push sends the typed message with untracked on by default"
     );
@@ -879,10 +961,80 @@ fn composer_sends_the_message_and_untracked_choice(cx: &mut TestAppContext) {
     assert!(
         matches!(
             git_actions(&drain_net(&net_rx)).as_slice(),
-            [GitAction::StashPush { message, include_untracked }]
-                if message.is_empty() && !*include_untracked
+            [GitAction::StashPush {
+                message,
+                include_untracked,
+                staged_only
+            }] if message.is_empty() && !*include_untracked && !*staged_only
         ),
         "the toggle reaches the push as include_untracked=false"
+    );
+}
+
+/// The composer offers the whole tree or just the index: Staged only parks the
+/// staged files, leaves the unstaged and untracked ones in the tree, and a
+/// fresh attempt resets to All changes.
+#[gpui::test]
+fn composer_can_stash_only_the_index(cx: &mut TestAppContext) {
+    let (store, net_rx, cx) = open_changes(
+        cx,
+        "stash-staged-scope",
+        Vec::new(),
+        Some(dirty_with_untracked()),
+        true,
+    );
+    let _ = drain_net(&net_rx);
+    click(cx, "rail-Stash");
+    let _ = drain_net(&net_rx);
+    click(cx, "stash-new");
+
+    assert!(
+        cx.debug_bounds("stash-scope-all").is_some()
+            && cx.debug_bounds("stash-scope-staged").is_some(),
+        "the composer offers both stash scopes"
+    );
+    assert!(
+        cx.debug_bounds("stash-untracked").is_some(),
+        "All changes still offers the untracked switch"
+    );
+
+    click(cx, "stash-scope-staged");
+    assert_eq!(
+        label_text(cx, "stash-composer-hint"),
+        "1 staged file will be stashed · unstaged and untracked changes stay in the working tree",
+        "the staged count drives the hint"
+    );
+    assert!(
+        cx.debug_bounds("stash-untracked").is_none(),
+        "untracked files cannot join a staged-only stash"
+    );
+
+    click(cx, "stash-message-field");
+    cx.simulate_input("index only");
+    draw(cx);
+    click(cx, "stash-submit");
+    assert!(
+        matches!(
+            git_actions(&drain_net(&net_rx)).as_slice(),
+            [GitAction::StashPush {
+                message,
+                include_untracked,
+                staged_only
+            }] if message == "index only" && !*include_untracked && *staged_only
+        ),
+        "the staged scope reaches git as --staged without -u"
+    );
+
+    store_done(&store, cx);
+    click(cx, "stash-new");
+    assert_eq!(
+        label_text(cx, "stash-composer-hint"),
+        "3 changed files on main · 2 modified, 1 untracked",
+        "a new attempt resets to All changes"
+    );
+    assert!(
+        cx.debug_bounds("stash-untracked").is_some(),
+        "the untracked switch is back with All changes"
     );
 }
 
@@ -911,8 +1063,11 @@ fn composer_enter_sends_and_escape_or_cancel_keeps_the_sheet(cx: &mut TestAppCon
     assert!(
         matches!(
             git_actions(&drain_net(&net_rx)).as_slice(),
-            [GitAction::StashPush { message, include_untracked }]
-                if message == "via enter" && *include_untracked
+            [GitAction::StashPush {
+                message,
+                include_untracked,
+                staged_only
+            }] if message == "via enter" && *include_untracked && !*staged_only
         ),
         "Enter in the message field sends the same push as the button"
     );
@@ -1123,8 +1278,9 @@ fn end_to_end_push_browse_and_apply(cx: &mut TestAppContext) {
             git_actions(&drain_net(&net_rx)).as_slice(),
             [GitAction::StashPush {
                 message,
-                include_untracked
-            }] if message == "e2e stash" && *include_untracked
+                include_untracked,
+                staged_only
+            }] if message == "e2e stash" && *include_untracked && !*staged_only
         ),
         "the composer sends the push"
     );

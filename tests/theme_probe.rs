@@ -5,8 +5,14 @@
 use gpui::TestAppContext;
 use warp_station::theme;
 
+/// The kit theme is process-global state: these probes each initialize it and
+/// read it back, so they must not interleave. (Without the lock a sibling's
+/// `gpui_kit::init` can replace the theme between another's apply and read.)
+static THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[gpui_kit::gpui::test]
 fn palette_survives_the_mode_flip(cx: &mut TestAppContext) {
+    let _guard = THEME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
 
@@ -44,6 +50,7 @@ fn palette_survives_the_mode_flip(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_kit_theme_carries_the_family_faces(cx: &mut TestAppContext) {
+    let _guard = THEME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
 
@@ -66,6 +73,7 @@ fn the_kit_theme_carries_the_family_faces(cx: &mut TestAppContext) {
 /// every size, so at Larger its bar was 11.5 px short of the family's.
 #[gpui_kit::gpui::test]
 fn the_titlebar_follows_the_text_size(cx: &mut TestAppContext) {
+    let _guard = THEME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     cx.update(gpui_kit::init);
     assert_eq!(
         warp_station::theme::titlebar_h(),

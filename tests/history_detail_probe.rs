@@ -437,6 +437,197 @@ fn the_commit_rail_folds_its_tree(cx: &mut TestAppContext) {
     );
 }
 
+/// Expanding a History diff hides the commit list, the head and the file rail
+/// without remounting the diff: the selected file, folded tree, open find and
+/// the diff's own width come back exactly as they were, and Escape restores
+/// them. Leaving the tab also collapses the focused diff.
+#[gpui_kit::gpui::test]
+fn an_expanded_history_diff_restores_its_selection_folds_and_find(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let settings = scratch("focus-mode");
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, Arc::new(SettingsService::at(settings)));
+        store.replace_repos(vec![repo()]);
+        store.select_repo("/probe/alpha", cx);
+        store.set_history(vec![GitCommitInfo {
+            hash: HASH.into(),
+            subject: "feat: focus the history diff".into(),
+            author: Some("Probe Author".into()),
+            date: chrono::Local::now(),
+        }]);
+        store.open_detail_tab(WorkspaceTab::History, cx);
+        store
+    });
+    store.update(cx, |store, _| {
+        store.commit_details = Some(Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![
+                changed_file("src/a.rs", 1, 0),
+                changed_file("src/ui/b.rs", 1, 0),
+                changed_file("Cargo.toml", 1, 1),
+            ],
+            body: None,
+            stats_truncated: false,
+        }));
+        store.commit_file_patches = vec![
+            (format!("{HASH}|src/a.rs"), PATCH.into()),
+            (format!("{HASH}|src/ui/b.rs"), PATCH.into()),
+            (format!("{HASH}|Cargo.toml"), OTHER_PATCH.into()),
+        ];
+    });
+
+    let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), window, cx));
+        Host { changes }
+    });
+    draw(vcx);
+    draw(vcx);
+
+    // Fold the src folder, pick the file outside it, and search its diff.
+    click(vcx, "commit-folder-src");
+    assert!(vcx.debug_bounds("commit-file-0").is_none());
+    click(vcx, "commit-file-2");
+    click(vcx, "diff-find");
+    vcx.simulate_input("version");
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("diff-find-count").is_some(),
+        "the find counter is live before expanding"
+    );
+    let collapsed_width = vcx
+        .debug_bounds("commit-diff")
+        .expect("the collapsed diff draws")
+        .size
+        .width;
+    while net_rx.try_recv().is_ok() {}
+
+    click(vcx, "diff-expand-toggle");
+    assert!(
+        vcx.debug_bounds("history-list").is_none(),
+        "the commit list steps aside"
+    );
+    assert!(
+        vcx.debug_bounds("commit-files").is_none(),
+        "the file rail steps aside"
+    );
+    assert!(
+        vcx.debug_bounds("detail-copy-sha").is_none(),
+        "the commit head steps aside"
+    );
+    assert!(vcx.debug_bounds("commit-diff").is_some());
+    assert!(
+        vcx.debug_bounds("diff-find-count").is_some(),
+        "the open find band stays with the same diff"
+    );
+    let expanded_width = vcx
+        .debug_bounds("commit-diff")
+        .expect("the expanded diff draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the hidden rail's width: {expanded_width} vs {collapsed_width}"
+    );
+
+    // Escape returns the layout; the folded tree, selected file and find stay.
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(vcx.debug_bounds("history-list").is_some());
+    assert!(vcx.debug_bounds("detail-copy-sha").is_some());
+    assert!(vcx.debug_bounds("commit-files").is_some());
+    assert!(
+        vcx.debug_bounds("commit-file-0").is_none(),
+        "the fold survives"
+    );
+    assert!(vcx.debug_bounds("commit-file-2").is_some());
+    assert!(
+        vcx.debug_bounds("diff-find-count").is_some(),
+        "the find term survives"
+    );
+    assert!(
+        net_rx.try_recv().is_err(),
+        "restoring the diff asks for no new patch"
+    );
+
+    // The focused icon takes Enter after a mouse toggle; leaving the tab then
+    // collapses the expanded diff, and coming back is the normal layout again.
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("history-list").is_none(),
+        "Enter on the focused icon expands the diff again"
+    );
+    vcx.update_entity(&store, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+    });
+    draw(vcx);
+    vcx.update_entity(&store, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::History, cx);
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("history-list").is_some());
+    assert!(vcx.debug_bounds("commit-files").is_some());
+}
+
+/// The workbench's root press handler closes menus, never the expanded
+/// History diff: clicking the diff body must keep it full-tab just like the
+/// Changes tab does.
+#[gpui_kit::gpui::test]
+fn clicking_an_expanded_history_diff_keeps_it_expanded(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let settings = scratch("focus-click");
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, Arc::new(SettingsService::at(settings)));
+        store.replace_repos(vec![repo()]);
+        store.select_repo("/probe/alpha", cx);
+        store.set_history(vec![GitCommitInfo {
+            hash: HASH.into(),
+            subject: "fix: keep the expanded history diff open".into(),
+            author: Some("Probe Author".into()),
+            date: chrono::Local::now(),
+        }]);
+        store.open_detail_tab(WorkspaceTab::History, cx);
+        store
+    });
+    store.update(cx, |store, _| {
+        store.commit_details = Some(Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: None,
+            stats_truncated: false,
+        }));
+    });
+
+    let (_window, vcx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    draw(vcx);
+    draw(vcx);
+    assert!(vcx.debug_bounds("history-list").is_some());
+
+    click(vcx, "diff-expand-toggle");
+    assert!(
+        vcx.debug_bounds("history-list").is_none(),
+        "the History commit list steps aside"
+    );
+    let diff = vcx
+        .debug_bounds("commit-diff")
+        .expect("the expanded commit diff draws");
+    vcx.simulate_click(diff.center(), Modifiers::default());
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("history-list").is_none(),
+        "a press inside the expanded History diff keeps it expanded"
+    );
+    assert!(vcx.debug_bounds("commit-diff").is_some());
+}
+
 /// The accessible text of one drawn control, read off the element tree.
 fn label_text(vcx: &mut VisualTestContext, selector: &'static str) -> String {
     use gpui_kit::test::TestQueryExt as _;

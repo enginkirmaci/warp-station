@@ -268,6 +268,21 @@ fn click(vcx: &mut VisualTestContext, selector: &'static str) {
     draw(vcx);
 }
 
+fn find_counter(vcx: &mut VisualTestContext) -> String {
+    use gpui_kit::test::TestQueryExt as _;
+    let bounds = vcx
+        .debug_bounds("diff-find-count")
+        .expect("the find counter draws while a term is live");
+    vcx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .find(|element| element.bounds() == bounds)
+            .and_then(|element| element.label().or(element.value()).map(str::to_string))
+            .unwrap_or_default()
+    })
+}
+
 /// A render hands the view the store's `Arc`s: the open snapshot, the patch
 /// rows and the commit's files are shared allocations, never deep copies made
 /// per frame.
@@ -416,4 +431,265 @@ fn a_rendered_pull_view_does_not_keep_the_open_pull_alive(cx: &mut TestAppContex
         before, after,
         "a merge-state flip mutates the open pull in place instead of cloning it"
     );
+}
+
+/// Expanding a PR diff hides the Files rail or the commit list and head, lets
+/// the same diff fill the tab, and keeps the selected file. Escape and a tab
+/// change both restore the normal layout.
+#[gpui_kit::gpui::test]
+fn expanding_a_pull_diff_hides_its_siblings_and_restores_them(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (store, _rx) = store_on(cx, "focus-mode", "/probe/alpha", "Focus the diff");
+    let patch_text = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-old
++new
+";
+    let files = vec![
+        GitHubFilePatch {
+            path: "src/a.rs".into(),
+            status: "M".into(),
+            additions: 1,
+            deletions: 1,
+            patch: patch_text.into(),
+        },
+        GitHubFilePatch {
+            path: "src/b.rs".into(),
+            status: "M".into(),
+            additions: 1,
+            deletions: 1,
+            patch: patch_text.replace("src/a.rs", "src/b.rs"),
+        },
+    ];
+    let commit = GitHubCommit {
+        oid: "cafe1234".into(),
+        headline: "Focus the diff".into(),
+        author: Some("Probe".into()),
+        committed_at: None,
+    };
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        let open = Arc::make_mut(store.open_pull.as_mut().expect("open pull"));
+        open.pull = Some(GitHubPull {
+            number: 7,
+            files: files.clone(),
+            commits: vec![commit.clone()],
+            ..Default::default()
+        });
+        store
+            .pull_diff
+            .insert(("/probe/alpha".into(), 7), Some(files.clone()));
+        store.pull_commit_files.insert(
+            ("/probe/alpha".into(), commit.oid.clone()),
+            Some(files.clone()),
+        );
+        cx.notify();
+    });
+
+    let handle = store.clone();
+    let (_host, vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx
+            .new(|cx| PullRequestView::new(handle, Rc::new(pane_nav::PaneNav::new()), window, cx));
+        Host { view }
+    });
+    draw(vcx);
+    click(vcx, "pull-tab-files");
+    assert!(vcx.debug_bounds("pull-files").is_some(), "the rail draws");
+    click(vcx, "pull-file-1");
+    assert!(
+        vcx.debug_bounds("pull-diff-src/b.rs").is_some(),
+        "the selected file's diff draws"
+    );
+    let diff_head = vcx
+        .debug_bounds("pull-diff-src/b.rs")
+        .expect("the diff head draws");
+    let tree_toggle = vcx
+        .debug_bounds("files-tree-toggle")
+        .expect("the tree toggle draws");
+    assert!(
+        tree_toggle.origin.x >= diff_head.origin.x,
+        "the tree toggle lives in the diff header"
+    );
+    assert!(vcx.debug_bounds("diff-copy-path").is_some());
+    assert!(
+        vcx.debug_bounds("diff-hunks").is_some()
+            && vcx.debug_bounds("diff-added").is_some()
+            && vcx.debug_bounds("diff-removed").is_some(),
+        "the diff head states its hunks and line counts"
+    );
+    let tree_before = vcx.read_entity(&store, |store, _| store.settings().files.tree_view);
+    click(vcx, "files-tree-toggle");
+    assert_ne!(
+        vcx.read_entity(&store, |store, _| store.settings().files.tree_view),
+        tree_before,
+        "the diff head's tree toggle persists the app-wide choice"
+    );
+    click(vcx, "files-tree-toggle");
+    click(vcx, "diff-copy-path");
+    assert_eq!(
+        vcx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("src/b.rs"),
+        "the diff head copies the selected file's path"
+    );
+    click(vcx, "diff-find");
+    vcx.simulate_input("new");
+    draw(vcx);
+    assert_eq!(
+        find_counter(vcx),
+        "1 of 1",
+        "the preview diff searches its parsed rows"
+    );
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("diff-find-count").is_none(),
+        "Escape closes the find band first"
+    );
+    assert!(vcx.debug_bounds("pull-files").is_some());
+    let collapsed_width = vcx
+        .debug_bounds("pull-diff-src/b.rs")
+        .expect("the collapsed diff head draws")
+        .size
+        .width;
+
+    click(vcx, "pull-expand-toggle");
+    assert!(
+        vcx.debug_bounds("pull-files").is_none(),
+        "the Files rail steps aside"
+    );
+    assert!(
+        vcx.debug_bounds("diff-text").is_some(),
+        "the selected patch still draws"
+    );
+    let expanded_width = vcx
+        .debug_bounds("pull-diff-src/b.rs")
+        .expect("the expanded diff head draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the rail's width: {expanded_width} vs {collapsed_width}"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(vcx.debug_bounds("pull-files").is_some());
+    assert!(
+        vcx.debug_bounds("pull-diff-src/b.rs").is_some()
+            && vcx.debug_bounds("pull-diff-src/a.rs").is_none(),
+        "the selected file survives the round trip"
+    );
+
+    click(vcx, "pull-tab-commits");
+    assert!(
+        vcx.debug_bounds("pull-commits").is_some()
+            && vcx.debug_bounds("pull-commit-files").is_some(),
+        "the Commits tab draws its list, head and rail"
+    );
+    assert!(
+        vcx.debug_bounds("diff-copy-path").is_some()
+            && vcx.debug_bounds("diff-find").is_some()
+            && vcx.debug_bounds("diff-hunks").is_some(),
+        "the commit diff head carries the same controls and counts"
+    );
+    click(vcx, "diff-find");
+    vcx.simulate_input("new");
+    draw(vcx);
+    assert_eq!(
+        find_counter(vcx),
+        "1 of 1",
+        "the commit diff finds rows in its patch"
+    );
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(vcx.debug_bounds("diff-find-count").is_none());
+    click(vcx, "pull-commit-expand-toggle");
+    assert!(
+        vcx.debug_bounds("pull-commits").is_none()
+            && vcx.debug_bounds("pull-commit-files").is_none(),
+        "the commit list and rail step aside"
+    );
+    assert!(
+        vcx.debug_bounds("pull-commit-diff-src/a.rs").is_some(),
+        "the selected commit file's diff still draws"
+    );
+
+    click(vcx, "pull-tab-files");
+    click(vcx, "pull-tab-commits");
+    assert!(
+        vcx.debug_bounds("pull-commits").is_some()
+            && vcx.debug_bounds("pull-commit-files").is_some(),
+        "returning to the tab shows the normal layout"
+    );
+}
+
+/// A PR file that exists in the selected local checkout gets the same
+/// "Open in editor" control as a working-tree diff, on both Files and Commits.
+#[gpui_kit::gpui::test]
+fn pr_diff_headers_offer_the_editor_for_a_local_file(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let folder =
+        std::env::temp_dir().join(format!("warp-station-pr-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("src")).expect("scratch folder");
+    std::fs::write(folder.join("src/a.rs"), "fn a() {}\n").expect("scratch file");
+    let owner = folder.to_string_lossy().to_string();
+
+    let (store, _rx) = store_on(cx, "editor-target", &owner, "Open in editor");
+    let files = vec![GitHubFilePatch {
+        path: "src/a.rs".into(),
+        status: "M".into(),
+        additions: 1,
+        deletions: 1,
+        patch: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+    }];
+    let commit = GitHubCommit {
+        oid: "cafe1234".into(),
+        headline: "Open the local file".into(),
+        author: Some("Probe".into()),
+        committed_at: None,
+    };
+    cx.update_entity(&store, |store: &mut Store, cx| {
+        let open = Arc::make_mut(store.open_pull.as_mut().expect("open pull"));
+        open.pull = Some(GitHubPull {
+            number: 7,
+            files: files.clone(),
+            commits: vec![commit.clone()],
+            ..Default::default()
+        });
+        store
+            .pull_diff
+            .insert((owner.clone(), 7), Some(files.clone()));
+        store
+            .pull_commit_files
+            .insert((owner.clone(), commit.oid.clone()), Some(files.clone()));
+        cx.notify();
+    });
+
+    let handle = store.clone();
+    let (_host, vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx
+            .new(|cx| PullRequestView::new(handle, Rc::new(pane_nav::PaneNav::new()), window, cx));
+        Host { view }
+    });
+    draw(vcx);
+    click(vcx, "pull-tab-files");
+    assert!(
+        vcx.debug_bounds("diff-open-editor").is_some(),
+        "the local file gets an editor button in the Files diff head"
+    );
+    click(vcx, "pull-tab-commits");
+    assert!(
+        vcx.debug_bounds("diff-open-editor").is_some(),
+        "the local file gets an editor button in the Commits diff head"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
 }

@@ -198,6 +198,56 @@ fn typing_a_term_counts_matches_and_keeps_every_row(cx: &mut TestAppContext) {
     );
 }
 
+/// Expanding the Changes diff hides the file column and lets the same diff
+/// take the tab; the live find survives and Escape restores the column.
+#[gpui_kit::gpui::test]
+fn expanding_the_changes_diff_keeps_the_live_find(cx: &mut TestAppContext) {
+    let vcx = seeded(cx);
+    let pane = vcx
+        .debug_bounds("changes-diff")
+        .expect("the diff pane draws");
+    let toggle = vcx
+        .debug_bounds("files-tree-toggle")
+        .expect("the tree toggle draws");
+    assert!(
+        toggle.origin.x >= pane.origin.x,
+        "the file-tree toggle lives in the diff header, not the file-list header"
+    );
+    find_term(vcx, "needle");
+    assert!(drawn(vcx, "changes-list"), "the file column is up");
+    let collapsed_width = vcx
+        .debug_bounds("changes-diff")
+        .expect("the collapsed diff draws")
+        .size
+        .width;
+
+    click(vcx, "diff-expand-toggle");
+    assert!(!drawn(vcx, "changes-list"), "the file column steps aside");
+    assert!(drawn(vcx, "diff-text"), "the diff keeps its rows");
+    let expanded_width = vcx
+        .debug_bounds("changes-diff")
+        .expect("the expanded diff draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the file column's width: {expanded_width} vs {collapsed_width}"
+    );
+    assert_eq!(
+        counter(vcx),
+        "1 of 3",
+        "the find term survives the layout change"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    draw(vcx);
+    assert!(
+        drawn(vcx, "changes-list"),
+        "Escape restores the file column"
+    );
+    assert_eq!(counter(vcx), "1 of 3", "and keeps the find term");
+}
+
 /// Next and previous move the current match and wrap at the ends: a step past
 /// the last match is the first one, not a dead button.
 #[gpui_kit::gpui::test]

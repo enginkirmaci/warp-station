@@ -1441,6 +1441,7 @@ impl MainWindow {
             let what = match kind {
                 crate::net::WandKind::Commit => "commit message",
                 crate::net::WandKind::Readme => "README",
+                crate::net::WandKind::PullDescription => "pull request description",
             };
             panel = panel.child(
                 div()

@@ -126,6 +126,51 @@ Repository activity:
 "##,
     },
     PromptTemplate {
+        id: "pull-request-description",
+        title: "Pull request description",
+        file_name: "pull-request-description.md",
+        placeholders: &[
+            "{base}",
+            "{head}",
+            "{commits}",
+            "{file_list}",
+            "{diff}",
+            "{context}",
+        ],
+        default: r#"You are a pull-request description writer. Given the branch comparison between a base and a head branch (commits, changed files, diff, and optional context), write a concise markdown pull-request description body.
+
+FORMAT:
+## Summary
+(one short paragraph or 2-3 bullets explaining what changed and why)
+
+## Notable changes
+(bullets covering the main behavioral or structural changes; omit trivial churn)
+
+RULES:
+- Base the description strictly on the branch comparison input; never invent changes, motivations, ticket numbers, or testing not supported by it
+- Explain what changed and why; mention notable changes and user-facing effects, not a file-by-file diff dump
+- Use clear, simple English; keep the whole body under ~40 lines
+- Do not include a title heading, metadata, or a "Testing" section unless the input supports it
+- Output ONLY the markdown description body — no wrapping code fences, no explanation
+
+INPUT:
+Base branch: {base}
+Head branch: {head}
+
+Commits:
+{commits}
+
+Changed files:
+{file_list}
+
+Diff:
+{diff}
+
+Additional context (ticket/issue, manual notes — may be empty):
+{context}
+"#,
+    },
+    PromptTemplate {
         id: "repo-tags",
         title: "Repository tags",
         file_name: "repo-tags.md",
@@ -261,6 +306,28 @@ pub fn daily_summary_prompt(date_label: &str, repositories_block: &str) -> Strin
     fill_placeholders(
         &load_template("daily-summary-all"),
         &[("{date}", date_label), ("{repos}", repositories_block)],
+    ) + NO_TOOLS_SUFFIX
+}
+
+/// The pull-request-description wand's filled prompt.
+pub fn pull_request_prompt(
+    base: &str,
+    head: &str,
+    commits: &str,
+    file_list: &str,
+    diff: &str,
+    context: &str,
+) -> String {
+    fill_placeholders(
+        &load_template("pull-request-description"),
+        &[
+            ("{base}", base),
+            ("{head}", head),
+            ("{commits}", commits),
+            ("{file_list}", file_list),
+            ("{diff}", diff),
+            ("{context}", context),
+        ],
     ) + NO_TOOLS_SUFFIX
 }
 
@@ -622,6 +689,27 @@ mod tests {
         assert!(summary.contains("Day: Oct 8"));
         assert!(summary.ends_with(NO_TOOLS_SUFFIX));
 
+        let pr = pull_request_prompt(
+            "main",
+            "feature/pr",
+            "abc123 add thing",
+            "src/lib.rs",
+            "let template = \"{context}\";",
+            "tone: terse",
+        );
+        assert!(pr.contains("Base branch: main"));
+        assert!(pr.contains("Head branch: feature/pr"));
+        assert!(pr.contains("abc123 add thing"));
+        assert!(pr.contains("src/lib.rs"));
+        // a placeholder-looking token in the diff stays literal, and the
+        // context lands only at the template's own slot
+        assert!(
+            pr.contains("let template = \"{context}\";"),
+            "the diff must not be rewritten by a later replacement"
+        );
+        assert_eq!(pr.matches("tone: terse").count(), 1);
+        assert!(pr.ends_with(NO_TOOLS_SUFFIX));
+
         match original {
             Some(home) => unsafe { std::env::set_var("HOME", home) },
             None => unsafe { std::env::remove_var("HOME") },
@@ -647,7 +735,13 @@ mod tests {
     fn registry_lists_the_builder_templates() {
         assert_eq!(
             PROMPT_TEMPLATES.iter().map(|t| t.id).collect::<Vec<_>>(),
-            ["commit-message", "readme", "daily-summary-all", "repo-tags"]
+            [
+                "commit-message",
+                "readme",
+                "daily-summary-all",
+                "pull-request-description",
+                "repo-tags"
+            ]
         );
         // the registry's files are exactly the ones the builders load
         assert!(template_path("commit-message").is_some_and(|p| p.ends_with("commit-message.md")));
@@ -655,8 +749,27 @@ mod tests {
         assert!(
             template_path("daily-summary-all").is_some_and(|p| p.ends_with("daily-summary-all.md"))
         );
+        assert!(
+            template_path("pull-request-description")
+                .is_some_and(|p| p.ends_with("pull-request-description.md"))
+        );
         assert!(template_path("repo-tags").is_some_and(|p| p.ends_with("repo-tags.md")));
         assert!(template_path("unknown").is_none());
+        let pr = template_by_id("pull-request-description").expect("PR template registered");
+        assert_eq!(pr.title, "Pull request description");
+        assert_eq!(pr.file_name, "pull-request-description.md");
+        assert_eq!(
+            pr.placeholders,
+            [
+                "{base}",
+                "{head}",
+                "{commits}",
+                "{file_list}",
+                "{diff}",
+                "{context}"
+            ]
+            .as_slice()
+        );
         let tags = template_by_id("repo-tags").expect("repo tags template registered");
         assert_eq!(tags.title, "Repository tags");
         assert_eq!(tags.file_name, "repo-tags.md");

@@ -37,6 +37,10 @@ the usual Wayland/Vulkan development packages.
   card's **Tag with AI** action forces a fresh README run for one repository. All
   tags are ordinary editable chips: AI only adds missing ones and never
   removes existing tags.
+- **Diff scroll gate.** At the bottom or top of a diff, continuing to scroll
+  after a short rest at the edge fills a bar that names the next or previous
+  changed file and moves to it; a pause cancels the fill, and `n`/`p` walk the
+  same files from the focused diff body.
 - **The AI surface** — the commit-message and README wands, the daily summary,
   the harness/model/variant catalog — runs in Warp Agent. A missing Warp Agent
   binary turns those features off; a merely closed one is launched on demand.

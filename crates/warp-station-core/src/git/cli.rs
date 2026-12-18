@@ -778,16 +778,44 @@ pub async fn undo_last_commit(folder: &Path) -> GitOutcome {
     .await
 }
 
+/// Which changes `stash push` parks: every tracked change or only the index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StashScope {
+    /// Every tracked change, staged and unstaged.
+    #[default]
+    All,
+    /// Only what is staged (`--staged`); unstaged changes stay in the tree.
+    StagedOnly,
+}
+
 /// `git stash push [-u] [-m <message>]`: parks every tracked change, and with
 /// `include_untracked` the untracked files too. An empty message keeps git's
 /// own `WIP on <branch>` line. A push that created no entry — an untracked-only
 /// tree without `-u`, or a clean tree — exits 0 with "No local changes to
 /// save"; that is reported as a failure instead of a false "Stashed".
 pub async fn stash_push(folder: &Path, message: &str, include_untracked: bool) -> GitOutcome {
+    stash_push_scoped(folder, message, StashScope::All, include_untracked).await
+}
+
+/// [`stash_push`] with a scope: `StagedOnly` passes `--staged` and never
+/// `-u`, since an untracked file has nothing staged to park.
+pub async fn stash_push_scoped(
+    folder: &Path,
+    message: &str,
+    scope: StashScope,
+    include_untracked: bool,
+) -> GitOutcome {
     let before = stash_head(folder);
     let mut args: Vec<String> = vec!["stash".into(), "push".into()];
-    if include_untracked {
-        args.push("-u".into());
+    match scope {
+        StashScope::All => {
+            if include_untracked {
+                args.push("-u".into());
+            }
+        }
+        StashScope::StagedOnly => {
+            args.push("--staged".into());
+        }
     }
     if !message.trim().is_empty() {
         args.push("-m".into());
@@ -1349,6 +1377,49 @@ mod tests {
             );
         }
         assert_eq!(read::stash_entries(&dir).len(), 1, "nothing was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--staged` parks only the index: the unstaged worktree edit and the
+    /// untracked file both stay put, and the staged file returns to HEAD.
+    #[tokio::test]
+    async fn staged_only_stash_parks_just_the_index() {
+        let dir = repo("stash-staged-only");
+        std::fs::write(dir.join("b.txt"), "base\n").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        run(&dir, &["commit", "-qm", "second"]);
+
+        std::fs::write(dir.join("a.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        std::fs::write(dir.join("b.txt"), "worktree\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+
+        let pushed = stash_push_scoped(&dir, "staged only", StashScope::StagedOnly, true).await;
+        assert!(pushed.ok, "{:?}", pushed.error);
+        let entries = read::stash_entries(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "staged only");
+        let details = read::stash_details(&dir, &entries[0].hash).expect("stash detail");
+        assert_eq!(
+            details
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.txt"],
+            "only the staged file is parked"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "worktree\n",
+            "the unstaged edit stays in the tree"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "untracked\n",
+            "untracked files never enter a staged-only stash"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

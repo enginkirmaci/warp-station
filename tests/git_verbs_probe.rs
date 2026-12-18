@@ -184,3 +184,33 @@ fn commit_and_push_needs_commits_to_push(cx: &mut TestAppContext) {
         "one press commits and pushes"
     );
 }
+
+/// While the branch is ahead, Commit & Push is the row's default: it leads
+/// Commit and the commit box's Ctrl+Enter runs it too.
+#[gpui::test]
+fn commit_and_push_is_the_default_when_ahead(cx: &mut TestAppContext) {
+    let (_store, net_rx, cx) = open(cx, "ahead-default", 2);
+    let push = cx
+        .debug_bounds("commit-and-push")
+        .expect("the push verb draws while ahead");
+    let commit = cx
+        .debug_bounds("commit-button")
+        .expect("the plain commit stays beside it");
+    assert!(
+        push.left() < commit.left(),
+        "Commit & Push leads the row as the primary: {push:?} vs {commit:?}"
+    );
+
+    click(cx, "commit-message");
+    cx.simulate_input("ship it");
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-enter");
+    draw(cx);
+    assert!(
+        matches!(
+            drain(&net_rx).as_slice(),
+            [GitAction::CommitAndPush(message)] if message == "ship it"
+        ),
+        "Ctrl+Enter runs the default commit action"
+    );
+}

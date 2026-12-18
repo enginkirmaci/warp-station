@@ -203,18 +203,19 @@ pub fn render(
         .flex_wrap()
         .items_center()
         .gap(px(14.))
-        .child(
-            div()
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_dim())
-                .child(overview::display_path(repo)),
-        )
-        .child(crate::ui::repos_list::stats(
+        .child(crate::ui::repos_list::stats_without_branch(
             repo,
             enable_github,
             enable_azure,
-            None,
+        ))
+        .children(overview::remote_links(
+            enable_github
+                .then(|| overview::repo_web_url(store, repo))
+                .flatten(),
+            enable_azure
+                .then(|| overview::repo_azure_url(store, repo))
+                .flatten(),
+            entities,
         ));
 
     let head = div()
@@ -231,7 +232,6 @@ pub fn render(
             entities,
             page,
             &folder,
-            store.panel_refreshing(),
         ))
         .child(sub)
         .child(strip)

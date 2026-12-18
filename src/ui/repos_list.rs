@@ -348,14 +348,31 @@ fn row_action(
 /// counts leave, so a healthy repo reads as branch and clean. `row_ix` names the
 /// parts for the probes on a list row; the detail head passes `None`.
 pub fn stats(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>) -> gpui::Div {
-    let branch = repo.git_branch_name.clone().unwrap_or_else(|| "—".into());
+    stats_line(repo, github, azure, row_ix, true)
+}
+
+/// The detail head's readout: the same context line without the branch, which
+/// lives beside the title there. The counts keep the rows' order and colours.
+pub fn stats_without_branch(repo: &RepoEntry, github: bool, azure: bool) -> gpui::Div {
+    stats_line(repo, github, azure, None, false)
+}
+
+fn stats_line(
+    repo: &RepoEntry,
+    github: bool,
+    azure: bool,
+    row_ix: Option<usize>,
+    show_branch: bool,
+) -> gpui::Div {
     let mut meta = div()
         .flex()
         .items_center()
         .gap(px(12.))
         .min_w_0()
-        .text_size(px(theme::font_row_meta()))
-        .child(
+        .text_size(px(theme::font_row_meta()));
+    if show_branch {
+        let branch = repo.git_branch_name.clone().unwrap_or_else(|| "—".into());
+        meta = meta.child(
             div()
                 .flex()
                 .items_center()
@@ -377,6 +394,7 @@ pub fn stats(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>)
                         .child(SharedString::from(branch)),
                 ),
         );
+    }
     // both platforms add up: a row is a row whichever one answered
     let (issues, pulls) = if github || azure {
         (repo.issue_total(), repo.pull_total())

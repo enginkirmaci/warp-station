@@ -96,6 +96,9 @@ pub struct WandRequest {
     /// A Generate & Commit request: the run's message is committed when it
     /// lands, even if another repo is on screen by then.
     pub auto_commit: bool,
+    /// The branch pair a pull-request description run reads; absent for the
+    /// other kinds.
+    pub pull_range: Option<(String, String)>,
 }
 
 /// One wand's user-facing subject, for the queue and ready notices.
@@ -103,6 +106,7 @@ fn wand_noun(kind: WandKind) -> &'static str {
     match kind {
         WandKind::Commit => "Commit message",
         WandKind::Readme => "README",
+        WandKind::PullDescription => "Pull request description",
     }
 }
 
@@ -420,6 +424,9 @@ pub struct Store {
     /// The README wand's draft, rendered by the Overview's README card with
     /// Save/Discard.
     pub readme_draft: Option<String>,
+    /// The New pull request form's generated Description, drained into the
+    /// open form's description field.
+    pub new_pull_description_draft: Option<String>,
     /// Finished drafts whose repo was off screen, keyed by folder: selecting
     /// the repo drains its entry into the live draft.
     pub wand_drafts: std::collections::HashMap<String, WandDraft>,
@@ -508,6 +515,10 @@ pub struct Store {
     /// One commit's file patches, keyed `hash|path`, drained by the view. A
     /// queue, not a slot: the rail can ask for two files before either lands.
     pub commit_file_patches: Vec<(String, String)>,
+    /// A second copy of those patches for an embedded History detail (the New
+    /// pull request preview's Commits tab), so consuming one queue never
+    /// starves the other view's pending request.
+    pub embedded_commit_patches: Vec<(String, String)>,
     /// When the next full-list GitHub/Azure activity pass fires: the rail's
     /// PR/issue counts cadence, deliberately slower than the refresh clock
     /// it no longer rides on. Armed by [Self::refresh_activity_schedule],
@@ -736,6 +747,7 @@ impl Store {
             commit_message_draft: None,
             commit_message_clear: false,
             readme_draft: None,
+            new_pull_description_draft: None,
             wand_drafts: std::collections::HashMap::new(),
             wand_queue: std::collections::VecDeque::new(),
             ai_tag_busy: std::collections::HashSet::new(),
@@ -773,6 +785,7 @@ impl Store {
             home_tab: WorkspaceTab::default(),
             commit_details: None,
             commit_file_patches: Vec::new(),
+            embedded_commit_patches: Vec::new(),
             next_activity_refresh: None,
             activity_order: std::collections::HashMap::new(),
             activity_seq: 0,
@@ -1413,8 +1426,10 @@ impl Store {
                 patch,
             } => {
                 if self.selected_repo.as_deref() == Some(folder.as_str()) {
-                    self.commit_file_patches
-                        .push((format!("{hash}|{path}"), patch));
+                    let key = format!("{hash}|{path}");
+                    self.embedded_commit_patches
+                        .push((key.clone(), patch.clone()));
+                    self.commit_file_patches.push((key, patch));
                 }
                 cx.notify();
             }
@@ -2636,6 +2651,19 @@ impl Store {
                             self.notify_error(format!("Could not generate a README{for_name}"));
                         }
                     }
+                    (Err(err), WandKind::PullDescription) => {
+                        if cancelled {
+                            self.notify_info("Pull request description generation cancelled");
+                        } else {
+                            tracing::warn!("wand failed: {err}");
+                            if for_selected {
+                                self.wand_error = Some(err.clone());
+                            }
+                            self.notify_error(format!(
+                                "Could not generate a pull request description{for_name}"
+                            ));
+                        }
+                    }
                 }
                 cx.notify();
                 // the slot is free: a request that waited behind this run
@@ -3380,6 +3408,32 @@ impl Store {
     /// for its repo and starts when the slot frees. `auto_commit` commits the
     /// drafted message when the run lands (Generate & Commit).
     pub fn run_wand(&mut self, kind: WandKind, auto_commit: bool, cx: &mut Context<Self>) {
+        self.run_wand_with(kind, auto_commit, None, cx);
+    }
+
+    /// The New pull request form's Description generator: a pull-request
+    /// description of what `head` brings to `base`, read from the local
+    /// compare. It shares the one wand slot and queue with every other kind.
+    pub fn run_pull_description_wand(
+        &mut self,
+        base: String,
+        head: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (base, head) = (base.trim().to_string(), head.trim().to_string());
+        if base.is_empty() || head.is_empty() || base == head {
+            return;
+        }
+        self.run_wand_with(WandKind::PullDescription, false, Some((base, head)), cx);
+    }
+
+    fn run_wand_with(
+        &mut self,
+        kind: WandKind,
+        auto_commit: bool,
+        pull_range: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = self.selected_repo.clone() else {
             return;
         };
@@ -3395,9 +3449,9 @@ impl Store {
             }
         };
         if self.wand_busy.is_some() {
-            self.enqueue_wand(kind, folder, auto_commit);
+            self.enqueue_wand(kind, folder, auto_commit, pull_range);
         } else {
-            self.start_wand(kind, folder, exe, choice, auto_commit);
+            self.start_wand(kind, folder, exe, choice, auto_commit, pull_range);
         }
         cx.notify();
     }
@@ -3410,7 +3464,13 @@ impl Store {
     }
 
     /// Queues one request for its repo; the live run's end starts it.
-    fn enqueue_wand(&mut self, kind: WandKind, folder: String, auto_commit: bool) {
+    fn enqueue_wand(
+        &mut self,
+        kind: WandKind,
+        folder: String,
+        auto_commit: bool,
+        pull_range: Option<(String, String)>,
+    ) {
         if self.wand_busy == Some(kind) && self.wand_repo.as_deref() == Some(folder.as_str()) {
             // this exact run is already live; the click would repeat it
             return;
@@ -3433,6 +3493,7 @@ impl Store {
             kind,
             folder,
             auto_commit,
+            pull_range,
         });
         self.notify_info(format!("{} queued for {name}", wand_noun(kind)));
     }
@@ -3489,9 +3550,14 @@ impl Store {
                 continue;
             }
             match self.wand_launch() {
-                Ok((exe, choice)) => {
-                    self.start_wand(next.kind, next.folder, exe, choice, next.auto_commit)
-                }
+                Ok((exe, choice)) => self.start_wand(
+                    next.kind,
+                    next.folder,
+                    exe,
+                    choice,
+                    next.auto_commit,
+                    next.pull_range,
+                ),
                 Err(message) => {
                     // the same gate blocks every request behind this one:
                     // report once instead of once per entry
@@ -3535,6 +3601,7 @@ impl Store {
         exe: std::path::PathBuf,
         choice: warp_station_core::warp::ModelChoice,
         auto_commit: bool,
+        pull_range: Option<(String, String)>,
     ) {
         self.begin_activity("wand");
         self.wand_busy = Some(kind);
@@ -3547,6 +3614,7 @@ impl Store {
             id,
             kind,
             folder: std::path::PathBuf::from(folder),
+            pull_range,
             choice,
             warp_exe: exe.to_string_lossy().to_string(),
         });
@@ -3569,6 +3637,7 @@ impl Store {
         match kind {
             WandKind::Commit => self.commit_message_draft = Some(text),
             WandKind::Readme => self.readme_draft = Some(text),
+            WandKind::PullDescription => self.new_pull_description_draft = Some(text),
         }
     }
 
@@ -6384,7 +6453,20 @@ impl Store {
             return;
         };
         match source {
-            warp_station_core::activity::ActivitySource::Azure => self.load_azure_users(cx),
+            warp_station_core::activity::ActivitySource::Azure => {
+                // an empty cached answer is what a failed/unpermitted Graph
+                // read can leave behind; ask again when the form or its
+                // Reviewer field opens so the suggestions can arrive
+                if let Some(folder) = self.selected_repo.clone()
+                    && self
+                        .azure_users
+                        .get(&folder)
+                        .is_some_and(|users| users.is_empty())
+                {
+                    self.azure_users.remove(&folder);
+                }
+                self.load_azure_users(cx)
+            }
             warp_station_core::activity::ActivitySource::GitHub => {
                 let Some(folder) = self.selected_repo.clone() else {
                     return;
@@ -6884,6 +6966,7 @@ impl Store {
         }
         self.compare = None;
         self.compare_requested.clear();
+        self.new_pull_description_draft = None;
         cx.notify();
     }
 
@@ -6892,6 +6975,7 @@ impl Store {
         if self.new_pull.take().is_some() {
             self.compare = None;
             self.compare_requested.clear();
+            self.new_pull_description_draft = None;
             cx.notify();
         }
     }
@@ -7572,6 +7656,7 @@ impl Store {
         self.unpushed = None;
         self.commit_details = None;
         self.commit_file_patches.clear();
+        self.embedded_commit_patches.clear();
         self.stashes.clear();
         self.stashes_generation = self.stashes_generation.wrapping_add(1);
         self.stash_summaries.clear();
@@ -7604,6 +7689,7 @@ impl Store {
         self.commit_message_draft = None;
         self.commit_message_clear = false;
         self.readme_draft = None;
+        self.new_pull_description_draft = None;
         self.wand_error = None;
     }
 

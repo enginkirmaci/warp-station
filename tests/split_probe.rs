@@ -67,6 +67,21 @@ fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
+fn find_counter(cx: &mut gpui::VisualTestContext) -> String {
+    use gpui_kit::test::TestQueryExt as _;
+    let bounds = cx
+        .debug_bounds("diff-find-count")
+        .expect("the find counter draws while a term is live");
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .find(|element| element.bounds() == bounds)
+            .and_then(|element| element.label().or(element.value()).map(str::to_string))
+            .unwrap_or_default()
+    })
+}
+
 fn right_click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -1320,34 +1335,40 @@ fn the_repo_menu_copies_the_folder_path(cx: &mut TestAppContext) {
     );
 }
 
+/// Refresh lives in the list head, not repeated in the repo's "⋯" card.
 #[gpui::test]
-fn the_repo_menu_refreshes_the_repo(cx: &mut TestAppContext) {
+fn the_repo_menu_leaves_refresh_to_the_list_head(cx: &mut TestAppContext) {
     let (store, net_rx) = scratch_store(cx, "refresh", vec![entry("alpha", "/probe/alpha")]);
     let cx = open_window(&store, cx);
     load_changes_folders(&net_rx);
 
     click(cx, "insp-more");
-    click(cx, "insp-menu-refresh");
-
-    assert_eq!(
-        load_changes_folders(&net_rx),
-        vec!["/probe/alpha".to_string()],
-        "Refresh reloads the rail's changes"
+    assert!(
+        cx.debug_bounds("insp-menu-refresh").is_none(),
+        "Refresh is not repeated in the repo menu"
+    );
+    assert!(
+        cx.debug_bounds("insp-menu-copy-path").is_some(),
+        "the card still carries its repo verbs"
+    );
+    assert!(
+        load_changes_folders(&net_rx).is_empty(),
+        "opening the menu asks for nothing"
     );
 }
 
 #[gpui::test]
-fn the_head_refreshes_the_repo(cx: &mut TestAppContext) {
+fn the_list_head_refreshes_the_selected_repo(cx: &mut TestAppContext) {
     let (store, net_rx) = scratch_store(cx, "head-refresh", vec![entry("alpha", "/probe/alpha")]);
     let cx = open_window(&store, cx);
     load_changes_folders(&net_rx);
 
-    click(cx, "detail-refresh");
+    click(cx, "refresh-button");
 
     assert_eq!(
         load_changes_folders(&net_rx),
         vec!["/probe/alpha".to_string()],
-        "the head's refresh reloads the rail's changes"
+        "the list head's refresh reloads the selected repo's changes"
     );
 }
 
@@ -1579,13 +1600,19 @@ fn the_branch_line_copies_the_branch(cx: &mut TestAppContext) {
     assert_eq!(clipboard_text(cx).as_deref(), Some("main"));
 }
 
-/// The rail only shows what GitHub answered: nothing before the answer, and
-/// nothing for a repo it knows no facts about.
+/// Details always leads with the folder path; the GitHub facts fill in when
+/// the details request answers and leave the path row alone when it does not.
 #[gpui::test]
-fn the_details_section_follows_the_github_answer(cx: &mut TestAppContext) {
+fn the_details_section_leads_with_the_folder_path_and_follows_the_github_answer(
+    cx: &mut TestAppContext,
+) {
     let (store, _net_rx) = scratch_store(cx, "details", vec![entry("alpha", "/probe/alpha")]);
     let cx = open_window(&store, cx);
-    assert!(cx.debug_bounds("insp-details").is_none());
+    assert!(
+        cx.debug_bounds("insp-details").is_some(),
+        "Details always leads with the folder path"
+    );
+    assert!(cx.debug_bounds("insp-folder-path").is_some());
 
     let answer = |cx: &mut gpui::VisualTestContext, details| {
         cx.update_entity(&store, |s: &mut Store, cx| {
@@ -1607,7 +1634,234 @@ fn the_details_section_follows_the_github_answer(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("insp-details").is_some());
 
     answer(cx, Default::default());
-    assert!(cx.debug_bounds("insp-details").is_none());
+    assert!(
+        cx.debug_bounds("insp-details").is_some(),
+        "the folder path keeps the card when GitHub has no facts"
+    );
+}
+
+#[gpui::test]
+fn the_header_and_details_copy_on_click(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "header-copy", vec![entry("alpha", "/probe/alpha")]);
+    let cx = open_window(&store, cx);
+
+    let star = cx.debug_bounds("insp-star").expect("the star");
+    let title = cx.debug_bounds("insp-title-copy").expect("the title");
+    let branch = cx
+        .debug_bounds("insp-branch-copy")
+        .expect("the branch chip");
+    let primary = cx.debug_bounds("insp-primary").expect("the primary launch");
+    assert!(star.origin.x < title.origin.x);
+    assert!(
+        title.origin.x + title.size.width <= branch.origin.x,
+        "the branch chip sits beside the title"
+    );
+    assert!(
+        branch.origin.x + branch.size.width < primary.origin.x,
+        "the primary launch stays at the right"
+    );
+
+    click(cx, "insp-title-copy");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("alpha"),
+        "the title copies the repository name"
+    );
+    click(cx, "insp-branch-copy");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("main"),
+        "the branch chip copies the branch name"
+    );
+    click(cx, "insp-folder-path");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("/probe/alpha"),
+        "the Details folder path copies the folder"
+    );
+    click(cx, "insp-branch");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("main"),
+        "the Status card's branch line still copies too"
+    );
+}
+
+#[gpui::test]
+fn the_remote_links_and_repo_menu_follow_the_integrations(cx: &mut TestAppContext) {
+    let mut alpha = entry("alpha", "/probe/alpha");
+    alpha.github_web_url = Some("https://github.com/o/alpha".into());
+    let (store, _net_rx) = scratch_store(cx, "remote-links", vec![alpha]);
+    cx.update_entity(&store, |s, cx| {
+        let snapshot = warp_station_core::azure::AzureSnapshot {
+            url: Some("https://dev.azure.com/o/p/_git/alpha".into()),
+            available: true,
+            ..Default::default()
+        };
+        s.azure_by_folder
+            .insert("/probe/alpha".into(), std::sync::Arc::new(snapshot));
+        s.update_settings(|settings| {
+            settings.repos.enable_github = true;
+            settings.repos.enable_azure_devops = true;
+        });
+        cx.notify();
+    });
+    let cx = open_window(&store, cx);
+    assert!(
+        cx.debug_bounds("detail-open-github").is_some(),
+        "GitHub is on and the repo has its URL"
+    );
+    assert!(
+        cx.debug_bounds("detail-open-azure").is_some(),
+        "Azure DevOps is on and the snapshot names the repo"
+    );
+
+    click(cx, "insp-more");
+    assert!(cx.debug_bounds("insp-menu-copy-url").is_some());
+    assert!(cx.debug_bounds("insp-menu-github").is_some());
+    assert!(cx.debug_bounds("insp-menu-azure").is_some());
+    assert!(cx.debug_bounds("insp-menu-refresh").is_none());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    cx.update_entity(&store, |s, cx| {
+        s.update_settings(|settings| settings.repos.enable_github = false);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("detail-open-github").is_none(),
+        "turning GitHub off removes its link"
+    );
+    assert!(cx.debug_bounds("detail-open-azure").is_some());
+    click(cx, "insp-more");
+    assert!(cx.debug_bounds("insp-menu-github").is_none());
+    assert!(cx.debug_bounds("insp-menu-copy-url").is_none());
+    assert!(cx.debug_bounds("insp-menu-azure").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    cx.update_entity(&store, |s, cx| {
+        s.update_settings(|settings| settings.repos.enable_azure_devops = false);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("detail-open-azure").is_none(),
+        "turning Azure DevOps off removes its link"
+    );
+    click(cx, "insp-more");
+    assert!(cx.debug_bounds("insp-menu-azure").is_none());
+    assert!(cx.debug_bounds("insp-menu-copy-path").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+}
+
+#[gpui::test]
+fn azure_link_follows_the_origin_remote_before_the_snapshot(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "warp-station-probe-azure-remote-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".git")).expect("scratch repo");
+    std::fs::write(
+        dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://dev.azure.com/org/proj/_git/repo\n",
+    )
+    .expect("scratch remote");
+    let repo = entry("azure-repo", dir.to_string_lossy().as_ref());
+    let (store, _net_rx) = scratch_store(cx, "azure-remote", vec![repo]);
+    cx.update_entity(&store, |s, cx| {
+        s.update_settings(|settings| settings.repos.enable_azure_devops = true);
+        cx.notify();
+    });
+    let cx = open_window(&store, cx);
+    assert!(
+        cx.debug_bounds("detail-open-azure").is_some(),
+        "the Azure link needs only the remote and the enabled integration"
+    );
+    assert!(cx.debug_bounds("detail-open-github").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn last_commit_opens_history_at_that_commit(cx: &mut TestAppContext) {
+    let (store, net_rx) = scratch_store(cx, "last-commit", vec![entry("alpha", "/probe/alpha")]);
+    let cx = open_window(&store, cx);
+    let hash = "abc1234def567890abc1234def567890abc1234d";
+    cx.update_entity(&store, |s, cx| {
+        s.recent_commits = vec![warp_station_core::model::GitCommitInfo {
+            hash: hash.into(),
+            subject: "Land the last commit".into(),
+            author: Some("Probe".into()),
+            date: chrono::Local::now(),
+        }];
+        cx.notify();
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+
+    click(cx, "insp-last-commit");
+    draw(cx);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.active_detail_tab()),
+        WorkspaceTab::History,
+        "Last commit opens the History tab"
+    );
+    assert!(
+        cx.debug_bounds("detail-tab-history-panel").is_some(),
+        "the History panel is on screen"
+    );
+    let mut asked = None;
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::GetCommitDetails { hash, .. } = command {
+            asked = Some(hash);
+        }
+    }
+    assert_eq!(
+        asked.as_deref(),
+        Some(hash),
+        "the clicked commit's detail is requested"
+    );
+}
+
+#[gpui::test]
+fn repositories_heading_and_add_sit_over_the_list_beside_the_repo_tabs(cx: &mut TestAppContext) {
+    let (store, _net_rx) = scratch_store(cx, "topbar", vec![entry("alpha", "/probe/alpha")]);
+    let cx = open_window(&store, cx);
+    let list = cx.debug_bounds("repos-list-pane").expect("the list");
+    let lead = cx.debug_bounds("repo-tab-lead").expect("the list lead");
+    let strip = cx.debug_bounds("repo-tab-strip").expect("the tab strip");
+    let add = cx.debug_bounds("add-repo-button").expect("Add repo");
+    let clone = cx.debug_bounds("clone-button").expect("Clone");
+    assert_eq!(lead.origin.x, list.origin.x);
+    assert_eq!(lead.size.width, list.size.width);
+    assert_eq!(
+        strip.origin.x,
+        lead.origin.x + lead.size.width,
+        "the tab strip starts where the list column ends"
+    );
+    assert!(
+        cx.debug_bounds("repo-tab-home").is_some(),
+        "Repositories is the list lead's heading, not a strip tab"
+    );
+    assert!(add.origin.x > list.origin.x + list.size.width / 2.);
+    assert!(clone.origin.x > add.origin.x);
+    assert!(add.origin.y < list.origin.y, "Add repo sits above the list");
+
+    cx.simulate_keystrokes("ctrl-t");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repo-tab-lead").is_none(),
+        "the list lead leaves with the list"
+    );
+    assert!(cx.debug_bounds("repo-tab-home").is_none());
+    let strip = cx.debug_bounds("repo-tab-strip").expect("the tab strip");
+    assert_eq!(
+        strip.origin.x, lead.origin.x,
+        "with the list hidden the tabs start at the stage's left edge"
+    );
 }
 
 /// The details used to be requested by the Overview tab's view, which only
@@ -2359,6 +2613,9 @@ fn the_form_previews_the_branches(cx: &mut TestAppContext) {
     click(cx, "detail-tab-pulls");
     click(cx, "list-new");
 
+    let patch = "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n";
+    let mut patches = std::collections::HashMap::new();
+    patches.insert("src/main.rs".to_string(), patch.to_string());
     let preview = ComparePreview {
         files: vec![GitChangedFile {
             path: "src/main.rs".into(),
@@ -2374,6 +2631,7 @@ fn the_form_previews_the_branches(cx: &mut TestAppContext) {
             files: 1,
         }],
         stats_truncated: false,
+        patches,
     };
     cx.update_entity(&store, |s: &mut Store, cx| {
         if let Some(form) = s.new_pull.as_mut() {
@@ -2388,14 +2646,241 @@ fn the_form_previews_the_branches(cx: &mut TestAppContext) {
     click(cx, "new-pull-tab-files");
     assert!(cx.debug_bounds("new-pull-files").is_some());
     assert!(cx.debug_bounds("new-pull-file").is_some(), "a file row");
+    assert!(
+        cx.debug_bounds("new-pull-file-diff-src/main.rs").is_some(),
+        "the selected file's diff draws"
+    );
     assert!(cx.debug_bounds("new-pull-overview").is_none());
+    assert!(cx.debug_bounds("diff-copy-path").is_some());
+    assert!(cx.debug_bounds("diff-find").is_some());
+    assert!(
+        cx.debug_bounds("diff-hunks").is_some(),
+        "the preview diff head states its hunk count"
+    );
+    assert!(
+        cx.debug_bounds("files-tree-toggle").is_none(),
+        "the flat New PR Files rail has no tree toggle"
+    );
+    click(cx, "diff-copy-path");
+    assert_eq!(
+        clipboard_text(cx).as_deref(),
+        Some("src/main.rs"),
+        "the preview diff head copies the selected file's path"
+    );
+    click(cx, "diff-find");
+    cx.simulate_input("new");
+    draw(cx);
+    assert_eq!(
+        find_counter(cx),
+        "1 of 1",
+        "the New PR preview searches its parsed rows"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("diff-find-count").is_none(),
+        "Escape closes the find band first"
+    );
+    assert!(cx.debug_bounds("new-pull-files").is_some());
+
+    // The Files diff expands over its rail and keeps the selected file;
+    // Escape returns the rail, and a tab change collapses a second expansion.
+    let collapsed_width = cx
+        .debug_bounds("new-pull-file-diff-src/main.rs")
+        .expect("the file diff head draws")
+        .size
+        .width;
+    click(cx, "new-pull-file-expand-toggle");
+    assert!(
+        cx.debug_bounds("new-pull-file").is_none(),
+        "the file rail steps aside"
+    );
+    let expanded_width = cx
+        .debug_bounds("new-pull-file-diff-src/main.rs")
+        .expect("the expanded file diff head draws")
+        .size
+        .width;
+    assert!(
+        expanded_width > collapsed_width,
+        "the diff takes the rail's width: {expanded_width} vs {collapsed_width}"
+    );
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("new-pull-file").is_some(),
+        "Escape restores the file rail"
+    );
+    click(cx, "new-pull-file-expand-toggle");
+    assert!(cx.debug_bounds("new-pull-file").is_none());
 
     click(cx, "new-pull-tab-commits");
     assert!(cx.debug_bounds("new-pull-commits").is_some());
     assert!(cx.debug_bounds("new-pull-commit").is_some(), "a commit row");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::CommitDetailsLoaded {
+                folder: "/probe/alpha".into(),
+                details: Some(warp_station_core::model::GitCommitDetails {
+                    hash: "abc1234def".into(),
+                    files: vec![GitChangedFile {
+                        path: "src/main.rs".into(),
+                        status_code: "M".into(),
+                        additions: Some(4),
+                        deletions: Some(1),
+                    }],
+                    body: Some("The commit body".into()),
+                    stats_truncated: false,
+                }),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("new-pull-commit-detail").is_some(),
+        "the selected commit's detail draws"
+    );
+    assert!(
+        cx.debug_bounds("commit-subject").is_some(),
+        "the History detail's commit head draws"
+    );
+    assert!(
+        cx.debug_bounds("detail-copy-sha").is_some(),
+        "the History detail's commit actions draw"
+    );
+    assert!(
+        cx.debug_bounds("commit-files").is_some(),
+        "the History detail's file rail draws"
+    );
+    assert!(
+        cx.debug_bounds("commit-file-0").is_some(),
+        "the commit's changed file row draws"
+    );
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.on_net_event(
+            UiEvent::CommitFilePatchLoaded {
+                folder: "/probe/alpha".into(),
+                hash: "abc1234def".into(),
+                path: "src/main.rs".into(),
+                patch: patch.to_string(),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("commit-diff").is_some(),
+        "the History detail's diff pane draws"
+    );
+    assert!(
+        cx.debug_bounds("diff-hunks").is_some(),
+        "the history diff header counts the patch's hunks"
+    );
+
+    // Expanding the embedded History detail hides the form's own commit list
+    // and the detail's head/rail while keeping the same diff; Escape and a
+    // tab change both restore the normal layout.
+    assert!(
+        cx.debug_bounds("new-pull-commit").is_some(),
+        "the form's commit list draws before expanding"
+    );
+    click(cx, "diff-expand-toggle");
+    assert!(
+        cx.debug_bounds("new-pull-commit").is_none(),
+        "the form's commit list steps aside"
+    );
+    assert!(cx.debug_bounds("commit-files").is_none());
+    assert!(cx.debug_bounds("detail-copy-sha").is_none());
+    assert!(cx.debug_bounds("commit-diff").is_some());
+    assert!(cx.debug_bounds("diff-hunks").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("new-pull-commit").is_some());
+    assert!(cx.debug_bounds("commit-files").is_some());
+    assert!(cx.debug_bounds("detail-copy-sha").is_some());
+
+    click(cx, "diff-expand-toggle");
+    assert!(cx.debug_bounds("new-pull-commit").is_none());
+    click(cx, "new-pull-tab-files");
+    assert!(
+        cx.debug_bounds("new-pull-file").is_some(),
+        "the Files tab reopened collapsed"
+    );
+    click(cx, "new-pull-tab-commits");
+    assert!(
+        cx.debug_bounds("new-pull-commit").is_some() && cx.debug_bounds("commit-files").is_some(),
+        "returning to Commits shows the normal layout"
+    );
 
     click(cx, "new-pull-tab-overview");
     assert!(cx.debug_bounds("new-pull-overview").is_some());
+}
+
+/// The Description wand runs on the source branch against its base, and the
+/// generated text lands in the open form's Description field.
+#[gpui::test]
+fn the_description_wand_runs_on_the_branch_pair(cx: &mut TestAppContext) {
+    use warp_station::net::NetCommand;
+    use warp_station::net::WandKind;
+
+    let (store, net_rx) = scratch_store(cx, "new-pull-wand", vec![entry("alpha", "/probe/alpha")]);
+    let exe = std::env::current_exe().expect("test binary path");
+    let home = std::env::var_os("HOME").expect("scratch home");
+    std::fs::write(
+        PathBuf::from(home).join(".warp").join("apps.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": exe }
+        })
+        .to_string(),
+    )
+    .expect("scratch registry");
+    seed_github(&store, "/probe/alpha", 1, 0, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-pulls");
+    click(cx, "list-new");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.set_new_pull_branches("feat/x".into(), "main".into(), cx);
+    });
+    draw(cx);
+    while net_rx.try_recv().is_ok() {}
+    assert!(
+        cx.debug_bounds("new-pull-description-wand").is_some(),
+        "the wand draws in the Description box"
+    );
+    click(cx, "new-pull-description-wand");
+    let mut started = None;
+    while let Ok(command) = net_rx.try_recv() {
+        if let NetCommand::Wand {
+            kind,
+            folder,
+            pull_range,
+            ..
+        } = command
+        {
+            started = Some((kind, folder, pull_range));
+        }
+    }
+    let (kind, folder, range) = started.expect("the click starts a wand run");
+    assert_eq!(kind, WandKind::PullDescription);
+    assert_eq!(folder, PathBuf::from("/probe/alpha"));
+    assert_eq!(
+        range,
+        Some(("main".to_string(), "feat/x".to_string())),
+        "the run names the form's base and source"
+    );
+
+    cx.update_entity(&store, |s: &mut Store, _| {
+        s.new_pull_description_draft = Some("Generated description".into());
+    });
+    draw(cx);
+    cx.read_entity(&store, |s, _| {
+        assert!(
+            s.new_pull_description_draft.is_none(),
+            "the open form drains the draft into Description"
+        );
+    });
 }
 
 /// Create refuses a blank title and two of the same branch before it spends a
@@ -3569,8 +4054,8 @@ fn a_failed_azure_run_opens_its_pipelines(cx: &mut TestAppContext) {
         "the Pipelines tab lists the recent runs"
     );
     assert!(
-        cx.debug_bounds("detail-refresh").is_some(),
-        "the head above the tab carries the one refresh"
+        cx.debug_bounds("refresh-button").is_some(),
+        "the list head above the tab carries the one refresh"
     );
 }
 
@@ -3789,10 +4274,15 @@ fn a_repo_opens_in_a_tab_with_the_list_out_of_the_way(cx: &mut TestAppContext) {
         "the list leaves"
     );
     assert!(
-        cx.debug_bounds("detail-refresh").is_some(),
-        "the head keeps its refresh inside a tab"
+        cx.debug_bounds("refresh-button").is_none(),
+        "the list head's refresh leaves with the list"
     );
 
+    click(cx, "list-toggle");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the list toggle brings the list back inside a tab"
+    );
     click(cx, "repo-tab-home");
     assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
@@ -3852,6 +4342,7 @@ fn each_view_keeps_its_own_detail_tab(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);
     click(cx, "detail-tab-changes");
+    click(cx, "list-toggle");
     click(cx, "repo-tab-home");
     assert!(
         cx.debug_bounds("detail-tab-overview-panel").is_some(),
@@ -3926,6 +4417,7 @@ fn a_double_click_keeps_a_repo_and_the_middle_click_opens_its_tab(cx: &mut TestA
     );
     assert_eq!(cx.read_entity(&store, |s, _| s.repo_tabs.len()), 1);
 
+    click(cx, "list-toggle");
     click(cx, "repo-tab-home");
     assert_eq!(active_tab(&store, cx), None, "back on the list");
 
@@ -4578,26 +5070,32 @@ fn the_repo_tab_menu_closes_tabs_from_its_rows(cx: &mut TestAppContext) {
     );
 }
 
-/// The head's refresh button turns while the reads it started are out: the
-/// workspace read settles the first half, the activity pass the second, and
-/// only then does the icon come back. It is the panel's one refresh: the
-/// Pull requests and Pipelines toolbars no longer carry their own.
+/// The list head's refresh button turns while the reads it started are out:
+/// the workspace read settles the first half, the activity pass the second,
+/// the scan the third, and only then does the icon come back. It is the
+/// panel's one refresh: the Pull requests and Pipelines toolbars no longer
+/// carry their own.
 #[gpui::test]
 fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
     let (store, _net_rx) = scratch_store(cx, "refresh-spin", vec![entry("alpha", "/probe/alpha")]);
     seed_github(&store, "/probe/alpha", 1, 0, cx);
     use_a_located_gh(&store, cx);
     let cx = open_window(&store, cx);
+    // the constructor's startup scan is not this probe's subject
+    cx.update_entity(&store, |s, cx| {
+        s.scanning = false;
+        cx.notify();
+    });
     draw(cx);
     click(cx, "detail-tab-pulls");
     assert!(
-        cx.debug_bounds("detail-refresh-busy").is_none(),
+        cx.debug_bounds("refresh-button-busy").is_none(),
         "the idle button draws its icon"
     );
 
-    click(cx, "detail-refresh");
+    click(cx, "refresh-button");
     assert!(
-        cx.debug_bounds("detail-refresh-busy").is_some(),
+        cx.debug_bounds("refresh-button-busy").is_some(),
         "the button turns into its busy state"
     );
 
@@ -4616,7 +5114,7 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
     });
     draw(cx);
     assert!(
-        cx.debug_bounds("detail-refresh-busy").is_some(),
+        cx.debug_bounds("refresh-button-busy").is_some(),
         "the activity pass still holds the spinner"
     );
 
@@ -4633,8 +5131,18 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
     });
     draw(cx);
     assert!(
-        cx.debug_bounds("detail-refresh-busy").is_none(),
-        "both reads settled, so the icon is back"
+        cx.debug_bounds("refresh-button-busy").is_some(),
+        "the list scan still holds the spinner"
+    );
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.scanning = false;
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("refresh-button-busy").is_none(),
+        "all reads settled, so the icon is back"
     );
 }
 

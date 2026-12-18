@@ -1,7 +1,8 @@
 //! The Overview tab and the detail head above every tab: the repository's
-//! identity, its refresh, its one primary launch and the repo menu up top, then
-//! what needs a person, where to open it, its status and what GitHub says about
-//! it, as cards in two columns that stack when the pane gets narrow.
+//! identity with copyable name and branch, its one primary launch and the repo
+//! menu up top, then what needs a person, where to open it, its status and what
+//! GitHub says about it, as cards in two columns that stack when the pane gets
+//! narrow.
 
 use crate::net::GitAction;
 use crate::store::{Store, WorkspaceTab};
@@ -97,7 +98,7 @@ pub fn render(
         .child(status_section(
             repo, page, tag_draft, entities, &folder, store, window, cx,
         ))
-        .children(details_section(store));
+        .child(details_section(store, repo, entities));
     body.child(
         div()
             .max_w(px(warpui_kit_core::shell::GRID_WIDTH))
@@ -136,8 +137,9 @@ fn head_icon(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
     warpui_kit_core::controls::icon_button(id, label).debug_selector(move || id.into())
 }
 
-/// The head's top row: star, name, refresh, then the verbs. The open tab owns
-/// the one filled action, so Open in VS Code only fills on Overview.
+/// The head's top row: star, copyable name, copyable branch, then the verbs.
+/// The open tab owns the one filled action, so Open in VS Code only fills on
+/// Overview. Refresh is not repeated here; the list head owns it.
 pub(crate) fn header(
     repo: &RepoEntry,
     launchers: &[Launcher],
@@ -145,17 +147,19 @@ pub(crate) fn header(
     entities: &Entity<Store>,
     page: &Entity<ReposPage>,
     folder: &str,
-    refreshing: bool,
 ) -> AnyElement {
     let triggers = &state.triggers;
     let favorite = repo.is_favorite();
     let star_press = state.star_press;
     let star_target = entities.clone();
     let star_folder = folder.to_string();
+    let title_target = entities.clone();
+    let title_name = repo.name.clone();
+    let branch = repo.git_branch_name.clone();
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(8.))
         .min_h(px(36.))
         .child(
             div()
@@ -204,61 +208,110 @@ pub(crate) fn header(
         )
         .child(
             div()
-                .flex_1()
+                .id("insp-title-copy")
+                .debug_selector(|| "insp-title-copy".into())
+                .a11y_button("Copy repository name")
+                .tooltip(crate::ui::tooltip_text("Copy repository name"))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .min_w_0()
-                .text_size(px(theme::font_screen_title()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(repo.name.clone()),
-        )
-        .child(
-            head_icon(
-                "detail-refresh",
-                if refreshing {
-                    "Refreshing"
-                } else {
-                    "Refresh repository"
-                },
-            )
-            .on_click({
-                let target = entities.clone();
-                move |_, _, cx| {
-                    target.update(cx, |s, cx| s.refresh_panel(cx));
-                }
-            })
-            .when(refreshing, |button| button.w_auto().px_2())
-            .when(refreshing, |button| {
-                button.child(
+                .flex_shrink(1.)
+                .h(px(30.))
+                .ml(px(-4.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .group("insp-title-copy")
+                .hover(|d| d.bg(theme::raised()))
+                .on_click(move |_, _, cx| {
+                    copy_with_toast(
+                        title_name.clone(),
+                        "Repository name copied",
+                        &title_target,
+                        cx,
+                    );
+                })
+                .child(
                     div()
-                        .debug_selector(|| "detail-refresh-busy".into())
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(status_spinner(
-                            "detail-refresh-spin",
-                            "icons/icon-spinner.svg",
-                            px(theme::icon_small()),
-                            theme::text_dim(),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(theme::font_control()))
-                                .text_color(theme::text_dim())
-                                .child("Refreshing"),
-                        ),
+                        .min_w_0()
+                        .text_size(px(theme::font_screen_title()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(repo.name.clone()),
                 )
-            })
-            .when(!refreshing, |button| {
-                button.child(icon(
-                    "icons/icon-refresh.svg",
-                    px(theme::icon_small()),
-                    theme::text_dim(),
-                ))
-            }),
+                .child(
+                    icon(
+                        "icons/icon-copy.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    )
+                    .opacity(0.)
+                    .group_hover("insp-title-copy", |d| d.opacity(1.)),
+                ),
         )
+        .child({
+            let target = entities.clone();
+            let copy_name = branch.clone();
+            div()
+                .id("insp-branch-copy")
+                .debug_selector(|| "insp-branch-copy".into())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(theme::well())
+                .flex_shrink_0()
+                .group("insp-branch-copy")
+                .when_some(branch, |chip, name| {
+                    chip.a11y_button(format!("Copy branch name {name}"))
+                        .tooltip(crate::ui::tooltip_text("Copy branch name"))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::raised()))
+                        .on_click(move |_, _, cx| {
+                            if let Some(name) = copy_name.clone() {
+                                copy_with_toast(name, "Branch name copied", &target, cx);
+                            }
+                        })
+                })
+                .child(icon(
+                    "icons/icon-source-branch.svg",
+                    px(theme::icon_tiny()),
+                    theme::BRANCH,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_dim())
+                        .child(SharedString::from(
+                            repo.git_branch_name
+                                .clone()
+                                .unwrap_or_else(|| "detached".into()),
+                        )),
+                )
+                .when(repo.git_branch_name.is_some(), |chip| {
+                    chip.child(
+                        icon(
+                            "icons/icon-copy.svg",
+                            px(theme::icon_tiny()),
+                            theme::text_muted(),
+                        )
+                        .opacity(0.)
+                        .group_hover("insp-branch-copy", |d| d.opacity(1.)),
+                    )
+                })
+        })
+        .child(div().flex_1().min_w_0())
         .children(
             launchers
                 .first()
@@ -447,6 +500,7 @@ pub(crate) enum RepoVerb {
     CopyFolderPath,
     CopyGitHubUrl(String),
     OpenGitHub(String),
+    OpenAzure(String),
     Favorite(bool),
     Archive(bool),
     OpenInTab,
@@ -461,6 +515,7 @@ impl RepoVerb {
             Self::CopyFolderPath => "insp-menu-copy-path",
             Self::CopyGitHubUrl(_) => "insp-menu-copy-url",
             Self::OpenGitHub(_) => "insp-menu-github",
+            Self::OpenAzure(_) => "insp-menu-azure",
             Self::Favorite(_) => "insp-menu-favorite",
             Self::Archive(_) => "insp-menu-archive",
             Self::OpenInTab => "repo-menu-open-tab",
@@ -473,7 +528,8 @@ impl RepoVerb {
             Self::Refresh => "Refresh repository",
             Self::CopyFolderPath => "Copy folder path",
             Self::CopyGitHubUrl(_) => "Copy GitHub URL",
-            Self::OpenGitHub(_) => "Open in GitHub",
+            Self::OpenGitHub(_) => "Open on GitHub",
+            Self::OpenAzure(_) => "Open on Azure DevOps",
             Self::Favorite(true) => "Remove from favorites",
             Self::Favorite(false) => "Add to favorites",
             Self::Archive(true) => "Restore",
@@ -487,7 +543,7 @@ impl RepoVerb {
         match self {
             Self::Refresh => "icons/icon-refresh.svg",
             Self::CopyFolderPath | Self::CopyGitHubUrl(_) => "icons/icon-copy.svg",
-            Self::OpenGitHub(_) => "icons/icon-open-in-new.svg",
+            Self::OpenGitHub(_) | Self::OpenAzure(_) => "icons/icon-open-in-new.svg",
             Self::Favorite(_) => "icons/icon-star.svg",
             Self::Archive(_) => "icons/icon-package.svg",
             Self::OpenInTab => "icons/icon-tab-plus.svg",
@@ -503,9 +559,11 @@ impl RepoVerb {
             Self::Archive(_) => Some("Alt A"),
             Self::OpenInTab => Some("Enter"),
             Self::OpenChanges => Some("Alt C"),
-            Self::Refresh | Self::CopyFolderPath | Self::CopyGitHubUrl(_) | Self::OpenGitHub(_) => {
-                None
-            }
+            Self::Refresh
+            | Self::CopyFolderPath
+            | Self::CopyGitHubUrl(_)
+            | Self::OpenGitHub(_)
+            | Self::OpenAzure(_) => None,
         }
     }
 
@@ -530,6 +588,11 @@ impl RepoVerb {
                 copy_with_toast(url.clone(), "GitHub URL copied", entities, cx)
             }
             Self::OpenGitHub(url) => {
+                if let Err(err) = terminal::open_url(url) {
+                    entities.update(cx, |s, _| s.notify_error(err));
+                }
+            }
+            Self::OpenAzure(url) => {
                 if let Err(err) = terminal::open_url(url) {
                     entities.update(cx, |s, _| s.notify_error(err));
                 }
@@ -575,6 +638,101 @@ pub(crate) fn repo_web_url(store: &Store, repo: &RepoEntry) -> Option<String> {
         .or_else(|| store.selected_github_url())
 }
 
+/// The Azure DevOps page for a repository: the snapshot's link when the pass
+/// named it, otherwise the coordinates of its origin remote. `None` when the
+/// repository has no Azure remote.
+pub(crate) fn repo_azure_url(store: &Store, repo: &RepoEntry) -> Option<String> {
+    let folder = repo.folder_path.to_string_lossy();
+    if let Some(url) = store
+        .azure_by_folder
+        .get(folder.as_ref())
+        .and_then(|snapshot| snapshot.url.clone())
+    {
+        return Some(url);
+    }
+    let custom_base = store.settings_with(|settings| settings.repos.azure_devops_url.clone());
+    let remote = warp_station_core::azure::remote_for(&repo.folder_path, &custom_base)?;
+    Some(format!(
+        "{}/{}/_git/{}",
+        remote.base_url.trim_end_matches('/'),
+        remote.project,
+        remote.repository
+    ))
+}
+
+fn remote_link(
+    id: &'static str,
+    label: &'static str,
+    url: String,
+    entities: &Entity<Store>,
+) -> AnyElement {
+    let target = entities.clone();
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .a11y_button(label)
+        .tooltip(crate::ui::tooltip_text(label))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .text_size(px(theme::font_meta()))
+        .text_color(theme::text_muted())
+        .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
+        .on_click(move |_, _, cx| {
+            if let Err(err) = terminal::open_url(&url) {
+                target.update(cx, |s, _| s.notify_error(err));
+            }
+        })
+        .child(icon(
+            "icons/icon-open-in-new.svg",
+            px(theme::icon_tiny()),
+            theme::text_muted(),
+        ))
+        .child(label)
+        .into_any_element()
+}
+
+/// The enabled remote links at the right end of the detail head's summary
+/// line. GitHub needs the integration on and the repo's web URL; Azure DevOps
+/// needs its integration on and an Azure remote.
+pub(crate) fn remote_links(
+    github_url: Option<String>,
+    azure_url: Option<String>,
+    entities: &Entity<Store>,
+) -> Option<AnyElement> {
+    if github_url.is_none() && azure_url.is_none() {
+        return None;
+    }
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(4.))
+        .ml_auto();
+    if let Some(url) = github_url {
+        row = row.child(remote_link(
+            "detail-open-github",
+            "Open on GitHub",
+            url,
+            entities,
+        ));
+    }
+    if let Some(url) = azure_url {
+        row = row.child(remote_link(
+            "detail-open-azure",
+            "Open on Azure DevOps",
+            url,
+            entities,
+        ));
+    }
+    Some(row.into_any_element())
+}
+
 /// The header's "⋯" menu: the repo verbs, in a popup hanging from the header.
 pub(crate) fn popup_menu(
     repo: &RepoEntry,
@@ -587,15 +745,16 @@ pub(crate) fn popup_menu(
 ) -> AnyElement {
     let archived = repo.is_archived();
     let favorite = repo.is_favorite();
+    let (enable_github, enable_azure) = store.settings_with(|settings| {
+        (
+            settings.repos.enable_github,
+            settings.repos.enable_azure_devops,
+        )
+    });
+    let github_url = enable_github.then(|| repo_web_url(store, repo)).flatten();
+    let azure_url = enable_azure.then(|| repo_azure_url(store, repo)).flatten();
     let mut menu = menu_panel("insp-repo-menu");
 
-    menu = menu.child(verb_row(
-        RepoVerb::Refresh,
-        entities,
-        page,
-        folder,
-        ReposPage::close_repo_menu,
-    ));
     menu = menu.child(verb_row(
         RepoVerb::CopyFolderPath,
         entities,
@@ -605,7 +764,7 @@ pub(crate) fn popup_menu(
     ));
     // a GitHub snapshot names the page once `gh` answers; the scanned entry's
     // own URL fills the gap a repo without `gh` would otherwise fall into
-    if let Some(url) = repo_web_url(store, repo) {
+    if let Some(url) = github_url {
         menu = menu.child(verb_row(
             RepoVerb::CopyGitHubUrl(url.clone()),
             entities,
@@ -615,6 +774,15 @@ pub(crate) fn popup_menu(
         ));
         menu = menu.child(verb_row(
             RepoVerb::OpenGitHub(url),
+            entities,
+            page,
+            folder,
+            ReposPage::close_repo_menu,
+        ));
+    }
+    if let Some(url) = azure_url {
+        menu = menu.child(verb_row(
+            RepoVerb::OpenAzure(url),
             entities,
             page,
             folder,
@@ -957,14 +1125,21 @@ fn status_section(
         .flex()
         .items_center()
         .gap(px(5.))
+        .min_w_0()
+        .h(px(26.))
+        .px(px(6.))
+        .ml(px(-6.))
+        .rounded(px(5.))
         .font_family(theme::code_font())
         .text_size(px(theme::font_mono_meta()))
         .text_color(theme::text_dim())
+        .group("insp-branch")
         .when_some(repo.git_branch_name.clone(), |line, name| {
             let target = entities.clone();
             line.a11y_button(format!("Copy branch name {name}"))
+                .tooltip(crate::ui::tooltip_text("Copy branch name"))
                 .cursor_pointer()
-                .hover(|d| d.text_color(theme::text()))
+                .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
                 .on_click(move |_, _, cx| {
                     copy_with_toast(name.clone(), "Branch name copied", &target, cx);
                 })
@@ -974,7 +1149,25 @@ fn status_section(
             px(theme::icon_tiny()),
             theme::BRANCH,
         ))
-        .child(SharedString::from(branch));
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(SharedString::from(branch)),
+        )
+        .when(repo.git_branch_name.is_some(), |line| {
+            line.child(
+                icon(
+                    "icons/icon-copy.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                )
+                .opacity(0.)
+                .group_hover("insp-branch", |d| d.opacity(1.)),
+            )
+        });
 
     let sync_state = |path: &'static str, count: u32, word: &'static str, tint: Rgba| {
         div()
@@ -1042,21 +1235,64 @@ fn status_section(
         );
 
     // HEAD's subject once the changes pass has answered; the probe's cached
-    // commit time is the honest fallback before that.
+    // commit time is the honest fallback before that. A press opens History at
+    // the commit when its hash is known, otherwise on the newest commit.
+    let head_commit = store
+        .recent_commits
+        .first()
+        .map(|commit| commit.hash.clone());
     let last_commit = store
         .recent_commits
         .first()
         .map(|commit| commit.subject.clone())
         .or_else(|| repo.git_last_commit_at.map(rel_time::format))
         .unwrap_or_else(|| "—".into());
+    let history_target = entities.clone();
+    let history_page = page.clone();
+    let hash = head_commit;
     let last_commit_line = div()
+        .id("insp-last-commit")
+        .debug_selector(|| "insp-last-commit".into())
+        .a11y_button("Open last commit in History")
+        .tooltip(crate::ui::tooltip_text("Open last commit in History"))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(5.))
         .min_w_0()
-        .text_size(px(theme::font_body()))
-        .text_color(theme::text())
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .child(last_commit);
+        .rounded(px(5.))
+        .group("insp-last-commit")
+        .hover(|d| d.bg(theme::raised()))
+        .on_click(move |_, _, cx| {
+            history_target.update(cx, |s, cx| s.select_detail_tab(WorkspaceTab::History, cx));
+            history_page.update(cx, |page, cx| {
+                page.views.changes.update(cx, |view, cx| {
+                    view.open_history(cx);
+                    if let Some(hash) = hash.as_deref() {
+                        view.drill_commit(hash, cx);
+                    }
+                });
+            });
+        })
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(last_commit),
+        )
+        .child(
+            icon(
+                "icons/icon-chevron-right.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            )
+            .opacity(0.)
+            .group_hover("insp-last-commit", |d| d.opacity(1.)),
+        );
 
     let ai_tags =
         store.settings_with(|settings| settings.repos.auto_tag_with_ai) && store.wand_available();
@@ -1704,45 +1940,92 @@ fn needy_job_button(
 fn count_word(count: u32, one: &'static str, many: &'static str) -> &'static str {
     if count == 1 { one } else { many }
 }
-/// What GitHub says about the repo. Absent until the details request answers, and for repos not on GitHub.
-fn details_section(store: &Store) -> Option<AnyElement> {
-    let details = store.github_details.as_ref()?;
-    let facts = [
-        ("Owner", details.owner.clone()),
-        ("Language", details.primary_language.clone()),
-        ("License", details.license.clone()),
-        ("Default", details.default_branch.clone()),
-        ("Created", details.created_at.as_deref().map(format_created)),
-    ];
-
-    let mut grid = div().flex().flex_col();
-    let mut empty = true;
-    for (label, value) in facts {
-        let Some(value) = value else { continue };
-        empty = false;
-        grid = grid.child(fact(
-            label,
-            div()
-                .text_size(px(theme::font_body()))
-                .text_color(theme::text())
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(value),
-        ));
-    }
-    if empty && details.topics.is_empty() {
-        return None;
-    }
-
-    let topics =
+/// What GitHub says about the repo, led by the folder path: every repo has one
+/// and it copies on click. Absent GitHub facts leave the path row alone.
+fn details_section(store: &Store, repo: &RepoEntry, entities: &Entity<Store>) -> AnyElement {
+    let copy_target = entities.clone();
+    let copy_path = repo.folder_path.to_string_lossy().to_string();
+    let shown_path = display_path(repo);
+    let folder_value = div().w_full().min_w_0().child(
         div()
-            .mx_4()
+            .id("insp-folder-path")
+            .debug_selector(|| "insp-folder-path".into())
+            .a11y_button("Copy folder path")
+            .tooltip(crate::ui::tooltip_text("Copy folder path"))
+            .cursor_pointer()
             .flex()
-            .flex_wrap()
-            .gap(px(6.))
-            .pt_1()
-            .children(details.topics.iter().map(|topic| {
+            .items_center()
+            .gap(px(5.))
+            .w_full()
+            .min_w_0()
+            .h(px(26.))
+            .ml(px(-6.))
+            .px(px(6.))
+            .rounded(px(5.))
+            .group("insp-folder-path")
+            .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
+            .on_click(move |_, _, cx| {
+                copy_with_toast(copy_path.clone(), "Folder path copied", &copy_target, cx);
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_dim())
+                    .child(shown_path),
+            )
+            .child(
+                icon(
+                    "icons/icon-copy.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                )
+                .opacity(0.)
+                .group_hover("insp-folder-path", |d| d.opacity(1.)),
+            ),
+    );
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .child(fact("Folder path", folder_value));
+    let details = store.github_details.as_ref();
+    if let Some(details) = details {
+        let facts = [
+            ("Owner", details.owner.clone()),
+            ("Language", details.primary_language.clone()),
+            ("License", details.license.clone()),
+            ("Default", details.default_branch.clone()),
+            ("Created", details.created_at.as_deref().map(format_created)),
+        ];
+        for (label, value) in facts {
+            let Some(value) = value else { continue };
+            grid = grid.child(fact(
+                label,
+                div()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(value),
+            ));
+        }
+    }
+
+    let mut card = shell::card()
+        .pb_2()
+        .debug_selector(|| "insp-details".into())
+        .child(shell::card_head("Details"))
+        .child(grid);
+    if let Some(details) = details
+        && !details.topics.is_empty()
+    {
+        card = card.child(div().mx_4().flex().flex_wrap().gap(px(6.)).pt_1().children(
+            details.topics.iter().map(|topic| {
                 div()
                     .h(px(24.))
                     .px_2()
@@ -1753,17 +2036,10 @@ fn details_section(store: &Store) -> Option<AnyElement> {
                     .text_size(px(theme::font_row_meta()))
                     .text_color(theme::text_dim())
                     .child(SharedString::from(topic.clone()))
-            }));
-
-    Some(
-        shell::card()
-            .pb_2()
-            .debug_selector(|| "insp-details".into())
-            .child(shell::card_head("Details"))
-            .child(grid)
-            .child(topics)
-            .into_any_element(),
-    )
+            }),
+        ));
+    }
+    card.into_any_element()
 }
 
 /// gh returns ISO timestamps; the details show "27 Nov 2023".

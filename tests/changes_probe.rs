@@ -876,6 +876,145 @@ fn git_verbs_and_commit_follow_the_repo_state(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("rail-Fetch").is_none());
 }
 
+/// The section headers' verbs are icon-only until the pointer rests on one:
+/// the label then opens beside the icon, and another verb's hover closes it.
+#[gpui_kit::gpui::test]
+fn header_verbs_are_icons_until_hover_opens_their_label(cx: &mut TestAppContext) {
+    use warp_station_core::model::{GitChangeSnapshot, GitChangedFile};
+    use warp_station_core::repo_store::RepoEntry;
+
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    fn file(path: &str) -> GitChangedFile {
+        GitChangedFile {
+            path: path.into(),
+            status_code: "M".into(),
+            additions: Some(1),
+            deletions: None,
+        }
+    }
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            scratch_service("changes-header_verbs_are_icons_until_hover_opens_their_label"),
+        );
+        store.replace_repos(vec![RepoEntry {
+            name: "alpha".into(),
+            folder_path: std::path::PathBuf::from("/probe/alpha"),
+            solution_path: None,
+            tags: Vec::new(),
+            git_branch_name: Some("main".into()),
+            git_modified_count: 2,
+            git_to_push_count: 0,
+            git_to_pull_count: 0,
+            git_last_commit_at: None,
+            git_last_fetch_at: None,
+            git_has_remote: true,
+            git_branch_published: true,
+            git_status_loaded: true,
+            github_pr_count: 0,
+            github_issue_count: 0,
+            azure_pull_count: 0,
+            github_web_url: None,
+            azure_work_item_count: 0,
+        }]);
+        store.select_repo("/probe/alpha", cx);
+        store.open_detail_tab(WorkspaceTab::Changes, cx);
+        store.changes_loaded_for = Some("/probe/alpha".into());
+        let staged = file("staged.txt");
+        let unstaged = file("unstaged.txt");
+        store.set_changes(Some(GitChangeSnapshot {
+            status_files: vec![staged.clone(), unstaged.clone()],
+            staged_files: vec![staged],
+            unstaged_files: vec![unstaged],
+            worktree_counts: Default::default(),
+            cached_counts: Default::default(),
+        }));
+        store
+    });
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(store.clone(), window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let rest_stage = cx.debug_bounds("stage-all").expect("stage-all draws");
+    let rest_discard = cx.debug_bounds("discard-all-u").expect("discard-all draws");
+    assert!(
+        rest_stage.size.width < px(40.),
+        "the verb starts as its icon alone: {rest_stage:?}"
+    );
+    assert!(
+        cx.debug_bounds("stage-all-label")
+            .is_none_or(|label| label.size.width <= px(1.)),
+        "the label takes no room at rest"
+    );
+
+    hover(cx, "stage-all");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let open_stage = cx.debug_bounds("stage-all").expect("stage-all still draws");
+    let open_label = cx
+        .debug_bounds("stage-all-label")
+        .expect("the hovered verb draws its label");
+    assert!(
+        open_stage.size.width > rest_stage.size.width + px(30.),
+        "hover opens the button sideways: {open_stage:?} vs {rest_stage:?}"
+    );
+    assert!(
+        open_label.size.width > px(30.),
+        "the label is fully open: {open_label:?}"
+    );
+    assert!(
+        cx.debug_bounds("discard-all-u")
+            .is_some_and(|button| button.size.width < px(40.)),
+        "only the hovered verb opens"
+    );
+
+    hover(cx, "discard-all-u");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let open_discard = cx
+        .debug_bounds("discard-all-u")
+        .expect("discard-all still draws");
+    assert!(
+        open_discard.size.width > rest_discard.size.width + px(30.),
+        "discard-all opens its label too: {open_discard:?} vs {rest_discard:?}"
+    );
+    assert!(
+        cx.debug_bounds("stage-all")
+            .is_some_and(|button| button.size.width < px(40.)),
+        "leaving stage-all closes it again"
+    );
+
+    // Move the pointer to the header's title, away from both verbs.
+    let header = cx
+        .debug_bounds("changes-section-unstaged")
+        .expect("the unstaged header draws");
+    cx.simulate_mouse_move(
+        point(
+            header.origin.x + px(8.),
+            header.origin.y + header.size.height / 2.,
+        ),
+        None,
+        Modifiers::default(),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("discard-all-u")
+            .is_some_and(|button| button.size.width < px(40.)),
+        "the label closes when the pointer leaves"
+    );
+}
+
 /// The commit wand can never leave "Generate & Commit" stuck: the progress
 /// chip's Cancel stops the live run, a cancel is not an error, and a draft
 /// that lands after a failed/cancelled run is not armed to commit itself.
@@ -1463,6 +1602,25 @@ fn the_tree_toggle_restores_the_flat_list(cx: &mut TestAppContext) {
         cx.debug_bounds("u-folder-src/ui").is_some(),
         "the tree comes back"
     );
+
+    // An outside press (the window's root mouse-down) must not collapse an
+    // expanded diff; only Escape or the expand control restores the layout.
+    click(cx, "diff-expand-toggle");
+    assert!(
+        cx.debug_bounds("changes-list").is_none(),
+        "the files column steps aside when the diff expands"
+    );
+    let diff = cx
+        .debug_bounds("changes-diff")
+        .expect("the expanded diff draws");
+    cx.simulate_click(diff.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("changes-list").is_none(),
+        "a press inside the expanded diff keeps it expanded"
+    );
+    assert!(cx.debug_bounds("changes-diff").is_some());
 }
 
 /// Staging the selected file moves it into the staged tree, and the diff
@@ -2070,11 +2228,13 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
             kind: WandKind::Commit,
             folder: "/probe/alpha".into(),
             auto_commit: false,
+            pull_range: None,
         });
         store.wand_queue.push_back(WandRequest {
             kind: WandKind::Commit,
             folder: "/probe/gamma".into(),
             auto_commit: false,
+            pull_range: None,
         });
         store
     });
@@ -2158,6 +2318,7 @@ fn a_queued_generation_offers_its_own_cancel(cx: &mut TestAppContext) {
             kind: WandKind::Commit,
             folder: "/probe/gamma".into(),
             auto_commit: false,
+            pull_range: None,
         });
         s.cancel_all_wands(cx);
     });

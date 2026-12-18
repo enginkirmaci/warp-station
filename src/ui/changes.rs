@@ -16,9 +16,9 @@ use crate::ui::file_tree;
 use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment, ListState,
-    MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div,
-    list, px, relative, uniform_list,
+    AnimationExt as _, Context, Entity, FocusHandle, Focusable as _, FontWeight, ListAlignment,
+    ListState, MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle,
+    Window, div, list, px, relative, uniform_list,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
@@ -36,6 +36,15 @@ use warpui_kit_picker::{
     FilteredPicker, OverlayAnchor, PanelChrome, PickerBody, PickerData, PickerIcons, PickerItem,
     PickerRow, PickerSpec, PickerTarget, Selection, TriggerScale,
 };
+
+/// The subject, author and relative age an embedded commit detail shows for a
+/// commit the History list has not loaded (the New pull request preview).
+#[derive(Clone, Debug)]
+pub struct CommitMeta {
+    pub subject: String,
+    pub author: String,
+    pub rel: String,
+}
 
 /// One history row's display strings, precomputed when the history (or the
 /// day) changes so a render never re-derives them per row.
@@ -72,6 +81,25 @@ struct FileGroups {
     /// The section trees, built with the groups so a render never walks paths.
     staged_tree: file_tree::Tree,
     unstaged_tree: file_tree::Tree,
+}
+
+/// Which file list the shared diff pane belongs to: the working tree's
+/// Changes list, the drilled commit's rail, or the stash sheet's file band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffHost {
+    Changes,
+    Commit,
+    Stash,
+}
+
+/// One changed file the scroll gate can land on: the path the diff head
+/// names, its index in its host's file list, and (for Changes) whether it is
+/// the staged side.
+#[derive(Clone, Debug)]
+struct GateTarget {
+    path: String,
+    index: usize,
+    staged: bool,
 }
 
 /// Which of the file list's two sections a header folds.
@@ -425,8 +453,9 @@ const BRANCH_W: f32 = 260.;
 /// spans the branch selector exactly.
 const PICKER_PANEL_INSET: f32 = 8.;
 /// The commit box's height: the message over its row of verbs. It carries the
-/// commit button, its overflow and (with ahead commits) Commit & Push, so the
-/// row is wider than it used to be and the well above it keeps its room.
+/// primary commit verb (Commit & Push while the branch is ahead), its
+/// outlined fallback, the overflow and the generation chips, so the row is
+/// wider than it used to be and the well above it keeps its room.
 const COMMIT_BOX_H: f32 = 210.;
 /// The Merge Changes rail's cap: five rows plus its head, so a long conflict
 /// list scrolls instead of eating the Files list.
@@ -468,8 +497,12 @@ struct StashSheet {
     /// Whether the inline New stash composer sits above the rail/detail.
     composer_open: bool,
     /// Whether the composer's Include untracked switch is on; opens on, the
-    /// prototype's default, and is only drawn when untracked files exist.
+    /// prototype's default, and is only drawn for All changes when untracked
+    /// files exist.
     include_untracked: bool,
+    /// Whether the composer parks only the index instead of every change;
+    /// opens on All changes and resets for each attempt.
+    staged_only: bool,
 }
 
 /// The three stash verbs the detail head offers.
@@ -488,10 +521,27 @@ pub struct ChangesView {
     diff_view: DiffViewMode,
     /// Whether long diff rows wrap; persisted with the layout.
     diff_wrap: bool,
+    /// The selected diff fills the active tab: sibling lists, rails and the
+    /// commit/stash head hide while the same diff state stays alive.
+    diff_expanded: bool,
+    /// The diff header's expand/restore focus, retained across the layout swap.
+    diff_expand_focus: FocusHandle,
+    /// The detail tab last observed by this view: leaving the tab collapses a
+    /// focused diff instead of carrying it into the next visit.
+    last_detail_tab: Option<crate::store::WorkspaceTab>,
     /// Whether the file list draws its tree; persisted app-wide.
     tree_view: bool,
+    /// The file-list header verb whose label is open under the pointer. One
+    /// at a time: leaving one button clears only its own state.
+    hovered_file_verb: Option<&'static str>,
     /// The diff's horizontal scroll handles, kept so the pinned bars work.
     diff_scroll: DiffScrollHandles,
+    /// The scroll gate: pushing past the bottom or top of the diff fills a
+    /// bar that turns over to the next or previous changed file.
+    diff_gate: RefCell<diff_controls::DiffGate>,
+    /// The diff body's keyboard focus: clicking the body arms `n`/`p`, while
+    /// the file list and the find field keep their own keys.
+    diff_focus: FocusHandle,
     /// The diff head's find field: a view over the body's rows, never a
     /// filter, so the patch keeps every row it drew.
     diff_find: Entity<InputState>,
@@ -587,6 +637,9 @@ pub struct ChangesView {
     history_open: bool,
     /// Hash of the drilled-in commit (None = the list view).
     drilled_commit: Option<String>,
+    /// The commit an embedded detail last asked for, so a repaint while the
+    /// answer is in flight does not ask again.
+    standalone_detail_requested: Option<String>,
     /// Armed destructive drill-down action ("checkout"/"revert") — the second
     /// click confirms the arm.
     detail_armed: Option<&'static str>,
@@ -884,17 +937,32 @@ impl ChangesView {
             }
         })
         .detach();
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this, store, cx| {
+            let tab = store.read(cx).active_detail_tab();
+            if this.last_detail_tab != Some(tab) {
+                this.last_detail_tab = Some(tab);
+                this.diff_expanded = false;
+            }
+            cx.notify();
+        })
+        .detach();
         let diff_view = store.read(cx).diff_view();
         let diff_wrap = store.read(cx).diff_wrap();
         let tree_view = store.read(cx).tree_view();
+        let last_detail_tab = Some(store.read(cx).active_detail_tab());
         Self {
             store,
             selected_file: None,
             diff_view,
             diff_wrap,
+            diff_expanded: false,
+            diff_expand_focus: cx.focus_handle(),
+            last_detail_tab,
             tree_view,
+            hovered_file_verb: None,
             diff_scroll: DiffScrollHandles::default(),
+            diff_gate: RefCell::new(diff_controls::DiffGate::default()),
+            diff_focus: cx.focus_handle(),
             diff_find,
             diff_find_open: false,
             diff_find_query: String::new(),
@@ -935,6 +1003,7 @@ impl ChangesView {
             commit_message,
             history_open: false,
             drilled_commit: None,
+            standalone_detail_requested: None,
             detail_armed: None,
             detail_patches: std::collections::HashMap::new(),
             detail_requests: std::collections::HashSet::new(),
@@ -995,6 +1064,7 @@ impl ChangesView {
         }
         self.loaded_for = repo;
         self.selected_file = None;
+        self.diff_expanded = false;
         self.amend_armed = false;
         self.staged_collapsed = false;
         self.unstaged_collapsed = false;
@@ -1031,6 +1101,7 @@ impl ChangesView {
         self.history_return_focus = false;
         self.history_open = false;
         self.drilled_commit = None;
+        self.standalone_detail_requested = None;
         self.commit_menu = None;
         self.file_menu = None;
         self.commit_options = None;
@@ -1082,6 +1153,7 @@ impl ChangesView {
             return;
         }
         // the sheet is the top layer: no picker or row menu stays open under it
+        self.diff_expanded = false;
         self.dismiss_menus(cx);
         {
             let mut ui = self.branch_ui.borrow_mut();
@@ -1104,6 +1176,7 @@ impl ChangesView {
             drop_armed: None,
             composer_open: false,
             include_untracked: true,
+            staged_only: false,
         });
         // a fresh open re-asks the rail summaries and the selected detail
         self.stash_detail_requested = None;
@@ -1120,6 +1193,7 @@ impl ChangesView {
     /// Closes the sheet without touching the working tree.
     pub fn close_stash_sheet(&mut self, cx: &mut Context<Self>) {
         if self.stash_sheet.take().is_some() {
+            self.diff_expanded = false;
             self.stash_diff_reset = true;
             self.stash_select_newest = false;
             self.stash_newest_before_push = None;
@@ -1150,6 +1224,11 @@ impl ChangesView {
         if let Some(sheet) = self.stash_sheet.as_mut()
             && sheet.drop_armed.take().is_some()
         {
+            cx.notify();
+            return true;
+        }
+        if self.diff_expanded {
+            self.diff_expanded = false;
             cx.notify();
             return true;
         }
@@ -1407,15 +1486,8 @@ impl ChangesView {
         self.diff_find_reveal.set(false);
         self.diff_find
             .update(cx, |field, cx| field.set_value("", window, cx));
-        for handle in [
-            &self.diff_scroll.unified,
-            &self.diff_scroll.left,
-            &self.diff_scroll.right,
-            &self.diff_scroll.vertical,
-        ] {
-            handle.set_offset(gpui::point(px(0.), px(0.)));
-        }
-        let _ = self.diff_scroll.scroll_wrapped_to(0);
+        self.reset_diff_scroll();
+        self.diff_gate.borrow_mut().reset();
     }
 
     /// The selected stash's file tree, built once per OID.
@@ -1511,6 +1583,7 @@ impl ChangesView {
         };
         sheet.composer_open = true;
         sheet.include_untracked = true;
+        sheet.staged_only = false;
         sheet.drop_armed = None;
         self.stash_message
             .update(cx, |field, cx| field.set_value("", window, cx));
@@ -1542,6 +1615,18 @@ impl ChangesView {
         cx.notify();
     }
 
+    /// Switches the composer between every tracked change and the index only.
+    fn set_stash_staged_only(&mut self, staged_only: bool, cx: &mut Context<Self>) {
+        let Some(sheet) = self.stash_sheet.as_mut() else {
+            return;
+        };
+        if !sheet.composer_open || sheet.staged_only == staged_only {
+            return;
+        }
+        sheet.staged_only = staged_only;
+        cx.notify();
+    }
+
     /// Enter from the field and the composer's primary button both land here.
     /// Nothing is sent for a clean tree or while a git job holds the repo;
     /// otherwise the push is dispatched and the next reload picks the newest
@@ -1553,11 +1638,14 @@ impl ChangesView {
         if !sheet.composer_open {
             return;
         }
-        let include_untracked = sheet.include_untracked;
+        let staged_only = sheet.staged_only;
+        let include_untracked = sheet.include_untracked && !staged_only;
         let (included, busy, newest_before) = {
             let store = self.store.read(cx);
-            let (total, untracked) = stash_change_counts(store.changes());
-            let included = if include_untracked {
+            let (total, untracked, staged) = stash_change_counts(store.changes());
+            let included = if staged_only {
+                staged
+            } else if include_untracked {
                 total
             } else {
                 total.saturating_sub(untracked)
@@ -1585,6 +1673,7 @@ impl ChangesView {
                 GitAction::StashPush {
                     message,
                     include_untracked,
+                    staged_only,
                 },
                 cx,
             )
@@ -1684,6 +1773,21 @@ impl ChangesView {
             cx.notify();
         }
         open
+    }
+
+    /// Escape: the view's menus first, then an expanded diff restores. An
+    /// outside press uses `dismiss_menus` alone, so clicking inside the
+    /// expanded diff must never collapse it.
+    pub fn dismiss_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dismiss_menus(cx) {
+            return true;
+        }
+        if self.diff_expanded {
+            self.diff_expanded = false;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn close_commit_menu(&mut self, cx: &mut Context<Self>) {
@@ -2129,7 +2233,9 @@ impl ChangesView {
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         let needs_load = self.store.read(cx).history().is_empty();
         self.history_open = true;
+        self.diff_expanded = false;
         self.drilled_commit = None;
+        self.standalone_detail_requested = None;
         self.commit_file = 0;
         self.reset_commit_rail();
         if needs_load && let Some(folder) = self.store.read(cx).selected_repo.clone() {
@@ -2167,6 +2273,58 @@ impl ChangesView {
                 });
         }
         cx.notify();
+    }
+
+    /// Renders the History tab's commit detail outside the full tab: the New
+    /// pull request form embeds it for its preview commits, so one reads
+    /// exactly like History's drill-down. `meta` supplies the subject, author
+    /// and age when the History list has not loaded this commit.
+    pub fn render_standalone_commit_detail(
+        &mut self,
+        hash: &str,
+        meta: Option<CommitMeta>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        for (key, patch) in self.store.update(cx, |store, _| {
+            std::mem::take(&mut store.embedded_commit_patches)
+        }) {
+            self.detail_requests.remove(&key);
+            self.detail_patches
+                .insert(key, StoredPatch::new(patch.replace('\r', "")));
+        }
+        let details = self.store.read(cx).commit_details.clone();
+        let matches = details
+            .as_ref()
+            .is_some_and(|details| details.hash.starts_with(&hash[..hash.len().min(7)]));
+        if matches {
+            self.standalone_detail_requested = None;
+        }
+        if self.drilled_commit.as_deref() != Some(hash)
+            || (!matches && self.standalone_detail_requested.as_deref() != Some(hash))
+        {
+            self.standalone_detail_requested = Some(hash.to_string());
+            self.drill_commit(hash, cx);
+        }
+        self.ensure_commit_file_selected(cx);
+        let details = self.store.read(cx).commit_details.clone();
+        self.render_commit_detail(hash.to_string(), meta, details, window, cx)
+    }
+
+    /// Whether the diff is currently filling the active tab. An embedded
+    /// detail uses this to hide the host's own lists while it is expanded.
+    pub fn is_diff_expanded(&self) -> bool {
+        self.diff_expanded
+    }
+
+    /// Restores the normal layout, returning whether it was expanded.
+    pub fn collapse_diff(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.diff_expanded {
+            return false;
+        }
+        self.diff_expanded = false;
+        cx.notify();
+        true
     }
 
     /// Asks for one commit file's patch, once per key.
@@ -2705,6 +2863,7 @@ impl Render for ChangesView {
             } else {
                 self.history_open = false;
                 self.drilled_commit = None;
+                self.standalone_detail_requested = None;
                 self.commit_menu = None;
                 // an armed verb belonged to the commit that is leaving the pane
                 self.detail_armed = None;
@@ -2821,7 +2980,9 @@ impl Render for ChangesView {
         // so its rail still selects/loads the file it shows
         self.ensure_commit_file_selected(cx);
         if self.history_open {
-            self.pane_nav.register(&self.history_focus);
+            if !self.diff_expanded {
+                self.pane_nav.register(&self.history_focus);
+            }
             return div()
                 .size_full()
                 .flex()
@@ -2902,7 +3063,7 @@ impl Render for ChangesView {
             let merge_stopped = self.merge_stopped(cx);
             // the sheet is the only surface owning the keyboard while it is up:
             // the lists underneath are covered and must not become pane stops
-            if self.stash_sheet.is_none() {
+            if self.stash_sheet.is_none() && !self.diff_expanded {
                 if merge_stopped {
                     self.pane_nav.register(&self.merge_focus);
                 }
@@ -2913,10 +3074,6 @@ impl Render for ChangesView {
             // focus; its head says so with the label's ink and its rule.
             let file_focused = self.file_focus.is_focused(window);
             let file_count = groups.0.len() + groups.1.len();
-            let show_tooltips = self
-                .store
-                .read(cx)
-                .settings_with(|settings| settings.general.show_tooltips);
             let file_column = self.store.read(cx).pane_width(Pane::ChangesFiles);
             let merge_section =
                 merge_stopped.then(|| self.render_merge_changes(&merge_rows, window, cx));
@@ -2961,7 +3118,7 @@ impl Render for ChangesView {
                             file_focused,
                             "files-head-focused",
                             "files-head-idle",
-                            Some(self.render_tree_toggle(show_tooltips, cx)),
+                            None,
                         ))
                         .child(file_list),
                 );
@@ -2971,18 +3128,28 @@ impl Render for ChangesView {
                 files.child(self.render_commit_card(busy, window, cx))
             };
             let diff = self.render_diff(window, cx);
-            resize::row(
-                &self.store,
-                Pane::ChangesFiles,
+            if self.diff_expanded {
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .child(files.child(resize::handle(Pane::ChangesFiles)))
-                    .child(diff),
-            )
-            .into_any_element()
+                    .child(diff)
+                    .into_any_element()
+            } else {
+                resize::row(
+                    &self.store,
+                    Pane::ChangesFiles,
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .child(files.child(resize::handle(Pane::ChangesFiles)))
+                        .child(diff),
+                )
+                .into_any_element()
+            }
         };
         div()
             .relative()
@@ -3032,20 +3199,24 @@ impl ChangesView {
                 .bg(theme::well())
                 .into_any_element();
         };
-        let patch = self.patches.get(&key);
         let editor_path = self
             .store
             .read(cx)
             .selected_repo
             .as_deref()
             .map(|folder| diff_editor_target(folder, &key.0));
+        let (gate_prev, gate_next) = self.gate_neighbors(DiffHost::Changes, cx);
+        let patch = self.patches.get(&key);
         self.render_diff_pane(
             "changes-diff",
+            DiffHost::Changes,
             &key.0,
             patch,
             Some(&key),
             editor_path,
             true,
+            gate_prev.map(|target| target.path),
+            gate_next.map(|target| target.path),
             window,
             cx,
         )
@@ -3129,6 +3300,394 @@ impl ChangesView {
         cache.as_ref().map(|cache| cache.document.clone())
     }
 
+    /// Clears the shared diff body's offsets so a gate jump or a file
+    /// selection starts the new patch at its top left. The wrapped body's
+    /// list owns its offset privately, so its door is `scroll_wrapped_to`.
+    fn reset_diff_scroll(&mut self) {
+        for handle in [
+            &self.diff_scroll.unified,
+            &self.diff_scroll.left,
+            &self.diff_scroll.right,
+            &self.diff_scroll.vertical,
+        ] {
+            handle.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        let _ = self.diff_scroll.scroll_wrapped_to(0);
+    }
+
+    /// The file list the diff pane is drawing right now.
+    fn active_diff_host(&self) -> DiffHost {
+        if self.stash_sheet.is_some() {
+            DiffHost::Stash
+        } else if self.history_open && self.drilled_commit.is_some() {
+            DiffHost::Commit
+        } else {
+            DiffHost::Changes
+        }
+    }
+
+    /// The previous and next changed file around the selected one, in the
+    /// order the rail draws: visible tree rows first (folded folders left
+    /// out), with the full snapshot order as the fallback when the selected
+    /// file is hidden or the list is flat. The gate names the neighbour and
+    /// the jump uses the same order, so the bar never promises another file
+    /// than the one the press lands on.
+    fn gate_neighbors(
+        &mut self,
+        host: DiffHost,
+        cx: &mut Context<Self>,
+    ) -> (Option<GateTarget>, Option<GateTarget>) {
+        let (order, current) = match host {
+            DiffHost::Changes => {
+                let order = self.change_file_order(cx);
+                let current = self.selected_file.as_ref().and_then(|(path, staged)| {
+                    order
+                        .iter()
+                        .position(|target| &target.path == path && target.staged == *staged)
+                });
+                (order, current)
+            }
+            DiffHost::Commit => {
+                let order = self.commit_file_order(cx);
+                let current = order
+                    .iter()
+                    .position(|target| target.index == self.commit_file);
+                (order, current)
+            }
+            DiffHost::Stash => {
+                let order = self.stash_file_order(cx);
+                let selected = self.stash_sheet.as_ref().map(|sheet| sheet.file);
+                let current = order
+                    .iter()
+                    .position(|target| Some(target.index) == selected);
+                (order, current)
+            }
+        };
+        let Some(current) = current else {
+            return (None, None);
+        };
+        (
+            current
+                .checked_sub(1)
+                .and_then(|index| order.get(index).cloned()),
+            order.get(current + 1).cloned(),
+        )
+    }
+
+    /// The Changes rail's file rows in draw order. The built item list is the
+    /// same one the rail draws, so a folded folder's files are absent; when
+    /// the selected file is one of those (or the tree is off), the full
+    /// staged-then-unstaged order is used so the gate still has a neighbour.
+    fn change_file_order(&mut self, cx: &mut Context<Self>) -> Vec<GateTarget> {
+        let Some(files) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
+            return Vec::new();
+        };
+        let generation = self.store.read(cx).changes_generation();
+        let items = self.list_items(&files, generation);
+        let mut order: Vec<GateTarget> = Vec::new();
+        for item in items.iter() {
+            match item {
+                ChangeListItem::StagedFile { index, .. } => {
+                    if let Some(file) = files.groups.0.get(*index) {
+                        order.push(GateTarget {
+                            path: file.path.clone(),
+                            index: *index,
+                            staged: true,
+                        });
+                    }
+                }
+                ChangeListItem::UnstagedFile { index, .. } => {
+                    if let Some(file) = files.groups.1.get(*index) {
+                        order.push(GateTarget {
+                            path: file.path.clone(),
+                            index: *index,
+                            staged: false,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let visible = self.selected_file.as_ref().is_some_and(|(path, staged)| {
+            order
+                .iter()
+                .any(|target| &target.path == path && target.staged == *staged)
+        });
+        if !visible {
+            order.clear();
+            order.extend(
+                files
+                    .groups
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| GateTarget {
+                        path: file.path.clone(),
+                        index,
+                        staged: true,
+                    }),
+            );
+            order.extend(
+                files
+                    .groups
+                    .1
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| GateTarget {
+                        path: file.path.clone(),
+                        index,
+                        staged: false,
+                    }),
+            );
+        }
+        order
+    }
+
+    /// The drilled commit's file rows in rail order, with the full file list
+    /// as the fallback when the selected file is inside a folded folder.
+    fn commit_file_order(&mut self, cx: &mut Context<Self>) -> Vec<GateTarget> {
+        let Some(details) = self.store.read(cx).commit_details.clone() else {
+            return Vec::new();
+        };
+        let items = self.commit_rail_items(&details);
+        let mut order: Vec<GateTarget> = Vec::new();
+        for item in items.iter() {
+            if let RailItem::File { index, .. } = item
+                && let Some(file) = details.files.get(*index)
+            {
+                order.push(GateTarget {
+                    path: file.path.clone(),
+                    index: *index,
+                    staged: false,
+                });
+            }
+        }
+        if !order.iter().any(|target| target.index == self.commit_file) {
+            order.clear();
+            order.extend(
+                details
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| GateTarget {
+                        path: file.path.clone(),
+                        index,
+                        staged: false,
+                    }),
+            );
+        }
+        order
+    }
+
+    /// The selected stash's file rows in rail order, with the full file list
+    /// as the fallback when the selected file is inside a folded folder.
+    fn stash_file_order(&mut self, cx: &mut Context<Self>) -> Vec<GateTarget> {
+        let details = {
+            let store = self.store.read(cx);
+            let Some(hash) = self
+                .stash_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.selected.as_deref())
+            else {
+                return Vec::new();
+            };
+            store
+                .stash_details
+                .clone()
+                .filter(|details| details.hash == hash)
+        };
+        let Some(details) = details else {
+            return Vec::new();
+        };
+        let items = self.stash_file_items(&details);
+        let selected = self
+            .stash_sheet
+            .as_ref()
+            .map_or(usize::MAX, |sheet| sheet.file);
+        let mut order: Vec<GateTarget> = Vec::new();
+        for item in items.iter() {
+            if let RailItem::File { index, .. } = item
+                && let Some(file) = details.files.get(*index)
+            {
+                order.push(GateTarget {
+                    path: file.path.clone(),
+                    index: *index,
+                    staged: false,
+                });
+            }
+        }
+        if !order.iter().any(|target| target.index == selected) {
+            order.clear();
+            order.extend(
+                details
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| GateTarget {
+                        path: file.path.clone(),
+                        index,
+                        staged: false,
+                    }),
+            );
+        }
+        order
+    }
+
+    /// One wheel event over the diff body: the gate either fills or turns
+    /// over. The listener sits on the body's wrapper in bubble phase, after
+    /// the body's own scroll handler, so the overflow is what the body could
+    /// not consume.
+    fn gate_scroll(
+        &mut self,
+        host: DiffHost,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = diff_controls::scroll_delta_y(event, window);
+        let (prev, next) = self.gate_neighbors(host, cx);
+        let step = self.diff_gate.borrow_mut().on_scroll(
+            &self.diff_scroll,
+            self.diff_wrap,
+            delta,
+            prev.is_some(),
+            next.is_some(),
+        );
+        match step {
+            diff_controls::GateStep::Idle => {}
+            diff_controls::GateStep::Arming => {
+                let generation = self.diff_gate.borrow().arm_generation();
+                diff_controls::arm_gate_rest(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire_arm(generation)
+                });
+            }
+            diff_controls::GateStep::Filling(..) => {
+                let generation = self.diff_gate.borrow().generation();
+                diff_controls::arm_gate_pause(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire(generation)
+                });
+                cx.notify();
+            }
+            diff_controls::GateStep::Completed(direction) => {
+                self.gate_complete(host, direction, cx);
+            }
+        }
+    }
+
+    /// Moves to the neighbour the gate names. The new file is selected the
+    /// same way the rail selects it, its rail row is brought into view, and
+    /// the diff body starts at the top left of the new patch.
+    fn gate_complete(
+        &mut self,
+        host: DiffHost,
+        direction: diff_controls::GateDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (prev, next) = self.gate_neighbors(host, cx);
+        let target = match direction {
+            diff_controls::GateDirection::Next => next,
+            diff_controls::GateDirection::Prev => prev,
+        };
+        let Some(target) = target else {
+            self.diff_gate.borrow_mut().reset();
+            cx.notify();
+            return false;
+        };
+        match host {
+            DiffHost::Changes => {
+                self.select_file(&target.path, target.staged, cx);
+                self.scroll_change_rail_to(target.index, target.staged, cx);
+            }
+            DiffHost::Commit => {
+                self.select_commit_file(target.index, cx);
+                self.scroll_commit_rail_to(target.index, cx);
+            }
+            DiffHost::Stash => {
+                self.select_stash_file(target.index, cx);
+                self.scroll_stash_rail_to(target.index, cx);
+            }
+        }
+        self.reset_diff_scroll();
+        self.diff_gate.borrow_mut().reset();
+        cx.notify();
+        true
+    }
+
+    /// Keeps the selected Changes row in view after a gate jump.
+    fn scroll_change_rail_to(&mut self, index: usize, staged: bool, cx: &mut Context<Self>) {
+        let Some(files) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
+            return;
+        };
+        let generation = self.store.read(cx).changes_generation();
+        let items = self.list_items(&files, generation);
+        let item_ix = items.iter().position(|item| match item {
+            ChangeListItem::StagedFile { index: i, .. } => staged && *i == index,
+            ChangeListItem::UnstagedFile { index: i, .. } => !staged && *i == index,
+            _ => false,
+        });
+        if let Some(item_ix) = item_ix {
+            self.file_scroll
+                .scroll_to_item(item_ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Keeps the selected commit rail row in view after a gate jump.
+    fn scroll_commit_rail_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(details) = self.store.read(cx).commit_details.clone() else {
+            return;
+        };
+        let items = self.commit_rail_items(&details);
+        if let Some(item_ix) = items
+            .iter()
+            .position(|item| matches!(item, RailItem::File { index: i, .. } if *i == index))
+        {
+            self.commit_rail_scroll
+                .scroll_to_item(item_ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Keeps the selected stash file row in view after a gate jump.
+    fn scroll_stash_rail_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        let details = {
+            let store = self.store.read(cx);
+            let Some(hash) = self
+                .stash_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.selected.as_deref())
+            else {
+                return;
+            };
+            store
+                .stash_details
+                .clone()
+                .filter(|details| details.hash == hash)
+        };
+        let Some(details) = details else {
+            return;
+        };
+        let items = self.stash_file_items(&details);
+        if let Some(item_ix) = items
+            .iter()
+            .position(|item| matches!(item, RailItem::File { index: i, .. } if *i == index))
+        {
+            self.stash_file_scroll
+                .scroll_to_item(item_ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// `n`/`p` on the focused diff body: the same neighbour the gate would
+    /// turn over to, without having to scroll. The find field and the rail
+    /// keep their own keys because the diff focus is only theirs.
+    fn gate_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let direction = match key {
+            "n" => diff_controls::GateDirection::Next,
+            "p" => diff_controls::GateDirection::Prev,
+            _ => return false,
+        };
+        let host = self.active_diff_host();
+        self.gate_complete(host, direction, cx)
+    }
+
     /// The Changes and History tabs' shared diff pane: the 44-high path bar
     /// with the persisted wrap/layout toggles over the selectable diff body.
     /// `None` is a patch still on the wire, an empty stored patch a settled
@@ -3140,15 +3699,18 @@ impl ChangesView {
     fn render_diff_pane(
         &self,
         pane_selector: &'static str,
+        host: DiffHost,
         path: &str,
         patch: Option<&StoredPatch>,
         row: Option<&(String, bool)>,
         editor_path: Option<String>,
         merge_allowed: bool,
+        gate_prev: Option<String>,
+        gate_next: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let split = self.diff_view == DiffViewMode::Split;
+        let split_requested = self.diff_view == DiffViewMode::Split;
         let show_tooltips = self
             .store
             .read(cx)
@@ -3165,10 +3727,17 @@ impl ChangesView {
         // One parse for the whole frame: the find's rows, the head's counts and
         // the body all read this document, and none of them re-parses.
         let document = if merge_file.is_none() {
-            self.diff_document(row, patch, split)
+            self.diff_document(row, patch, split_requested)
         } else {
             None
         };
+        // The request can fall back to the unified body for a one-sided,
+        // truncated or multi-file patch; the find rows follow the layout the
+        // body actually draws.
+        let split = split_requested
+            && document
+                .as_deref()
+                .is_some_and(|document| document.split_file().is_some());
         // the find's rows are the body's rows, parsed through the kit's own
         // document: a counter over the raw patch would name hunk headers the
         // body never draws and would read a split pair as two rows. An empty
@@ -3224,7 +3793,7 @@ impl ChangesView {
                     hunks,
                 }
             });
-        let body: gpui::AnyElement = match merge_file.as_ref() {
+        let inner: gpui::AnyElement = match merge_file.as_ref() {
             Some(file) => merge_conflict_state(file, self.store.clone()),
             None => match patch.map(|patch| patch.text.as_str()) {
                 Some(patch) if !patch.is_empty() => div()
@@ -3265,8 +3834,63 @@ impl ChangesView {
                 None => diff_controls::state("Loading patch…"),
             },
         };
+        // The gate belongs to the body on screen: a new row, a new patch or
+        // a state with no body resets it, and the edge flags are refreshed
+        // before any wheel event can be read against them.
+        let content_key = row.map(|(key, staged)| format!("{pane_selector}|{key}|{staged}"));
+        if let (Some(key), true) = (content_key.as_deref(), has_patch) {
+            self.diff_gate
+                .borrow_mut()
+                .sync(&self.diff_scroll, self.diff_wrap, key);
+        } else {
+            self.diff_gate.borrow_mut().reset();
+        }
+        let gate = if has_patch {
+            diff_controls::gate_overlay(
+                &mut self.diff_gate.borrow_mut(),
+                gate_prev.as_deref(),
+                gate_next.as_deref(),
+            )
+        } else {
+            None
+        };
+        let body: gpui::AnyElement = if merge_file.is_none() {
+            // The body wrapper is drawn in every state (patch, loading,
+            // nothing textual) so the diff focus survives a file switch; the
+            // wheel listener is only there when there is a body to scroll.
+            let mut wrapper = div()
+                .id(SharedString::from(format!("{pane_selector}-body")))
+                .debug_selector(move || format!("{pane_selector}-body"))
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .track_focus(&self.diff_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.diff_focus, cx);
+                    }),
+                )
+                .child(inner);
+            if has_patch {
+                wrapper = wrapper.on_scroll(cx.listener(
+                    move |this, event: &gpui::ScrollEvent, window, cx| {
+                        this.gate_scroll(host, event, window, cx);
+                    },
+                ));
+            }
+            wrapper.children(gate).into_any_element()
+        } else {
+            inner
+        };
+        // The file rail's tree/flat switch sits with the diff's view toggles:
+        // both sides of the pane's controls live in the diff header now.
+        let tree_toggle = self.render_tree_toggle(show_tooltips, cx);
         let wrap_view = cx.entity();
         let layout_view = wrap_view.clone();
+        let expand_view = wrap_view.clone();
         let find_view = wrap_view.clone();
         let find_clear_view = wrap_view.clone();
         let find_step_view = wrap_view.clone();
@@ -3282,17 +3906,31 @@ impl ChangesView {
             .bg(theme::well())
             // the field holds the keys while it is focused, so Escape has to
             // be taken on the way past: the pane clears the term and hands
-            // them back to the list rather than leaving the tab
+            // them back to the list rather than leaving the tab. Once the
+            // find band is not the focus, Escape restores an expanded diff.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key != "escape" || !this.diff_find_open {
+                if !event.keystroke.modifiers.modified()
+                    && this.diff_focus.is_focused(window)
+                    && this.gate_key(event.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
                     return;
                 }
-                let focused = this.diff_find.read(cx).focus_handle(cx).is_focused(window);
-                if !focused {
+                if event.keystroke.key != "escape" {
                     return;
                 }
-                this.close_diff_find(window, cx);
-                cx.stop_propagation();
+                if this.diff_find_open
+                    && this.diff_find.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    this.close_diff_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.diff_expanded {
+                    this.diff_expanded = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }))
             .child(
                 div()
@@ -3311,6 +3949,11 @@ impl ChangesView {
                     .text_color(theme::text())
                     .child(
                         div()
+                            .id(SharedString::from(format!("{pane_selector}-path")))
+                            .debug_selector(move || format!("{pane_selector}-path"))
+                            .role(gpui::Role::Label)
+                            .aria_label(path.to_string())
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
@@ -3449,6 +4092,7 @@ impl ChangesView {
                                     ));
                                 crate::ui::with_tooltip(button, show_tooltips, "Find in diff")
                             })
+                            .child(tree_toggle)
                             .child(diff_controls::wrap_toggle(
                                 "diff",
                                 self.diff_wrap,
@@ -3463,11 +4107,23 @@ impl ChangesView {
                             ))
                             .child(diff_controls::view_toggle(
                                 "diff",
-                                split,
+                                split_requested,
                                 self.store.clone(),
                                 move |next, cx| {
                                     layout_view.update(cx, |this, cx| {
                                         this.diff_view = next;
+                                        cx.notify();
+                                    });
+                                },
+                                show_tooltips,
+                            ))
+                            .child(diff_controls::expand_toggle(
+                                "diff",
+                                self.diff_expanded,
+                                self.diff_expand_focus.clone(),
+                                move |next, cx| {
+                                    expand_view.update(cx, |this, cx| {
+                                        this.diff_expanded = next;
                                         cx.notify();
                                     });
                                 },
@@ -3519,23 +4175,16 @@ impl ChangesView {
                     ))
             }))
             .child(body)
-            .children((has_patch && !self.diff_wrap).then(|| {
-                diff_controls::scrollbars(
-                    "diff",
-                    &self.diff_scroll,
-                    self.diff_view == DiffViewMode::Split,
-                )
-            }))
+            .children(
+                (has_patch && !self.diff_wrap)
+                    .then(|| diff_controls::scrollbars("diff", &self.diff_scroll)),
+            )
             .into_any_element()
     }
 
-    /// The head's tree/flat switch: one app-wide setting, so every file list
-    /// follows the same choice.
-    fn render_tree_toggle(
-        &mut self,
-        show_tooltips: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    /// The diff header's tree/flat switch: one app-wide setting, so every
+    /// file list follows the same choice.
+    fn render_tree_toggle(&self, show_tooltips: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tree = self.tree_view;
         let button = div()
             .id("files-tree-toggle")
@@ -4501,16 +5150,13 @@ impl ChangesView {
             .store
             .read(cx)
             .settings_with(|settings| settings.general.show_tooltips);
-        // the section headers' verbs carry their words while the column is
-        // wide enough to hold them; narrower, the icons stay and the tooltip
-        // names the verb
-        let labeled = self.store.read(cx).pane_width(Pane::ChangesFiles) >= 300.;
         uniform_list(
             SharedString::from("changes-list"),
             items.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let entity = cx.entity();
                 let (staged, unstaged) = (&files.groups.0, &files.groups.1);
+                let hovered_verb = this.hovered_file_verb;
                 range
                     .map(|ix| match items[ix].clone() {
                         ChangeListItem::StagedHeader => section_header(
@@ -4525,7 +5171,9 @@ impl ChangesView {
                                 GitAction::UnstageAll,
                                 this.store.clone(),
                                 show_tooltips,
-                                labeled,
+                                hovered_verb == Some("stage-all-clear"),
+                                entity.clone(),
+                                window,
                             )],
                         )
                         .into_any_element(),
@@ -4545,7 +5193,9 @@ impl ChangesView {
                                     files.unstaged_paths.clone(),
                                     this.store.clone(),
                                     show_tooltips,
-                                    labeled,
+                                    hovered_verb == Some("discard-all-u"),
+                                    entity.clone(),
+                                    window,
                                 ),
                                 staging_icon(
                                     "stage-all",
@@ -4554,7 +5204,9 @@ impl ChangesView {
                                     GitAction::StageAll,
                                     this.store.clone(),
                                     show_tooltips,
-                                    labeled,
+                                    hovered_verb == Some("stage-all"),
+                                    entity.clone(),
+                                    window,
                                 ),
                             ],
                         )
@@ -4920,10 +5572,19 @@ impl ChangesView {
         let detail = match self.drilled_commit.clone() {
             Some(hash) => {
                 let details = self.store.read(cx).commit_details.clone();
-                self.render_commit_detail(hash, details, window, cx)
+                self.render_commit_detail(hash, None, details, window, cx)
             }
             None => div().into_any_element(),
         };
+        if self.diff_expanded {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(detail)
+                .into_any_element();
+        }
         let history_column = self.store.read(cx).pane_width(Pane::HistoryList);
         // built before the row borrows the view: an empty history has nothing
         // to filter, so the box appears with the first loaded commit or the
@@ -5219,6 +5880,7 @@ impl ChangesView {
     fn render_commit_detail(
         &mut self,
         hash: String,
+        meta: Option<CommitMeta>,
         details: Option<std::sync::Arc<warp_station_core::model::GitCommitDetails>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5238,22 +5900,25 @@ impl ChangesView {
 
         // author + time from the loaded history rows (the detail model
         // doesn't carry them)
-        let history_meta = self
-            .store
-            .read(cx)
-            .history()
-            .iter()
-            .find(|c| {
-                c.hash == details.hash
-                    || c.hash
-                        .starts_with(&details.hash[..details.hash.len().min(7)])
-            })
-            .map(|c| {
-                (
-                    c.subject.clone(),
-                    c.author.clone().unwrap_or_else(|| "Unknown".into()),
-                    warp_station_core::rel_time::format(c.date),
-                )
+        let history_meta = meta
+            .map(|meta| (meta.subject, meta.author, meta.rel))
+            .or_else(|| {
+                self.store
+                    .read(cx)
+                    .history()
+                    .iter()
+                    .find(|c| {
+                        c.hash == details.hash
+                            || c.hash
+                                .starts_with(&details.hash[..details.hash.len().min(7)])
+                    })
+                    .map(|c| {
+                        (
+                            c.subject.clone(),
+                            c.author.clone().unwrap_or_else(|| "Unknown".into()),
+                            warp_station_core::rel_time::format(c.date),
+                        )
+                    })
             });
 
         // the line-stat cap leaves later rows without counts; the totals are
@@ -5486,7 +6151,9 @@ impl ChangesView {
         // the rows on screen, and the details are an Arc so this pane does not
         // clone the whole file list on every repaint. The tree's folders fold;
         // the selection stays the file whose diff is shown.
-        self.pane_nav.register(&self.commit_rail_focus);
+        if !self.diff_expanded {
+            self.pane_nav.register(&self.commit_rail_focus);
+        }
         let rail_focused = self.commit_rail_focus.is_focused(window);
         let rail_items = self.commit_rail_items(&details);
         let rail_files = details.clone();
@@ -5556,14 +6223,18 @@ impl ChangesView {
             Some(file) => {
                 let patch_key = format!("{}|{}", details.hash, file.path);
                 let row_key = (format!("commit|{patch_key}"), false);
+                let (gate_prev, gate_next) = self.gate_neighbors(DiffHost::Commit, cx);
                 let patch = self.detail_patches.get(&patch_key);
                 self.render_diff_pane(
                     "commit-diff",
+                    DiffHost::Commit,
                     &file.path,
                     patch,
                     Some(&row_key),
                     None,
                     true,
+                    gate_prev.map(|target| target.path),
+                    gate_next.map(|target| target.path),
                     window,
                     cx,
                 )
@@ -5581,6 +6252,9 @@ impl ChangesView {
                 .into_any_element(),
         };
 
+        if self.diff_expanded {
+            return diff;
+        }
         resize::row(
             &self.store,
             Pane::CommitRail,
@@ -5823,6 +6497,16 @@ impl ChangesView {
         let generate_now = message_empty && can_generate && !wand_live;
         let queue_generation = message_empty && can_generate && wand_live;
         let generate_and_commit = generate_now;
+        let ahead = self
+            .store
+            .read(cx)
+            .selected_entry()
+            .map_or(0, |entry| entry.git_to_push_count);
+        // Commit & Push is the default action while the branch is ahead: it
+        // takes the filled primary slot and plain Commit steps back to an
+        // outlined secondary. With nothing to push, Commit is the only verb
+        // and keeps the primary slot.
+        let show_commit_and_push = ahead > 0 && !wand_active && !wand_queued_here;
 
         let mut card = div()
             .w_full()
@@ -5848,9 +6532,12 @@ impl ChangesView {
                                 && !message.read(cx).value().trim().is_empty()
                             {
                                 let text = message.read(cx).value().to_string();
-                                store.update(cx, |s, cx| {
-                                    s.run_git(GitAction::Commit(text.clone()), cx)
-                                });
+                                let action = if show_commit_and_push {
+                                    GitAction::CommitAndPush(text)
+                                } else {
+                                    GitAction::Commit(text)
+                                };
+                                store.update(cx, |s, cx| s.run_git(action, cx));
                             }
                         }
                     })
@@ -5912,6 +6599,71 @@ impl ChangesView {
         // that carries the rewrite is hidden then rather than failing on use.
         let has_head = self.store.read(cx).head_commit_message().is_some();
 
+        // Commit & Push: the two steps a person takes after every real change,
+        // behind one press. It only draws while the branch is ahead, so the
+        // button never invites a push that would move nothing, and it shares
+        // the commit button's gate — no message, no commit, no push. While it
+        // draws it is the row's one filled primary and sits before Commit.
+        if show_commit_and_push {
+            let store = self.store.clone();
+            let message = self.commit_message.clone();
+            let can_send = !busy && !message_empty;
+            let color = if can_send {
+                theme::on_accent()
+            } else {
+                theme::text_muted()
+            };
+            button_row = button_row.child(
+                div()
+                    .id("commit-and-push")
+                    .debug_selector(|| "commit-and-push".into())
+                    .a11y_button("Commit and push")
+                    .tooltip(crate::ui::tooltip_text(format!(
+                        "Commit, then push {ahead} commit(s)"
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .text_color(color)
+                    .when(can_send, |d| {
+                        d.cursor_pointer()
+                            .bg(theme::accent())
+                            .hover(|s| s.bg(theme::accent_hover()))
+                            .on_click(move |_, _, cx| {
+                                let text = message.read(cx).value().to_string();
+                                if text.trim().is_empty() {
+                                    return;
+                                }
+                                store.update(cx, |s, cx| {
+                                    s.run_git(GitAction::CommitAndPush(text.clone()), cx)
+                                });
+                            })
+                    })
+                    .when(!can_send, |d| d.bg(theme::raised()))
+                    .child(icon(
+                        "icons/icon-arrow-up.svg",
+                        px(theme::icon_small()),
+                        color,
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child("Commit & Push"),
+                    ),
+            );
+        }
+
         button_row = button_row.child({
             let store = self.store.clone();
             let message = self.commit_message.clone();
@@ -5934,10 +6686,22 @@ impl ChangesView {
                 "Commit"
             };
             let can_commit = !busy && (!message_empty || can_generate);
-            let color = if can_commit {
-                theme::on_accent()
+            let commit_is_primary = !show_commit_and_push;
+            let color = if commit_is_primary {
+                if can_commit {
+                    theme::on_accent()
+                } else {
+                    theme::text_muted()
+                }
+            } else if can_commit {
+                theme::text()
             } else {
                 theme::text_muted()
+            };
+            let icon_color = if commit_is_primary {
+                color
+            } else {
+                theme::text_dim()
             };
             div()
                 .id("commit-button")
@@ -5945,8 +6709,14 @@ impl ChangesView {
                 .a11y_button(label)
                 .tooltip(crate::ui::tooltip_text(label))
                 .cursor_pointer()
-                .flex_1()
-                .min_w_0()
+                .when(commit_is_primary, |b| b.flex_1().min_w_0())
+                .when(!commit_is_primary, |b| {
+                    b.flex_shrink_0()
+                        .px_3()
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::panel())
+                })
                 .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
                 .rounded(px(6.))
                 .flex()
@@ -5954,10 +6724,14 @@ impl ChangesView {
                 .justify_center()
                 .gap_1p5()
                 .text_color(color)
-                .when(can_commit, |b| {
+                .when(commit_is_primary && can_commit, |b| {
                     b.bg(theme::accent()).hover(|s| s.bg(theme::accent_hover()))
                 })
-                .when(!can_commit, |b| b.bg(theme::raised()))
+                .when(commit_is_primary && !can_commit, |b| b.bg(theme::raised()))
+                .when(!commit_is_primary && can_commit, |b| {
+                    b.hover(|s| s.bg(theme::raised()))
+                })
+                .when(!commit_is_primary && !can_commit, |b| b.opacity(0.45))
                 .on_click(move |_, _, cx| {
                     if busy {
                         return;
@@ -6007,7 +6781,7 @@ impl ChangesView {
                             "icons/icon-check.svg"
                         },
                         px(theme::icon_small()),
-                        color,
+                        icon_color,
                     ))
                 })
                 .child(
@@ -6017,71 +6791,15 @@ impl ChangesView {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(theme::font_control()))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(if commit_is_primary {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(color)
                         .child(label),
                 )
         });
-        // Commit & Push: the two steps a person takes after every real change,
-        // behind one press. It only draws while the branch is ahead, so the
-        // button never invites a push that would move nothing, and it shares
-        // the commit button's gate — no message, no commit, no push.
-        let ahead = self
-            .store
-            .read(cx)
-            .selected_entry()
-            .map_or(0, |entry| entry.git_to_push_count);
-        if ahead > 0 && !wand_active && !wand_queued_here {
-            let store = self.store.clone();
-            let message = self.commit_message.clone();
-            let can_send = !busy && !message_empty;
-            button_row = button_row.child(
-                div()
-                    .id("commit-and-push")
-                    .debug_selector(|| "commit-and-push".into())
-                    .a11y_button("Commit and push")
-                    .tooltip(crate::ui::tooltip_text(format!(
-                        "Commit, then push {ahead} commit(s)"
-                    )))
-                    .flex_shrink_0()
-                    .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
-                    .px_3()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(theme::font_control()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(theme::panel())
-                    .text_color(if can_send {
-                        theme::text()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .when(can_send, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(theme::raised()))
-                            .on_click(move |_, _, cx| {
-                                let text = message.read(cx).value().to_string();
-                                if text.trim().is_empty() {
-                                    return;
-                                }
-                                store.update(cx, |s, cx| {
-                                    s.run_git(GitAction::CommitAndPush(text.clone()), cx)
-                                });
-                            })
-                    })
-                    .when(!can_send, |d| d.opacity(0.45))
-                    .child(icon(
-                        "icons/icon-arrow-up.svg",
-                        px(theme::icon_small()),
-                        theme::text_dim(),
-                    ))
-                    .child("Commit & Push"),
-            );
-        }
         if wand_active {
             let store = self.store.clone();
             button_row = button_row.child(
@@ -6360,6 +7078,7 @@ impl ChangesView {
 
     /// The Stash sheet: a scrim over the Changes body and a right-anchored
     /// panel with the parked entries' rail and the selected entry's detail.
+    /// The panel is always 90% of the pane's width, whatever the window size.
     fn render_stash_sheet(
         &mut self,
         window: &mut Window,
@@ -6427,13 +7146,11 @@ impl ChangesView {
                 "Changes you park with New stash will appear here.",
             ),
         };
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_row()
-            .child(rail)
-            .child(detail);
+        let mut body = div().flex_1().min_h_0().flex().flex_row();
+        if !self.diff_expanded {
+            body = body.child(rail);
+        }
+        let body = body.child(detail);
         let composer = self
             .stash_sheet
             .as_ref()
@@ -6448,8 +7165,7 @@ impl ChangesView {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(px(820.))
-            .max_w(relative(1.))
+            .w(relative(0.9))
             .occlude()
             .track_focus(&self.stash_focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -6539,21 +7255,29 @@ impl ChangesView {
     }
 
     /// The New stash composer above the rail/detail: an optional message, the
-    /// untracked switch when untracked files exist, and the unique-file count
-    /// that drives the primary verb's label and enabled state.
+    /// all-vs-staged scope, the untracked switch when All changes has untracked
+    /// files, and the unique-file count that drives the primary verb's label
+    /// and enabled state.
     fn render_stash_composer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (include_untracked, composer_open) = self
+        let (include_untracked, staged_only, composer_open) = self
             .stash_sheet
             .as_ref()
-            .map(|sheet| (sheet.include_untracked, sheet.composer_open))
-            .unwrap_or((true, false));
+            .map(|sheet| {
+                (
+                    sheet.include_untracked,
+                    sheet.staged_only,
+                    sheet.composer_open,
+                )
+            })
+            .unwrap_or((true, false, false));
         if !composer_open {
             return div().into_any_element();
         }
+        let include_untracked = include_untracked && !staged_only;
         let (loaded, changes, busy, branch) = {
             let store = self.store.read(cx);
             (
@@ -6566,13 +7290,46 @@ impl ChangesView {
                     .unwrap_or_else(|| "(detached)".into()),
             )
         };
-        let (total, untracked) = stash_change_counts(changes.as_ref());
+        let (total, untracked, staged) = stash_change_counts(changes.as_ref());
         let tracked = total.saturating_sub(untracked);
-        let included = if include_untracked { total } else { tracked };
+        let has_unstaged_tracked = changes.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .unstaged_files
+                .iter()
+                .any(|file| file.status_code != "?")
+        });
+        let included = if staged_only {
+            staged
+        } else if include_untracked {
+            total
+        } else {
+            tracked
+        };
         let hint = if !loaded {
             "Waiting for the working tree…".to_string()
         } else if total == 0 {
             "Working tree is clean — nothing to stash.".to_string()
+        } else if staged_only {
+            if staged == 0 {
+                "No staged changes — stage files before stashing them.".to_string()
+            } else {
+                let mut hint = if staged == 1 {
+                    "1 staged file will be stashed".to_string()
+                } else {
+                    format!("{staged} staged files will be stashed")
+                };
+                if has_unstaged_tracked || untracked > 0 {
+                    let leftovers = if has_unstaged_tracked && untracked > 0 {
+                        "unstaged and untracked"
+                    } else if has_unstaged_tracked {
+                        "unstaged"
+                    } else {
+                        "untracked"
+                    };
+                    hint.push_str(&format!(" · {leftovers} changes stay in the working tree"));
+                }
+                hint
+            }
         } else if included == 0 {
             "Only untracked files — include them to stash.".to_string()
         } else if !include_untracked && untracked > 0 {
@@ -6603,7 +7360,7 @@ impl ChangesView {
             cx,
             |input| input,
         );
-        let toggle = (untracked > 0).then(|| {
+        let toggle = (untracked > 0 && !staged_only).then(|| {
             let this = this.clone();
             let label = format!("Include untracked ({untracked})");
             div()
@@ -6653,8 +7410,26 @@ impl ChangesView {
                         .child(label),
                 )
         });
+        let scope_view = this.clone();
+        let scope = warpui_kit_core::settings::segmented(
+            "stash-scope",
+            vec![
+                warpui_kit_core::settings::Choice::new("all", "All changes", !staged_only),
+                warpui_kit_core::settings::Choice::new("staged", "Staged only", staged_only),
+            ],
+            move |key, _, cx| {
+                let staged_only = key.as_ref() == "staged";
+                scope_view.update(cx, |view, cx| view.set_stash_staged_only(staged_only, cx));
+            },
+        );
         let submit_label = if included == 0 {
             "Nothing to stash".to_string()
+        } else if staged_only {
+            if included == 1 {
+                "Stash 1 staged change".to_string()
+            } else {
+                format!("Stash {included} staged changes")
+            }
         } else if included == 1 {
             "Stash 1 change".to_string()
         } else {
@@ -6685,6 +7460,7 @@ impl ChangesView {
                             .max_w(px(420.))
                             .child(message_field),
                     )
+                    .child(scope)
                     .children(toggle)
                     .child(div().flex_1())
                     .child(crate::ui::neutral_button("stash-cancel", "Cancel", true, {
@@ -7114,26 +7890,32 @@ impl ChangesView {
                     .child(actions),
             );
         if !details_ready {
-            return div()
+            let mut pane = div()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(theme::panel())
-                .child(head)
+                .bg(theme::panel());
+            if !self.diff_expanded {
+                pane = pane.child(head);
+            }
+            return pane
                 .child(diff_controls::state("Loading stash…"))
                 .into_any_element();
         }
         let Some(details) = details else {
-            return div()
+            let mut pane = div()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(theme::panel())
-                .child(head)
+                .bg(theme::panel());
+            if !self.diff_expanded {
+                pane = pane.child(head);
+            }
+            return pane
                 .child(diff_controls::state("Couldn't read this stash."))
                 .into_any_element();
         };
@@ -7209,14 +7991,18 @@ impl ChangesView {
             Some(file) => {
                 let patch_key = format!("{}|{}", details.hash, file.path);
                 let row_key = (format!("stash|{patch_key}"), false);
+                let (gate_prev, gate_next) = self.gate_neighbors(DiffHost::Stash, cx);
                 let patch = self.stash_patches.get(&patch_key);
                 self.render_diff_pane(
                     "stash-diff",
+                    DiffHost::Stash,
                     &file.path,
                     patch,
                     Some(&row_key),
                     None,
                     false,
+                    gate_prev.map(|target| target.path),
+                    gate_next.map(|target| target.path),
                     window,
                     cx,
                 )
@@ -7233,17 +8019,17 @@ impl ChangesView {
                 .child(diff_controls::state("No files in this stash"))
                 .into_any_element(),
         };
-        div()
+        let mut pane = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(theme::panel())
-            .child(head)
-            .children(files_band)
-            .child(diff)
-            .into_any_element()
+            .bg(theme::panel());
+        if !self.diff_expanded {
+            pane = pane.child(head).children(files_band);
+        }
+        pane.child(diff).into_any_element()
     }
 
     /// One folder row of the stash file band: the same tree affordances as the
@@ -7914,17 +8700,22 @@ fn stash_empty_state(title: &'static str, hint: &'static str) -> gpui::AnyElemen
         .into_any_element()
 }
 
-/// The composer's change count: the snapshot's unique changed paths, split
-/// into untracked (`?`) and the rest. A file staged and then edited again is
-/// one path here, the way `git stash` sees it.
-fn stash_change_counts(snapshot: Option<&GitChangeSnapshot>) -> (usize, usize) {
-    snapshot.map_or((0, 0), |snapshot| {
+/// The composer's change counts: the snapshot's unique changed paths,
+/// untracked (`?`) files, and staged paths. A file staged and then edited
+/// again is one path in the total, the way `git stash` sees it, and one in the
+/// staged side when its index entry is staged.
+fn stash_change_counts(snapshot: Option<&GitChangeSnapshot>) -> (usize, usize, usize) {
+    snapshot.map_or((0, 0, 0), |snapshot| {
         let untracked = snapshot
             .status_files
             .iter()
             .filter(|file| file.status_code == "?")
             .count();
-        (snapshot.status_files.len(), untracked)
+        (
+            snapshot.status_files.len(),
+            untracked,
+            snapshot.staged_files.len(),
+        )
     })
 }
 
@@ -8149,53 +8940,155 @@ fn section_header(
         .child(actions)
 }
 
-/// The unstaged header's discard-all: one press throws every unstaged change
-/// away, and the success toast's Undo puts the captured files back.
-fn discard_all_button(
-    files: Rc<Vec<String>>,
-    store: Entity<Store>,
+/// The label room one header verb opens on hover: the shaped text plus the
+/// gap between the icon and the label, at the live text scale.
+fn header_verb_label_width(label: &str, window: &Window) -> gpui::Pixels {
+    let run = gpui::TextRun {
+        len: label.len(),
+        font: gpui::font(theme::ui_font()),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let text = window
+        .text_system()
+        .layout_line(label, px(theme::font_meta()), &[run], None)
+        .width;
+    text + window.rem_size() * 0.375
+}
+
+/// Critically damped near the family's `FAST` hover step: the label is mostly
+/// open in ~120 ms, settles with no overshoot, and retargets cleanly when the
+/// pointer moves from one verb to the next.
+const HEADER_VERB_SPRING: gpui::SpringConfig = gpui::SpringConfig::new(3600., 120., 1.);
+
+/// A section header's whole-tree verb: the icon alone at rest, opening
+/// sideways with its label while the pointer rests on it. The spring retargets
+/// on hover-out and reduced motion jumps straight to the target.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verb carries its icon, label, hover state, owner and action"
+)]
+fn header_verb_button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    hover_bg: gpui::Hsla,
+    hovered: bool,
+    entity: Entity<ChangesView>,
     show_tooltips: bool,
-    labeled: bool,
+    window: &Window,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
-    let label = "Discard all";
-    let hint = "Discard all unstaged changes";
+    let selector = id.to_string();
+    let label_selector = format!("{id}-label");
+    let label_width = header_verb_label_width(label, window);
+    let label_body = div()
+        .debug_selector(move || label_selector.clone())
+        .flex_none()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_none()
+                .pl_1p5()
+                .whitespace_nowrap()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_dim())
+                .child(label),
+        );
+    let label_el = if warpui_kit_core::motion::reduced() {
+        let open = if hovered { 1.0 } else { 0.0 };
+        label_body
+            .w(label_width * open)
+            .opacity(open)
+            .into_any_element()
+    } else {
+        label_body
+            .with_spring(
+                format!("{id}-label-open"),
+                gpui::SpringAnimation::new(HEADER_VERB_SPRING).to(hovered),
+                move |el: gpui::Div, phase: gpui::AnimationPhase| {
+                    let open = phase.0.clamp(0., 1.);
+                    el.w(label_width * open).opacity(open)
+                },
+            )
+            .into_any_element()
+    };
+    let hover_view = entity;
     let button = div()
-        .id("discard-all-u")
-        .debug_selector(|| "discard-all-u".into())
+        .id(SharedString::from(id))
+        .debug_selector(move || selector.clone())
         .a11y_button(hint)
         .cursor_pointer()
         .rounded_md()
         .p_1()
         .flex()
         .items_center()
-        .gap_1p5()
-        .hover(|s| s.bg(theme::tint(theme::DANGER)))
-        .on_click(move |_, _, cx| {
+        .hover(move |s| s.bg(hover_bg))
+        .on_hover(move |is_hovered, _, cx| {
+            let hovered = *is_hovered;
+            let verb = id;
+            hover_view.update(cx, |view, cx| {
+                let changed = if hovered {
+                    view.hovered_file_verb != Some(verb)
+                } else {
+                    view.hovered_file_verb == Some(verb)
+                };
+                if changed {
+                    view.hovered_file_verb = hovered.then_some(verb);
+                    cx.notify();
+                }
+            });
+        })
+        .on_click(on_click)
+        .child(icon(
+            icon_path,
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ))
+        .child(label_el);
+    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
+}
+
+/// The unstaged header's discard-all: one press throws every unstaged change
+/// away, and the success toast's Undo puts the captured files back.
+fn discard_all_button(
+    files: Rc<Vec<String>>,
+    store: Entity<Store>,
+    show_tooltips: bool,
+    hovered: bool,
+    entity: Entity<ChangesView>,
+    window: &Window,
+) -> gpui::AnyElement {
+    header_verb_button(
+        "discard-all-u",
+        "icons/icon-undo.svg",
+        "Discard all",
+        "Discard all unstaged changes",
+        theme::tint(theme::DANGER),
+        hovered,
+        entity,
+        show_tooltips,
+        window,
+        move |_, _, cx| {
             store.update(cx, |s, cx| {
                 s.run_git(GitAction::DiscardUnstaged((*files).clone()), cx)
             });
-        })
-        .child(icon(
-            "icons/icon-undo.svg",
-            px(theme::icon_small()),
-            theme::text_muted(),
-        ));
-    let button = if labeled {
-        button.child(
-            div()
-                .text_size(px(theme::font_meta()))
-                .text_color(theme::text_dim())
-                .child(label),
-        )
-    } else {
-        button
-    };
-    crate::ui::with_tooltip(button, show_tooltips, hint).into_any_element()
+        },
+    )
 }
 
 /// A whole-list staging verb as an icon button — the compact form both
 /// section headers use, with the verb in the tooltip and the a11y name. The
 /// stage footer keeps the primary button.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verb carries its icon, label, action, hover state, owner and window"
+)]
 fn staging_icon(
     id: &'static str,
     icon_path: &'static str,
@@ -8203,37 +9096,24 @@ fn staging_icon(
     action: GitAction,
     store: Entity<Store>,
     show_tooltips: bool,
-    labeled: bool,
+    hovered: bool,
+    entity: Entity<ChangesView>,
+    window: &Window,
 ) -> gpui::AnyElement {
-    let selector = id.to_string();
-    let button = div()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector.clone())
-        .a11y_button(label)
-        .cursor_pointer()
-        .rounded_md()
-        .p_1()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .hover(|s| s.bg(theme::raised()))
-        .on_click(move |_, _, cx| {
+    header_verb_button(
+        id,
+        icon_path,
+        label,
+        label,
+        theme::raised().into(),
+        hovered,
+        entity,
+        show_tooltips,
+        window,
+        move |_, _, cx| {
             store.update(cx, |s, cx| s.run_git(action.clone(), cx));
-        })
-        .child(icon(
-            icon_path,
-            px(theme::icon_small()),
-            theme::text_muted(),
-        ))
-        .when(labeled, |d| {
-            d.child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child(label),
-            )
-        });
-    crate::ui::with_tooltip(button, show_tooltips, label).into_any_element()
+        },
+    )
 }
 
 /// The no-staged-files footer: the commit box only exists when a commit can

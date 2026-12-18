@@ -11,6 +11,7 @@
 use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::diff_controls;
+use crate::ui::diff_features;
 use crate::ui::file_tree;
 use crate::ui::markdown as md;
 use crate::ui::pull_request::{
@@ -24,7 +25,7 @@ use gpui::{
     SharedString, Window, div, px,
 };
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use std::cell::Cell;
 use std::rc::Rc;
 use warp_station_core::azure::{
@@ -47,6 +48,8 @@ pub enum AzureTab {
     Files,
     Commits,
 }
+
+type GateNeighbors = (Option<(usize, String)>, Option<(usize, String)>);
 
 impl AzureTab {
     pub const ALL: [AzureTab; 3] = [AzureTab::Overview, AzureTab::Files, AzureTab::Commits];
@@ -74,7 +77,20 @@ pub struct AzurePullView {
     file_ix: usize,
     diff_view: DiffViewMode,
     diff_wrap: bool,
+    /// The selected diff fills the active tab: the files rail hides while the
+    /// same diff state stays alive.
+    diff_expanded: bool,
+    /// The diff header's expand/restore focus, retained across the layout swap.
+    diff_expand_focus: FocusHandle,
+    /// The detail tab last observed: leaving the tab collapses a focused diff.
+    last_detail_tab: Option<crate::store::WorkspaceTab>,
     diff_scroll: DiffScrollHandles,
+    /// The scroll gate for the Files diff body and the focus that lets
+    /// `n`/`p` walk the same order the bar names.
+    diff_gate: std::cell::RefCell<diff_controls::DiffGate>,
+    diff_focus: FocusHandle,
+    /// The Files diff head's find session.
+    diff_find: diff_features::DiffFind,
     review_menu: bool,
     primary_menu: bool,
     /// The two triggers' window bounds, from prepaint: each menu hangs off the
@@ -115,20 +131,39 @@ impl AzurePullView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this, store, cx| {
+            let tab = store.read(cx).active_detail_tab();
+            if this.last_detail_tab != Some(tab) {
+                this.last_detail_tab = Some(tab);
+                this.diff_expanded = false;
+            }
+            cx.notify();
+        })
+        .detach();
         let comment = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        let diff_find_field = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff"));
+        cx.observe(&diff_find_field, |_, _, cx| cx.notify())
+            .detach();
+        let diff_find = diff_features::DiffFind::new(diff_find_field);
         // the composer's button follows what is typed in it
         cx.observe(&comment, |_, _, cx| cx.notify()).detach();
         let tree_view = store.read(cx).tree_view();
         let diff_view = store.read(cx).diff_view();
         let diff_wrap = store.read(cx).diff_wrap();
+        let last_detail_tab = Some(store.read(cx).active_detail_tab());
         Self {
             store,
             tab: AzureTab::Overview,
             file_ix: 0,
             diff_view,
             diff_wrap,
+            diff_expanded: false,
+            diff_expand_focus: cx.focus_handle(),
+            last_detail_tab,
             diff_scroll: DiffScrollHandles::default(),
+            diff_gate: std::cell::RefCell::new(diff_controls::DiffGate::default()),
+            diff_focus: cx.focus_handle(),
+            diff_find,
             review_menu: false,
             primary_menu: false,
             primary_trigger: Rc::new(Cell::new(None)),
@@ -150,7 +185,28 @@ impl AzurePullView {
 
     /// Escape: the head's menus first. The workbench closes the pull request.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.diff_expanded {
+            self.diff_expanded = false;
+            cx.notify();
+            return true;
+        }
         self.close_menus(cx)
+    }
+
+    fn open_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find.close(window, cx);
+        window.focus(&self.diff_focus, cx);
+        cx.notify();
+    }
+
+    fn step_diff_find(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.diff_find.step(delta);
+        cx.notify();
     }
 
     /// An outside press closes the head's menus; nothing else on the page.
@@ -310,6 +366,128 @@ impl AzurePullView {
         }
     }
 
+    /// The Files rail's visible file indices in draw order, with the full
+    /// list as the fallback when the selected file is inside a folded folder.
+    fn files_gate_order(&self) -> Vec<usize> {
+        if !self.tree_view {
+            return (0..self.file_paths.len()).collect();
+        }
+        let rows = self.files_rows();
+        let mut order: Vec<usize> = rows.iter().filter_map(|row| row.file_index()).collect();
+        if !order.contains(&self.file_ix) {
+            order = (0..self.file_paths.len()).collect();
+        }
+        order
+    }
+
+    /// The previous and next file in rail order, as `(index, path)` pairs.
+    fn gate_neighbors(&self) -> GateNeighbors {
+        let order = self.files_gate_order();
+        let Some(current_pos) = order.iter().position(|index| *index == self.file_ix) else {
+            return (None, None);
+        };
+        let target = |pos: usize| {
+            order.get(pos).and_then(|index| {
+                self.file_paths
+                    .get(*index)
+                    .map(|path| (*index, path.clone()))
+            })
+        };
+        (
+            current_pos.checked_sub(1).and_then(target),
+            target(current_pos + 1),
+        )
+    }
+
+    /// Puts the diff body's scroll handles back at the top left.
+    fn reset_gate_scroll(&mut self) {
+        for handle in [
+            &self.diff_scroll.unified,
+            &self.diff_scroll.left,
+            &self.diff_scroll.right,
+            &self.diff_scroll.vertical,
+        ] {
+            handle.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        let _ = self.diff_scroll.scroll_wrapped_to(0);
+    }
+
+    /// One wheel event over the Files diff body: fill or turn over.
+    fn gate_scroll(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = diff_controls::scroll_delta_y(event, window);
+        let (prev, next) = self.gate_neighbors();
+        let step = self.diff_gate.borrow_mut().on_scroll(
+            &self.diff_scroll,
+            self.diff_wrap,
+            delta,
+            prev.is_some(),
+            next.is_some(),
+        );
+        match step {
+            diff_controls::GateStep::Idle => {}
+            diff_controls::GateStep::Arming => {
+                let generation = self.diff_gate.borrow().arm_generation();
+                diff_controls::arm_gate_rest(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire_arm(generation)
+                });
+            }
+            diff_controls::GateStep::Filling(..) => {
+                let generation = self.diff_gate.borrow().generation();
+                diff_controls::arm_gate_pause(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire(generation)
+                });
+                cx.notify();
+            }
+            diff_controls::GateStep::Completed(direction) => {
+                self.gate_complete(direction, cx);
+            }
+        }
+    }
+
+    /// Selects the neighbour the gate names, keeps its rail row in view, and
+    /// starts the new diff at its top left.
+    fn gate_complete(
+        &mut self,
+        direction: diff_controls::GateDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (prev, next) = self.gate_neighbors();
+        let target = match direction {
+            diff_controls::GateDirection::Next => next,
+            diff_controls::GateDirection::Prev => prev,
+        };
+        let Some((index, _path)) = target else {
+            self.diff_gate.borrow_mut().reset();
+            cx.notify();
+            return false;
+        };
+        self.select_azure_file(index, cx);
+        self.files_cursor = Some(file_tree::Cursor::File(index));
+        let rows = self.files_rows();
+        if let Some(row_ix) = rows.iter().position(|row| row.file_index() == Some(index)) {
+            self.files_scroll.scroll_to_item(row_ix);
+        }
+        self.reset_gate_scroll();
+        self.diff_gate.borrow_mut().reset();
+        cx.notify();
+        true
+    }
+
+    /// `n`/`p` on the focused Files diff body.
+    fn gate_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let direction = match key {
+            "n" => diff_controls::GateDirection::Next,
+            "p" => diff_controls::GateDirection::Prev,
+            _ => return false,
+        };
+        self.gate_complete(direction, cx)
+    }
+
     fn reset_for(
         &mut self,
         folder: &str,
@@ -326,6 +504,8 @@ impl AzurePullView {
         }
         self.showing = Some((folder.to_string(), number));
         self.tab = AzureTab::Overview;
+        self.diff_expanded = false;
+        self.diff_find.close(window, cx);
         self.file_ix = 0;
         self.files_folded.clear();
         self.files_cursor = None;
@@ -405,7 +585,22 @@ impl Render for AzurePullView {
             .child(self.head(&open, pull, policies, acting, &repo_name, &this))
             .child(status_strip(pull, threads, &open))
             .child(self.tab_strip(pull, &open, &this))
-            .child(body);
+            .child(body)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.diff_find.is_focused(window, cx) {
+                    this.close_diff_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.diff_expanded {
+                    this.diff_expanded = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
         pane.children(
             self.primary_menu.then(|| {
                 self.primary_menu_card(pull, policies, acting, open.armed_complete, &this)
@@ -766,6 +961,7 @@ impl AzurePullView {
                     .on_click(move |_, _, cx| {
                         this.update(cx, |view, cx| {
                             view.tab = tab;
+                            view.diff_expanded = false;
                             view.primary_menu = false;
                             view.review_menu = false;
                             cx.notify();
@@ -1135,6 +1331,7 @@ impl AzurePullView {
         let files = open.files.clone().unwrap_or_default();
         self.file_paths = files.iter().map(|file| file.path.clone()).collect();
         if files.is_empty() {
+            self.diff_gate.borrow_mut().reset();
             return diff_controls::state(if open.files.is_none() {
                 "Reading the changed files…"
             } else {
@@ -1145,7 +1342,9 @@ impl AzurePullView {
         let file = &files[ix];
 
         let focused = self.files_focus.is_focused(window);
-        self.pane_nav.register(&self.files_focus);
+        if !self.diff_expanded {
+            self.pane_nav.register(&self.files_focus);
+        }
         let mut rail = div()
             .flex()
             .flex_col()
@@ -1260,14 +1459,48 @@ impl AzurePullView {
             .unwrap_or_default();
         let has_patch = patch.contains("\n@@");
         let split = self.diff_view == DiffViewMode::Split;
+        let find_key = format!("azure-pull|{}", file.path);
+        let find_render = self.diff_find.prepare(
+            cx,
+            diff_features::FindInput {
+                key: &find_key,
+                patch: (!patch.is_empty()).then_some(patch.as_str()),
+                split,
+                wrap: self.diff_wrap,
+                handles: &self.diff_scroll,
+            },
+        );
+        let counts = diff_features::DiffCounts::from_document(find_render.document.as_deref());
+        let mut wrapper = div()
+            .id("azure-pull-diff-scroll")
+            .debug_selector(|| "azure-pull-diff-scroll".into())
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .track_focus(&self.diff_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.diff_focus, cx);
+                }),
+            );
         let body = if has_patch {
-            div()
-                .id("azure-pull-diff-scroll")
-                .debug_selector(|| "azure-pull-diff-scroll".into())
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
+            let content_key = format!("azure-pull|{}", file.path);
+            self.diff_gate
+                .borrow_mut()
+                .sync(&self.diff_scroll, self.diff_wrap, &content_key);
+            let (gate_prev, gate_next) = self.gate_neighbors();
+            let gate = diff_controls::gate_overlay(
+                &mut self.diff_gate.borrow_mut(),
+                gate_prev.as_ref().map(|(_, path)| path.as_str()),
+                gate_next.as_ref().map(|(_, path)| path.as_str()),
+            );
+            wrapper = wrapper
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                    this.gate_scroll(event, window, cx);
+                }))
                 .child(diff_controls::attach_filling(
                     gpui::ElementId::Name("azure-pull-diff-menu".into()),
                     render_diff_with_scroll(
@@ -1276,7 +1509,8 @@ impl AzurePullView {
                         warpui_kit_diff::DiffOptions {
                             mode: diff_controls::kit_mode(self.diff_view),
                             wrap: self.diff_wrap,
-                            search: None,
+                            search: (!find_render.query.is_empty())
+                                .then(|| find_render.query.clone().into()),
                         },
                         &self.diff_scroll,
                         theme::font_mono_meta(),
@@ -1285,17 +1519,22 @@ impl AzurePullView {
                     ),
                     warpui_kit_core::text_menu::focus(cx),
                 ))
-                .into_any_element()
+                .children(gate);
+            wrapper.into_any_element()
         } else {
-            diff_controls::state(match loaded {
-                None => "Reading the file…",
-                Some((_, None)) => "Could not read the file.",
-                Some((_, Some(_))) => "No textual changes",
-            })
+            self.diff_gate.borrow_mut().reset();
+            wrapper
+                .child(diff_controls::state(match loaded {
+                    None => "Reading the file…",
+                    Some((_, None)) => "Could not read the file.",
+                    Some((_, Some(_))) => "No textual changes",
+                }))
+                .into_any_element()
         };
 
         let this_wrap = this.clone();
         let this_view = this.clone();
+        let this_expand = this.clone();
         let store = self.store.clone();
         let controls = diff_controls::wrap_toggle(
             "azure-pull",
@@ -1321,6 +1560,144 @@ impl AzurePullView {
             },
             show_tooltips,
         );
+        let expand_toggle = diff_controls::expand_toggle(
+            "azure-pull",
+            self.diff_expanded,
+            self.diff_expand_focus.clone(),
+            move |next, cx| {
+                this_expand.update(cx, |this, cx| {
+                    this.diff_expanded = next;
+                    cx.notify();
+                });
+            },
+            show_tooltips,
+        );
+        let tree_toggle = diff_features::tree_toggle(
+            self.tree_view,
+            self.store.clone(),
+            {
+                let this = this.clone();
+                move |next, cx| {
+                    this.update(cx, |view, cx| {
+                        view.tree_view = next;
+                        cx.notify();
+                    });
+                }
+            },
+            show_tooltips,
+        );
+        let copy_path = diff_features::copy_path_button(&file.path, self.store.clone());
+        let open_editor = self
+            .store
+            .read(cx)
+            .selected_repo
+            .as_deref()
+            .and_then(|folder| diff_features::editor_target(folder, &file.path))
+            .map(|file| diff_features::open_editor_button(file, self.store.clone(), show_tooltips));
+        let find_button = {
+            let this = this.clone();
+            diff_features::find_button(
+                move |_, window, cx| {
+                    this.update(cx, |view, cx| view.open_diff_find(window, cx));
+                },
+                show_tooltips,
+            )
+        };
+        let find_bar = self.diff_find.is_open().then(|| {
+            let close_view = this.clone();
+            let step_view = this.clone();
+            let enter_view = this.clone();
+            diff_features::find_band(
+                diff_features::FindBand {
+                    find: &self.diff_find,
+                    render: &find_render,
+                    window,
+                    cx,
+                    show_tooltips,
+                },
+                diff_features::FindCallbacks {
+                    on_clear: Box::new(move |_, window, cx| {
+                        close_view.update(cx, |view, cx| view.close_diff_find(window, cx));
+                    }),
+                    on_step: Box::new(move |delta, _, _, cx| {
+                        step_view.update(cx, |view, cx| view.step_diff_find(delta, cx));
+                    }),
+                    on_enter: Box::new(move |back, _, cx| {
+                        enter_view.update(cx, |view, cx| {
+                            view.step_diff_find(if back { -1 } else { 1 }, cx);
+                        });
+                    }),
+                },
+            )
+        });
+        let diff_column = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::well())
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && this.diff_focus.is_focused(window)
+                    && this.gate_key(event.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(44.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .bg(theme::panel())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .debug_selector({
+                        let path = file.path.clone();
+                        move || format!("azure-pull-diff-{path}")
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text())
+                            .child(file.path.clone()),
+                    )
+                    .child(diff_features::counts_element(counts))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(copy_path)
+                            .children(open_editor)
+                            .child(find_button)
+                            .child(tree_toggle)
+                            .child(controls)
+                            .child(view_toggle)
+                            .child(expand_toggle),
+                    ),
+            )
+            .children(find_bar)
+            .child(body)
+            .children(
+                (has_patch && !self.diff_wrap)
+                    .then(|| diff_controls::scrollbars("azure-pull", &self.diff_scroll)),
+            );
+        if self.diff_expanded {
+            return diff_column.into_any_element();
+        }
         let layout = if narrow {
             div().flex_1().min_h_0().min_w_0().flex().flex_col()
         } else {
@@ -1330,59 +1707,7 @@ impl AzurePullView {
                 div().flex_1().min_h_0().min_w_0().flex().flex_row(),
             )
         };
-        layout
-            .child(rail)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(theme::well())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(44.))
-                            .px_4()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .bg(theme::panel())
-                            .border_b_1()
-                            .border_color(theme::hairline())
-                            .debug_selector({
-                                let path = file.path.clone();
-                                move || format!("azure-pull-diff-{path}")
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family(theme::code_font())
-                                    .text_size(px(theme::font_mono_meta()))
-                                    .text_color(theme::text())
-                                    .child(file.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(controls)
-                                    .child(view_toggle),
-                            ),
-                    )
-                    .child(body)
-                    .children((has_patch && !self.diff_wrap).then(|| {
-                        diff_controls::scrollbars("azure-pull", &self.diff_scroll, split)
-                    })),
-            )
-            .into_any_element()
+        layout.child(rail).child(diff_column).into_any_element()
     }
 
     // ---- Commits ----------------------------------------------------------

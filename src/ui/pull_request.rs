@@ -12,6 +12,7 @@
 use crate::store::{OpenPull, Pane, PullPatchFiles, Store};
 use crate::theme;
 use crate::ui::diff_controls;
+use crate::ui::diff_features;
 use crate::ui::file_tree;
 use crate::ui::markdown as md;
 use crate::ui::{A11y, icon, resize, status_spinner};
@@ -21,7 +22,7 @@ use gpui::{
     SharedString, Window, div, px,
 };
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -81,6 +82,16 @@ impl PullTab {
     }
 }
 
+/// Which diff body of the pull request the scroll gate belongs to: the Files
+/// tab's changed files or the Commits tab's selected-commit files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffHost {
+    Files,
+    Commits,
+}
+
+type GateNeighbors = (Option<(usize, String)>, Option<(usize, String)>);
+
 pub struct PullRequestView {
     store: Entity<Store>,
     tab: PullTab,
@@ -93,8 +104,21 @@ pub struct PullRequestView {
     checks_open: bool,
     diff_view: DiffViewMode,
     diff_wrap: bool,
+    /// The selected diff fills the active tab: sibling rails/lists and the
+    /// commit head hide while the same diff state stays alive.
+    diff_expanded: bool,
+    /// The diff header's expand/restore focus, retained across the layout swap.
+    diff_expand_focus: FocusHandle,
+    /// The detail tab last observed: leaving the tab collapses a focused diff.
+    last_detail_tab: Option<crate::store::WorkspaceTab>,
     diff_scroll: DiffScrollHandles,
     commit_scroll: DiffScrollHandles,
+    /// The scroll gate for the Files and Commits diff bodies, and the focus
+    /// that lets `n`/`p` walk the same order the bar names.
+    diff_gate: std::cell::RefCell<diff_controls::DiffGate>,
+    diff_focus: FocusHandle,
+    /// The Files/Commits diff head's find session.
+    diff_find: diff_features::DiffFind,
     /// The head's two menus.
     primary_menu: bool,
     /// The two triggers' window bounds, written from prepaint: the menu hangs
@@ -129,6 +153,8 @@ pub struct PullRequestView {
     files_folded: std::collections::HashSet<String>,
     files_cursor: Option<file_tree::Cursor>,
     file_paths: Vec<String>,
+    /// The selected commit's file paths in rail order, for the gate.
+    commit_file_paths: Vec<String>,
     /// The last rendered commit-rail length, for the cursor steps.
     commit_count: usize,
     /// The selected commit's file count, for its rail's cursor steps.
@@ -156,14 +182,27 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this, store, cx| {
+            let tab = store.read(cx).active_detail_tab();
+            if this.last_detail_tab != Some(tab) {
+                this.last_detail_tab = Some(tab);
+                this.diff_expanded = false;
+            }
+            cx.notify();
+        })
+        .detach();
         let comment = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        let diff_find_field = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff"));
+        cx.observe(&diff_find_field, |_, _, cx| cx.notify())
+            .detach();
+        let diff_find = diff_features::DiffFind::new(diff_find_field);
         // the composer's button follows what is typed in it, and the field is
         // not the view's own state
         cx.observe(&comment, |_, _, cx| cx.notify()).detach();
         let tree_view = store.read(cx).tree_view();
         let diff_view = store.read(cx).diff_view();
         let diff_wrap = store.read(cx).diff_wrap();
+        let last_detail_tab = Some(store.read(cx).active_detail_tab());
         Self {
             store,
             tab: PullTab::Overview,
@@ -173,8 +212,14 @@ impl PullRequestView {
             checks_open: false,
             diff_view,
             diff_wrap,
+            diff_expanded: false,
+            diff_expand_focus: cx.focus_handle(),
+            last_detail_tab,
             diff_scroll: DiffScrollHandles::default(),
             commit_scroll: DiffScrollHandles::default(),
+            diff_gate: std::cell::RefCell::new(diff_controls::DiffGate::default()),
+            diff_focus: cx.focus_handle(),
+            diff_find,
             primary_menu: false,
             primary_trigger: Rc::new(Cell::new(None)),
             review_trigger: Rc::new(Cell::new(None)),
@@ -189,6 +234,7 @@ impl PullRequestView {
             files_folded: std::collections::HashSet::new(),
             files_cursor: None,
             file_paths: Vec::new(),
+            commit_file_paths: Vec::new(),
             commits_focus: cx.focus_handle(),
             commits_scroll: ScrollHandle::default(),
             commit_files_focus: cx.focus_handle(),
@@ -204,7 +250,28 @@ impl PullRequestView {
 
     /// Escape: the head's menus first. Back (below 900 px) is the page's.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.diff_expanded {
+            self.diff_expanded = false;
+            cx.notify();
+            return true;
+        }
         self.close_menus(cx)
+    }
+
+    fn open_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_find.close(window, cx);
+        window.focus(&self.diff_focus, cx);
+        cx.notify();
+    }
+
+    fn step_diff_find(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.diff_find.step(delta);
+        cx.notify();
     }
 
     /// An outside press closes the head's menus; nothing else on the page.
@@ -220,6 +287,7 @@ impl PullRequestView {
 
     fn select_tab(&mut self, tab: PullTab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.diff_expanded = false;
         self.primary_menu = false;
         self.review_menu = false;
         cx.notify();
@@ -442,13 +510,21 @@ impl PullRequestView {
 
     /// A new pull request starts on Overview, with its own composer and no
     /// menu left over from the one before it.
-    fn reset_for(&mut self, folder: &str, number: u64) {
+    fn reset_for(
+        &mut self,
+        folder: &str,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = (folder.to_string(), number);
         if self.showing.as_ref() == Some(&key) {
             return;
         }
         self.showing = Some(key);
         self.tab = PullTab::Overview;
+        self.diff_expanded = false;
+        self.diff_find.close(window, cx);
         self.file_ix = 0;
         self.files_folded.clear();
         self.files_cursor = None;
@@ -501,7 +577,7 @@ impl Render for PullRequestView {
             return div().into_any_element();
         };
         let number = open.item.number;
-        self.reset_for(&open.folder, number);
+        self.reset_for(&open.folder, number, window, cx);
         // a comment that landed empties the composer it was written in
         if self
             .store
@@ -571,7 +647,22 @@ impl Render for PullRequestView {
             .child(self.head(&open, pull, repo_name, acting, merging, merge_armed, &this))
             .child(status_strip(pull, &open))
             .child(self.tab_strip(pull, &this))
-            .child(body);
+            .child(body)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.diff_find.is_focused(window, cx) {
+                    this.close_diff_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.diff_expanded {
+                    this.diff_expanded = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
         pane.children(
             self.primary_menu
                 .then(|| self.primary_menu_card(pull, &this)),
@@ -1250,6 +1341,165 @@ impl PullRequestView {
         rows.iter().position(|row| &row.cursor() == cursor)
     }
 
+    /// The Files rail's visible file indices in draw order, with the full
+    /// list as the fallback when the selected file is inside a folded folder.
+    fn files_gate_order(&self) -> Vec<usize> {
+        if !self.tree_view {
+            return (0..self.file_paths.len()).collect();
+        }
+        let rows = self.files_rows();
+        let mut order: Vec<usize> = rows.iter().filter_map(|row| row.file_index()).collect();
+        if !order.contains(&self.file_ix) {
+            order = (0..self.file_paths.len()).collect();
+        }
+        order
+    }
+
+    /// The previous and next file of the gate's host tab, as `(index, path)`
+    /// pairs in the order the rail draws them.
+    fn gate_neighbors(&self, host: DiffHost) -> GateNeighbors {
+        let (order, current_pos) = match host {
+            DiffHost::Files => {
+                let order = self.files_gate_order();
+                let current = order.iter().position(|index| *index == self.file_ix);
+                (order, current)
+            }
+            DiffHost::Commits => {
+                let order: Vec<usize> = (0..self.commit_file_paths.len()).collect();
+                let current = (self.commit_file_ix < order.len()).then_some(self.commit_file_ix);
+                (order, current)
+            }
+        };
+        let Some(current_pos) = current_pos else {
+            return (None, None);
+        };
+        let paths = match host {
+            DiffHost::Files => &self.file_paths,
+            DiffHost::Commits => &self.commit_file_paths,
+        };
+        let target = |pos: usize| {
+            order
+                .get(pos)
+                .and_then(|index| paths.get(*index).map(|path| (*index, path.clone())))
+        };
+        (
+            current_pos.checked_sub(1).and_then(target),
+            target(current_pos + 1),
+        )
+    }
+
+    /// Puts one diff body's scroll handles back at the top left.
+    fn reset_gate_scroll(&mut self, host: DiffHost) {
+        let handles = match host {
+            DiffHost::Files => &self.diff_scroll,
+            DiffHost::Commits => &self.commit_scroll,
+        };
+        for handle in [
+            &handles.unified,
+            &handles.left,
+            &handles.right,
+            &handles.vertical,
+        ] {
+            handle.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        let _ = handles.scroll_wrapped_to(0);
+    }
+
+    /// One wheel event over a pull request diff body: fill or turn over.
+    fn gate_scroll(
+        &mut self,
+        host: DiffHost,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = diff_controls::scroll_delta_y(event, window);
+        let (prev, next) = self.gate_neighbors(host);
+        let handles = match host {
+            DiffHost::Files => &self.diff_scroll,
+            DiffHost::Commits => &self.commit_scroll,
+        };
+        let step = self.diff_gate.borrow_mut().on_scroll(
+            handles,
+            self.diff_wrap,
+            delta,
+            prev.is_some(),
+            next.is_some(),
+        );
+        match step {
+            diff_controls::GateStep::Idle => {}
+            diff_controls::GateStep::Arming => {
+                let generation = self.diff_gate.borrow().arm_generation();
+                diff_controls::arm_gate_rest(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire_arm(generation)
+                });
+            }
+            diff_controls::GateStep::Filling(..) => {
+                let generation = self.diff_gate.borrow().generation();
+                diff_controls::arm_gate_pause(cx, move |this: &mut Self| {
+                    this.diff_gate.borrow_mut().expire(generation)
+                });
+                cx.notify();
+            }
+            diff_controls::GateStep::Completed(direction) => {
+                self.gate_complete(host, direction, cx);
+            }
+        }
+    }
+
+    /// Selects the neighbour the gate names, keeps its rail row in view, and
+    /// starts the new diff at its top left.
+    fn gate_complete(
+        &mut self,
+        host: DiffHost,
+        direction: diff_controls::GateDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (prev, next) = self.gate_neighbors(host);
+        let target = match direction {
+            diff_controls::GateDirection::Next => next,
+            diff_controls::GateDirection::Prev => prev,
+        };
+        let Some((index, _path)) = target else {
+            self.diff_gate.borrow_mut().reset();
+            cx.notify();
+            return false;
+        };
+        match host {
+            DiffHost::Files => {
+                self.file_ix = index;
+                self.files_cursor = Some(file_tree::Cursor::File(index));
+                let rows = self.files_rows();
+                if let Some(row_ix) = rows.iter().position(|row| row.file_index() == Some(index)) {
+                    self.files_scroll.scroll_to_item(row_ix);
+                }
+            }
+            DiffHost::Commits => {
+                self.commit_file_ix = index;
+                self.commit_files_scroll.scroll_to_item(index);
+            }
+        }
+        self.reset_gate_scroll(host);
+        self.diff_gate.borrow_mut().reset();
+        cx.notify();
+        true
+    }
+
+    /// `n`/`p` on the focused pull request diff body.
+    fn gate_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let direction = match key {
+            "n" => diff_controls::GateDirection::Next,
+            "p" => diff_controls::GateDirection::Prev,
+            _ => return false,
+        };
+        let host = match self.tab {
+            PullTab::Files => DiffHost::Files,
+            PullTab::Commits => DiffHost::Commits,
+            PullTab::Overview => return false,
+        };
+        self.gate_complete(host, direction, cx)
+    }
+
     fn files_tab(
         &mut self,
         pull: Option<&GitHubPull>,
@@ -1281,7 +1531,9 @@ impl PullRequestView {
         let file = files[ix];
 
         let focused = self.files_focus.is_focused(window);
-        self.pane_nav.register(&self.files_focus);
+        if !self.diff_expanded {
+            self.pane_nav.register(&self.files_focus);
+        }
         let rail_width = self.store.read(cx).pane_width(Pane::FilesRail);
         let mut rail = div()
             .flex()
@@ -1398,13 +1650,49 @@ impl PullRequestView {
         let patch = file.patch.as_str();
         let has_patch = patch.contains("\n@@");
         let split = self.diff_view == DiffViewMode::Split;
+        let find_key = format!("pull|{}", file.path);
+        let find_render = self.diff_find.prepare(
+            cx,
+            diff_features::FindInput {
+                key: &find_key,
+                patch: (!patch.is_empty()).then_some(patch),
+                split,
+                wrap: self.diff_wrap,
+                handles: &self.diff_scroll,
+            },
+        );
+        let counts = diff_features::DiffCounts::from_document(find_render.document.as_deref());
+        let mut wrapper = div()
+            .id("pull-diff-scroll")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .track_focus(&self.diff_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.diff_focus, cx);
+                }),
+            );
         let body = if has_patch {
-            div()
-                .id("pull-diff-scroll")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
+            let content_key = format!("pull|{}", file.path);
+            self.diff_gate
+                .borrow_mut()
+                .sync(&self.diff_scroll, self.diff_wrap, &content_key);
+            let (gate_prev, gate_next) = self.gate_neighbors(DiffHost::Files);
+            let gate = diff_controls::gate_overlay(
+                &mut self.diff_gate.borrow_mut(),
+                gate_prev.as_ref().map(|(_, path)| path.as_str()),
+                gate_next.as_ref().map(|(_, path)| path.as_str()),
+            );
+            wrapper = wrapper
+                .on_scroll(
+                    cx.listener(move |this, event: &gpui::ScrollEvent, window, cx| {
+                        this.gate_scroll(DiffHost::Files, event, window, cx);
+                    }),
+                )
                 .child(diff_controls::attach_filling(
                     gpui::ElementId::Name("pull-diff-menu".into()),
                     render_diff_with_scroll(
@@ -1413,7 +1701,8 @@ impl PullRequestView {
                         warpui_kit_diff::DiffOptions {
                             mode: diff_controls::kit_mode(self.diff_view),
                             wrap: self.diff_wrap,
-                            search: None,
+                            search: (!find_render.query.is_empty())
+                                .then(|| find_render.query.clone().into()),
                         },
                         &self.diff_scroll,
                         theme::font_mono_meta(),
@@ -1422,17 +1711,22 @@ impl PullRequestView {
                     ),
                     warpui_kit_core::text_menu::focus(cx),
                 ))
-                .into_any_element()
+                .children(gate);
+            wrapper.into_any_element()
         } else {
-            diff_controls::state(if patch.is_empty() {
-                "Loading the patch…"
-            } else {
-                "No textual changes"
-            })
+            self.diff_gate.borrow_mut().reset();
+            wrapper
+                .child(diff_controls::state(if patch.is_empty() {
+                    "Loading the patch…"
+                } else {
+                    "No textual changes"
+                }))
+                .into_any_element()
         };
 
         let this_wrap = this.clone();
         let this_view = this.clone();
+        let this_expand = this.clone();
         let store = self.store.clone();
         let controls = diff_controls::wrap_toggle(
             "pull",
@@ -1458,6 +1752,76 @@ impl PullRequestView {
             },
             show_tooltips,
         );
+        let expand_toggle = diff_controls::expand_toggle(
+            "pull",
+            self.diff_expanded,
+            self.diff_expand_focus.clone(),
+            move |next, cx| {
+                this_expand.update(cx, |this, cx| {
+                    this.diff_expanded = next;
+                    cx.notify();
+                });
+            },
+            show_tooltips,
+        );
+        let tree_toggle = diff_features::tree_toggle(
+            self.tree_view,
+            self.store.clone(),
+            {
+                let this = this.clone();
+                move |next, cx| {
+                    this.update(cx, |view, cx| {
+                        view.tree_view = next;
+                        cx.notify();
+                    });
+                }
+            },
+            show_tooltips,
+        );
+        let copy_path = diff_features::copy_path_button(&file.path, self.store.clone());
+        let open_editor = self
+            .store
+            .read(cx)
+            .selected_repo
+            .as_deref()
+            .and_then(|folder| diff_features::editor_target(folder, &file.path))
+            .map(|file| diff_features::open_editor_button(file, self.store.clone(), show_tooltips));
+        let find_button = {
+            let this = this.clone();
+            diff_features::find_button(
+                move |_, window, cx| {
+                    this.update(cx, |view, cx| view.open_diff_find(window, cx));
+                },
+                show_tooltips,
+            )
+        };
+        let find_bar = self.diff_find.is_open().then(|| {
+            let close_view = this.clone();
+            let step_view = this.clone();
+            let enter_view = this.clone();
+            diff_features::find_band(
+                diff_features::FindBand {
+                    find: &self.diff_find,
+                    render: &find_render,
+                    window,
+                    cx,
+                    show_tooltips,
+                },
+                diff_features::FindCallbacks {
+                    on_clear: Box::new(move |_, window, cx| {
+                        close_view.update(cx, |view, cx| view.close_diff_find(window, cx));
+                    }),
+                    on_step: Box::new(move |delta, _, _, cx| {
+                        step_view.update(cx, |view, cx| view.step_diff_find(delta, cx));
+                    }),
+                    on_enter: Box::new(move |back, _, cx| {
+                        enter_view.update(cx, |view, cx| {
+                            view.step_diff_find(if back { -1 } else { 1 }, cx);
+                        });
+                    }),
+                },
+            )
+        });
 
         let diff_column = div()
             .flex_1()
@@ -1466,6 +1830,14 @@ impl PullRequestView {
             .flex()
             .flex_col()
             .bg(theme::well())
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && this.diff_focus.is_focused(window)
+                    && this.gate_key(event.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .flex_shrink_0()
@@ -1494,20 +1866,30 @@ impl PullRequestView {
                             .text_color(theme::text())
                             .child(file.path.clone()),
                     )
+                    .child(diff_features::counts_element(counts))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(copy_path)
+                            .children(open_editor)
+                            .child(find_button)
+                            .child(tree_toggle)
                             .child(controls)
-                            .child(view_toggle),
+                            .child(view_toggle)
+                            .child(expand_toggle),
                     ),
             )
+            .children(find_bar)
             .child(body)
             .children(
                 (has_patch && !self.diff_wrap)
-                    .then(|| diff_controls::scrollbars("pull", &self.diff_scroll, split)),
+                    .then(|| diff_controls::scrollbars("pull", &self.diff_scroll)),
             );
+        if self.diff_expanded {
+            return diff_column.into_any_element();
+        }
         let layout = if narrow {
             div().flex_1().min_h_0().min_w_0().flex().flex_col()
         } else {
@@ -1548,7 +1930,9 @@ impl PullRequestView {
         let commit = &pull.commits[ix];
 
         let focused = self.commits_focus.is_focused(window);
-        self.pane_nav.register(&self.commits_focus);
+        if !self.diff_expanded {
+            self.pane_nav.register(&self.commits_focus);
+        }
         let list_width = self.store.read(cx).pane_width(Pane::CommitsList);
         let mut list = div()
             .id("pull-commits")
@@ -1690,6 +2074,7 @@ impl PullRequestView {
         let file_list: Vec<&GitHubFilePatch> = files
             .map(|files| files.iter().collect())
             .unwrap_or_default();
+        self.commit_file_paths = file_list.iter().map(|file| file.path.clone()).collect();
         let fi = self.commit_file_ix.min(file_list.len().saturating_sub(1));
         let selected_file = file_list.get(fi).copied();
         let adds: u64 = file_list.iter().map(|f| f.additions).sum();
@@ -1785,6 +2170,7 @@ impl PullRequestView {
         );
 
         if file_list.is_empty() {
+            self.diff_gate.borrow_mut().reset();
             detail = detail.child(diff_controls::state(if files.is_none() {
                 "Loading the commit…"
             } else {
@@ -1808,7 +2194,9 @@ impl PullRequestView {
         // focused rail, so the commit list's cursor and this one never move
         // together
         let files_focused = self.commit_files_focus.is_focused(window);
-        self.pane_nav.register(&self.commit_files_focus);
+        if !self.diff_expanded {
+            self.pane_nav.register(&self.commit_files_focus);
+        }
         self.commit_file_count = file_list.len();
         let files_rail = self.store.read(cx).pane_width(Pane::CommitFiles);
         let mut rail = div()
@@ -1930,13 +2318,59 @@ impl PullRequestView {
         let split = self.diff_view == DiffViewMode::Split;
         let patch = selected_file.map(|f| f.patch.as_str()).unwrap_or_default();
         let has_patch = patch.contains("\n@@");
+        let find_key = format!(
+            "pull-commit|{}|{}",
+            commit.oid,
+            selected_file
+                .map(|file| file.path.as_str())
+                .unwrap_or_default()
+        );
+        let find_render = self.diff_find.prepare(
+            cx,
+            diff_features::FindInput {
+                key: &find_key,
+                patch: (!patch.is_empty()).then_some(patch),
+                split,
+                wrap: self.diff_wrap,
+                handles: &self.commit_scroll,
+            },
+        );
+        let counts = diff_features::DiffCounts::from_document(find_render.document.as_deref());
+        let mut wrapper = div()
+            .id("pull-commit-diff-scroll")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .track_focus(&self.diff_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.diff_focus, cx);
+                }),
+            );
         let body = if has_patch {
-            div()
-                .id("pull-commit-diff-scroll")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
+            let content_key = format!(
+                "pull-commit|{}|{}",
+                commit.oid,
+                selected_file.map(|f| f.path.as_str()).unwrap_or_default()
+            );
+            self.diff_gate
+                .borrow_mut()
+                .sync(&self.commit_scroll, self.diff_wrap, &content_key);
+            let (gate_prev, gate_next) = self.gate_neighbors(DiffHost::Commits);
+            let gate = diff_controls::gate_overlay(
+                &mut self.diff_gate.borrow_mut(),
+                gate_prev.as_ref().map(|(_, path)| path.as_str()),
+                gate_next.as_ref().map(|(_, path)| path.as_str()),
+            );
+            wrapper = wrapper
+                .on_scroll(
+                    cx.listener(move |this, event: &gpui::ScrollEvent, window, cx| {
+                        this.gate_scroll(DiffHost::Commits, event, window, cx);
+                    }),
+                )
                 .child(diff_controls::attach_filling(
                     gpui::ElementId::Name("pull-commit-diff-menu".into()),
                     render_diff_with_scroll(
@@ -1945,7 +2379,8 @@ impl PullRequestView {
                         warpui_kit_diff::DiffOptions {
                             mode: diff_controls::kit_mode(self.diff_view),
                             wrap: self.diff_wrap,
-                            search: None,
+                            search: (!find_render.query.is_empty())
+                                .then(|| find_render.query.clone().into()),
                         },
                         &self.commit_scroll,
                         theme::font_mono_meta(),
@@ -1954,13 +2389,18 @@ impl PullRequestView {
                     ),
                     warpui_kit_core::text_menu::focus(cx),
                 ))
-                .into_any_element()
+                .children(gate);
+            wrapper.into_any_element()
         } else {
-            diff_controls::state("No textual changes")
+            self.diff_gate.borrow_mut().reset();
+            wrapper
+                .child(diff_controls::state("No textual changes"))
+                .into_any_element()
         };
         let path = selected_file.map(|f| f.path.clone()).unwrap_or_default();
         let this_wrap = this.clone();
         let this_view = this.clone();
+        let this_expand = this.clone();
         let store = self.store.clone();
         let controls = diff_controls::wrap_toggle(
             "pull-commit",
@@ -1986,6 +2426,62 @@ impl PullRequestView {
             },
             show_tooltips,
         );
+        let expand_toggle = diff_controls::expand_toggle(
+            "pull-commit",
+            self.diff_expanded,
+            self.diff_expand_focus.clone(),
+            move |next, cx| {
+                this_expand.update(cx, |this, cx| {
+                    this.diff_expanded = next;
+                    cx.notify();
+                });
+            },
+            show_tooltips,
+        );
+        let copy_path = diff_features::copy_path_button(&path, self.store.clone());
+        let open_editor = self
+            .store
+            .read(cx)
+            .selected_repo
+            .as_deref()
+            .and_then(|folder| diff_features::editor_target(folder, &path))
+            .map(|file| diff_features::open_editor_button(file, self.store.clone(), show_tooltips));
+        let find_button = {
+            let this = this.clone();
+            diff_features::find_button(
+                move |_, window, cx| {
+                    this.update(cx, |view, cx| view.open_diff_find(window, cx));
+                },
+                show_tooltips,
+            )
+        };
+        let find_bar = self.diff_find.is_open().then(|| {
+            let close_view = this.clone();
+            let step_view = this.clone();
+            let enter_view = this.clone();
+            diff_features::find_band(
+                diff_features::FindBand {
+                    find: &self.diff_find,
+                    render: &find_render,
+                    window,
+                    cx,
+                    show_tooltips,
+                },
+                diff_features::FindCallbacks {
+                    on_clear: Box::new(move |_, window, cx| {
+                        close_view.update(cx, |view, cx| view.close_diff_find(window, cx));
+                    }),
+                    on_step: Box::new(move |delta, _, _, cx| {
+                        step_view.update(cx, |view, cx| view.step_diff_find(delta, cx));
+                    }),
+                    on_enter: Box::new(move |back, _, cx| {
+                        enter_view.update(cx, |view, cx| {
+                            view.step_diff_find(if back { -1 } else { 1 }, cx);
+                        });
+                    }),
+                },
+            )
+        });
         let diff_column = div()
             .flex_1()
             .min_w_0()
@@ -1993,6 +2489,14 @@ impl PullRequestView {
             .flex()
             .flex_col()
             .bg(theme::well())
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && this.diff_focus.is_focused(window)
+                    && this.gate_key(event.keystroke.key.as_str(), cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .flex_shrink_0()
@@ -2021,20 +2525,30 @@ impl PullRequestView {
                             .text_color(theme::text())
                             .child(path),
                     )
+                    .child(diff_features::counts_element(counts))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(copy_path)
+                            .children(open_editor)
+                            .child(find_button)
                             .child(controls)
-                            .child(view_toggle),
+                            .child(view_toggle)
+                            .child(expand_toggle),
                     ),
             )
+            .children(find_bar)
             .child(body)
             .children(
                 (has_patch && !self.diff_wrap)
-                    .then(|| diff_controls::scrollbars("pull-commit", &self.commit_scroll, split)),
+                    .then(|| diff_controls::scrollbars("pull-commit", &self.commit_scroll)),
             );
+
+        if self.diff_expanded {
+            return diff_column.into_any_element();
+        }
 
         let narrow = self.column_width < STACKED_COLUMN;
         let rail = if narrow {

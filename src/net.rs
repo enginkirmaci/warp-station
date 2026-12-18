@@ -312,6 +312,9 @@ pub enum NetCommand {
         id: String,
         kind: WandKind,
         folder: PathBuf,
+        /// The branch pair a pull-request description reads; absent for the
+        /// other prompt kinds.
+        pull_range: Option<(String, String)>,
         choice: ModelChoice,
         warp_exe: String,
     },
@@ -443,6 +446,9 @@ pub enum TemplateOp {
 pub enum WandKind {
     Commit,
     Readme,
+    /// The New pull request form's Description: a summary of what the source
+    /// branch brings to its base, read from the local compare.
+    PullDescription,
 }
 
 /// Every state-changing git operation the detail pane drives. The label rides
@@ -471,11 +477,13 @@ pub enum GitAction {
     CommitAndPush(String),
     /// `git reset --soft HEAD~1`: the tip goes back into the index.
     UndoCommit,
-    /// `git stash push [-u] [-m <message>]`: park the tracked changes, and
-    /// the untracked files too when `include_untracked` is set.
+    /// `git stash push [-u] [--staged] [-m <message>]`: park every tracked
+    /// change (and untracked with `include_untracked`), or only the staged
+    /// changes when `staged_only` is set.
     StashPush {
         message: String,
         include_untracked: bool,
+        staged_only: bool,
     },
     /// `git stash pop <stash@{n}>`: apply and drop one entry. `hash` is the
     /// stable stash commit id; `reference` is the reflog name the toast shows.
@@ -2468,6 +2476,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 id,
                 kind,
                 folder,
+                pull_range,
                 choice,
                 warp_exe,
             } => {
@@ -2480,7 +2489,8 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     // build the prompt for the kind (blocking reads)
                     let prompt = tokio::task::spawn_blocking({
                         let folder = folder.clone();
-                        move || build_wand_prompt(kind, &folder)
+                        let pull_range = pull_range.clone();
+                        move || build_wand_prompt(kind, &folder, pull_range.as_ref())
                     })
                     .await
                     .unwrap_or_default();
@@ -3022,7 +3032,11 @@ async fn run_tag_prompt(
 }
 
 /// Builds a wand prompt for the kind from local git state.
-fn build_wand_prompt(kind: WandKind, folder: &Path) -> String {
+fn build_wand_prompt(
+    kind: WandKind,
+    folder: &Path,
+    pull_range: Option<&(String, String)>,
+) -> String {
     match kind {
         WandKind::Commit => {
             let (patch, files, subjects) =
@@ -3043,6 +3057,52 @@ fn build_wand_prompt(kind: WandKind, folder: &Path) -> String {
                 .unwrap_or_default();
             let tree = warp_station_core::opencode::file_tree(folder, 200);
             warp_station_core::opencode::readme_prompt(&name, &tree, "")
+        }
+        WandKind::PullDescription => {
+            let (base, head) = pull_range.cloned().unwrap_or_default();
+            let preview = warp_station_core::git::read::compare(folder, &base, &head);
+            let (file_list, commits, diff) = match preview {
+                Some(preview) => {
+                    let file_list = preview
+                        .files
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let commits = preview
+                        .commits
+                        .iter()
+                        .map(|commit| commit.subject.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    // one prompt-sized window of the branch diff: every file's
+                    // patch is already capped at 64 KB, so stop before the
+                    // whole compare becomes the prompt
+                    const PROMPT_DIFF_CAP: usize = 16 * 1024;
+                    let mut diff = String::new();
+                    for file in &preview.files {
+                        if diff.len() >= PROMPT_DIFF_CAP {
+                            break;
+                        }
+                        let patch = preview.patch_for(&file.path).unwrap_or("");
+                        let room = PROMPT_DIFF_CAP - diff.len();
+                        let mut end = room.min(patch.len());
+                        while end > 0 && !patch.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        diff.push_str(&patch[..end]);
+                        if end < patch.len() {
+                            break;
+                        }
+                        diff.push('\n');
+                    }
+                    (file_list, commits, diff)
+                }
+                None => (String::new(), String::new(), String::new()),
+            };
+            warp_station_core::opencode::pull_request_prompt(
+                &base, &head, &commits, &file_list, &diff, "",
+            )
         }
     }
 }
@@ -3327,8 +3387,14 @@ async fn plain_git_action(
         GitAction::StashPush {
             message,
             include_untracked,
+            staged_only,
         } => {
-            let outcome = cli::stash_push(folder, message, *include_untracked).await;
+            let scope = if *staged_only {
+                cli::StashScope::StagedOnly
+            } else {
+                cli::StashScope::All
+            };
+            let outcome = cli::stash_push_scoped(folder, message, scope, *include_untracked).await;
             (outcome.ok, outcome.error, None)
         }
         GitAction::StashPop { hash, .. } => {

@@ -26,6 +26,8 @@ const AZURE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ITEM_LIMIT: usize = 50;
 const BUILD_FETCH_LIMIT: usize = 30;
 const PIPELINE_LIMIT: usize = 10;
+/// A hard cap on Graph users pages, beside the repeated-token guard.
+const USERS_PAGE_LIMIT: usize = 100;
 
 const WORK_ITEM_QUERY: &str = "SELECT [System.Id] FROM WorkItems \
 WHERE [System.TeamProject] = @project \
@@ -424,10 +426,11 @@ fn graph_base(remote: &AzureRemote) -> String {
     }
 }
 
-/// The people who may be added as reviewers. Service identities and groups
-/// are not people to a pull request, so they are dropped.
-pub fn parse_users(payload: &serde_json::Value) -> Vec<AzureUser> {
-    let mut users: Vec<AzureUser> = payload
+/// The rows of one Graph users page. Service identities and groups are not
+/// people to a pull request, so they are dropped. Guests and people whose
+/// metaType is absent are still people.
+fn parse_user_rows(payload: &serde_json::Value) -> Vec<AzureUser> {
+    payload
         .get("value")
         .and_then(|value| value.as_array())
         .map(|rows| {
@@ -437,9 +440,11 @@ pub fn parse_users(payload: &serde_json::Value) -> Vec<AzureUser> {
                     let person = descriptor.starts_with("msa.")
                         || descriptor.starts_with("aad.")
                         || descriptor.starts_with("bnd.");
+                    let meta_type = user.get("metaType").and_then(|v| v.as_str());
+                    let meta_ok = matches!(meta_type, None | Some("member" | "guest"));
                     if !person
                         || user.get("subjectKind").and_then(|v| v.as_str()) != Some("user")
-                        || user.get("metaType").and_then(|v| v.as_str()) != Some("member")
+                        || !meta_ok
                     {
                         return None;
                     }
@@ -447,10 +452,14 @@ pub fn parse_users(payload: &serde_json::Value) -> Vec<AzureUser> {
                     if display_name.is_empty() {
                         return None;
                     }
-                    let unique_name = user
-                        .get("principalName")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| user.get("mailAddress").and_then(|v| v.as_str()))
+                    let unique_name = ["principalName", "mailAddress"]
+                        .iter()
+                        .find_map(|key| {
+                            user.get(*key)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                        })
                         .unwrap_or_default();
                     Some(AzureUser {
                         descriptor: descriptor.to_string(),
@@ -460,23 +469,74 @@ pub fn parse_users(payload: &serde_json::Value) -> Vec<AzureUser> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Sorted by display name and deduplicated by descriptor, so a person repeated
+/// across pages appears once.
+fn sorted_users(mut users: Vec<AzureUser>) -> Vec<AzureUser> {
+    let mut seen = std::collections::HashSet::new();
+    users.retain(|user| seen.insert(user.descriptor.clone()));
     users.sort_by_key(|user| user.display_name.to_lowercase());
-    users.dedup_by(|a, b| a.descriptor == b.descriptor);
     users
 }
 
-/// The organization's people, for the reviewer picker.
+/// The people who may be added as reviewers. Service identities and groups
+/// are not people to a pull request, so they are dropped.
+pub fn parse_users(payload: &serde_json::Value) -> Vec<AzureUser> {
+    sorted_users(parse_user_rows(payload))
+}
+
+/// Appends one users page and returns the next continuation token, unless the
+/// page ended the list or repeated a token already followed.
+fn merge_users_page(
+    users: &mut Vec<AzureUser>,
+    payload: &serde_json::Value,
+    token: Option<String>,
+    seen_tokens: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    users.extend(parse_user_rows(payload));
+    let token = token.filter(|token| !token.trim().is_empty())?;
+    seen_tokens.insert(token.clone()).then_some(token)
+}
+
+/// One Graph users page URL: the continuation token rides the query string,
+/// the same way the commits list follows its cursor.
+fn users_page_url(graph_base: &str, continuation: Option<&str>) -> String {
+    let base = format!("{graph_base}/_apis/graph/users?api-version=7.1-preview.1");
+    match continuation {
+        Some(token) => format!("{base}&continuationToken={}", escape_query(token)),
+        None => base,
+    }
+}
+
+/// The organization's people, for the reviewer picker. Graph pages the list
+/// with a continuation token; every page is followed (bounded by
+/// [`USERS_PAGE_LIMIT`] and a repeated-token guard), and a later page's failure
+/// keeps the people already collected.
 pub async fn users(folder: &Path, pat: &str, custom_base: &str) -> Option<Vec<AzureUser>> {
     let remote = remote_for(folder, custom_base)?;
     let client = Client::new(pat);
-    let payload = client
-        .get_json::<serde_json::Value>(&format!(
-            "{}/_apis/graph/users?api-version=7.1-preview.1",
-            graph_base(&remote)
-        ))
-        .await?;
-    Some(parse_users(&payload))
+    let base = graph_base(&remote);
+    let mut users = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut token: Option<String> = None;
+    let mut first_page = true;
+    for _ in 0..USERS_PAGE_LIMIT {
+        let url = users_page_url(&base, token.as_deref());
+        let Some((payload, next_token)) = client.get_json_with_continuation(&url).await else {
+            if first_page {
+                return None;
+            }
+            break;
+        };
+        first_page = false;
+        match merge_users_page(&mut users, &payload, next_token, &mut seen_tokens) {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    Some(sorted_users(users))
 }
 
 /// The identity GUID a Graph descriptor's storage key resolves to. The
@@ -2768,6 +2828,105 @@ mod tests {
         assert_eq!(users[0].descriptor, "aad.E");
         assert_eq!(users[0].unique_name, "e@example.com");
         assert_eq!(users[1].unique_name, "g@example.com");
+    }
+
+    /// Guests and people whose Graph record carries no metaType are still
+    /// people; service identities, groups and nameless rows are not.
+    #[test]
+    fn the_people_list_keeps_guests_and_people_without_a_meta_type() {
+        let payload = serde_json::json!({"value": [
+            {"descriptor": "aad.G", "displayName": "Guest Person",
+             "mailAddress": "guest@example.com", "subjectKind": "user", "metaType": "guest"},
+            {"descriptor": "msa.P", "displayName": "Plain Person",
+             "principalName": "plain@example.com", "subjectKind": "user"},
+            {"descriptor": "bnd.B", "displayName": "Bnd Person",
+             "mailAddress": "bnd@example.com", "subjectKind": "user"},
+            {"descriptor": "svc.B", "displayName": "Build Service",
+             "subjectKind": "user", "metaType": "member"},
+            {"descriptor": "aad.T", "displayName": "Team",
+             "subjectKind": "group", "metaType": "guest"},
+            {"descriptor": "aad.N", "displayName": "   ",
+             "subjectKind": "user", "metaType": "member"},
+            {"descriptor": "aad.X", "displayName": "Not A Person",
+             "subjectKind": "user", "metaType": "service"}
+        ]});
+
+        let users = parse_users(&payload);
+        let names: Vec<&str> = users.iter().map(|u| u.display_name.as_str()).collect();
+        assert_eq!(names, ["Bnd Person", "Guest Person", "Plain Person"]);
+        assert_eq!(users[0].unique_name, "bnd@example.com");
+        assert_eq!(users[1].unique_name, "guest@example.com");
+        assert_eq!(users[2].unique_name, "plain@example.com");
+    }
+
+    /// Pages are flattened in order, deduplicated by descriptor, and the
+    /// continuation token is followed once rather than looping.
+    #[test]
+    fn the_people_list_flattens_pages_and_guards_its_cursor() {
+        let first = serde_json::json!({"value": [
+            {"descriptor": "aad.A", "displayName": "Alice",
+             "principalName": "alice@example.com", "subjectKind": "user", "metaType": "member"},
+            {"descriptor": "svc.B", "displayName": "Build",
+             "subjectKind": "user", "metaType": "member"}
+        ]});
+        let second = serde_json::json!({"value": [
+            {"descriptor": "bnd.C", "displayName": "Bob",
+             "mailAddress": "bob@example.com", "subjectKind": "user", "metaType": "guest"},
+            {"descriptor": "aad.A", "displayName": "Alice",
+             "principalName": "alice@example.com", "subjectKind": "user", "metaType": "member"},
+            {"descriptor": "grp.T", "displayName": "Team",
+             "subjectKind": "group", "metaType": "member"}
+        ]});
+
+        let mut users = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            merge_users_page(&mut users, &first, Some("next".into()), &mut seen),
+            Some("next".into())
+        );
+        assert_eq!(merge_users_page(&mut users, &second, None, &mut seen), None);
+        let users = sorted_users(users);
+        let names: Vec<&str> = users.iter().map(|u| u.display_name.as_str()).collect();
+        assert_eq!(names, ["Alice", "Bob"]);
+        assert_eq!(users.len(), 2);
+
+        let mut repeated = Vec::new();
+        let mut repeated_seen = std::collections::HashSet::new();
+        assert_eq!(
+            merge_users_page(
+                &mut repeated,
+                &second,
+                Some("same".into()),
+                &mut repeated_seen
+            ),
+            Some("same".into())
+        );
+        assert_eq!(
+            merge_users_page(
+                &mut repeated,
+                &second,
+                Some("same".into()),
+                &mut repeated_seen
+            ),
+            None
+        );
+    }
+
+    /// The users page asks for the next page with the continuation token in
+    /// the query string, escaped like the commits cursor.
+    #[test]
+    fn users_page_url_carries_the_continuation_token_in_the_query() {
+        let base = "https://vssps.dev.azure.com/org";
+        assert_eq!(
+            users_page_url(base, None),
+            format!("{base}/_apis/graph/users?api-version=7.1-preview.1")
+        );
+        assert_eq!(
+            users_page_url(base, Some("a b+c")),
+            format!(
+                "{base}/_apis/graph/users?api-version=7.1-preview.1&continuationToken=a%20b%2Bc"
+            )
+        );
     }
 
     /// The public service answers Graph on vssps; a company server answers it
