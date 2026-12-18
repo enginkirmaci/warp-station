@@ -607,6 +607,39 @@ impl ReposPage {
             .update(cx, |view, cx| view.close_stash_sheet(cx));
     }
 
+    /// Lands the native folder picker's answer on the Add-Repositories dialog.
+    ///
+    /// A picked folder is the whole answer: it fills the field and starts the
+    /// scan without a second press. A scan already running keeps its word; the
+    /// new folder's scan starts when that one settles.
+    pub(crate) fn finish_folder_pick(
+        &mut self,
+        path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut scan_now = false;
+        if let Some(Dialog::AddRepo(dialog)) = &mut self.dialog {
+            // an answer of any kind frees Browse: a cancelled or failed picker
+            // must not leave the button waiting forever
+            dialog.picking = false;
+            if let Some(path) = path {
+                dialog
+                    .root
+                    .update(cx, |field, cx| field.set_value(&path, window, cx));
+                if dialog.scanning {
+                    dialog.pending_scan = true;
+                } else {
+                    scan_now = true;
+                }
+            }
+        }
+        if scan_now {
+            self.kick_deep_scan(cx);
+        }
+        cx.notify();
+    }
+
     /// Sends the Add-Repositories dialog's deep scan.
     pub fn kick_deep_scan(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::AddRepo(dialog)) = &mut self.dialog else {
@@ -758,35 +791,6 @@ impl Render for ReposPage {
         }
         if rescan {
             self.kick_deep_scan(cx);
-        }
-        if let Some(path) = self
-            .store
-            .update(cx, |store, _| store.folder_pick_result.take())
-        {
-            let mut picked = false;
-            if let Some(Dialog::AddRepo(dialog)) = &mut self.dialog {
-                // an answer of any kind frees Browse: a cancelled picker must
-                // not leave the button waiting forever
-                dialog.picking = false;
-                if let Some(path) = path {
-                    dialog
-                        .root
-                        .update(cx, |field, cx| field.set_value(&path, window, cx));
-                    picked = true;
-                }
-            }
-            if picked {
-                // a picked folder is the whole answer: scan it without asking
-                // for a second press. A scan already running keeps its word;
-                // the new folder's scan starts when that one settles.
-                if let Some(Dialog::AddRepo(dialog)) = &mut self.dialog
-                    && dialog.scanning
-                {
-                    dialog.pending_scan = true;
-                } else {
-                    self.kick_deep_scan(cx);
-                }
-            }
         }
         let drained_clone = self.store.update(cx, |store, _| store.clone_result.take());
         if let Some((parent_dir, name, result)) = drained_clone {

@@ -221,11 +221,6 @@ pub struct Store {
     /// Dialog-bound net results, drained by the page's render pass.
     pub deep_scan_result: Option<Vec<warp_station_core::scan::ScannedRepo>>,
     pub clone_result: Option<(String, String, warp_station_core::model::GitSyncResult)>,
-    /// The Browse… folder picker's answer, drained into the Add-Repositories
-    /// dialog's path field. The outer option says a picker answered, the inner
-    /// one carries the folder — `Some(None)` is a cancelled picker, which the
-    /// dialog still needs to hear (its Browse button waits on it).
-    pub folder_pick_result: Option<Option<String>>,
 
     // ---- the selected repo's workspace ----
     changes: Option<warp_station_core::model::GitChangeSnapshot>,
@@ -669,7 +664,6 @@ impl Store {
             panel_refresh: None,
             deep_scan_result: None,
             clone_result: None,
-            folder_pick_result: None,
             changes: None,
             changes_generation: 0,
             changes_loaded_for: None,
@@ -1244,10 +1238,6 @@ impl Store {
                 self.end_activity(&format!("clone:{name}"));
                 self.cloning.retain(|cloning| cloning != &name);
                 self.clone_result = Some((parent_dir, name, result));
-                cx.notify();
-            }
-            UiEvent::FolderPicked { path } => {
-                self.folder_pick_result = Some(path);
                 cx.notify();
             }
             // unreachable through the dispatcher: `group()` and this match

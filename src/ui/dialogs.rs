@@ -578,27 +578,54 @@ impl AddRepoDialog {
                                     dialog_field("add-root-input", &self.root, window, cx).flex_1(),
                                 )
                                 .child(if self.picking {
-                                    // the portal's chooser owns the screen; the
+                                    // the native chooser owns the screen; the
                                     // button says what the app is waiting on
                                     ghost_busy("Browsing…")
                                 } else {
                                     ghost_button(
                                         "Browse…",
                                         !self.scanning,
-                                        cx.listener(|this: &mut ReposPage, _, _, cx| {
+                                        cx.listener(|this: &mut ReposPage, _, window, cx| {
                                             // one picker at a time: a second
-                                            // portal dialog would land on the
-                                            // first one
+                                            // dialog would land on the first
                                             if let Some(Dialog::AddRepo(dialog)) = &mut this.dialog
                                             {
+                                                if dialog.picking {
+                                                    return;
+                                                }
                                                 dialog.picking = true;
+                                            } else {
+                                                return;
                                             }
-                                            this.store.update(cx, |s, _| {
-                                                let _ = s.net.send_blocking(
-                                                    crate::net::NetCommand::BrowseFolder,
-                                                );
-                                            });
+                                            let picked =
+                                                cx.prompt_for_paths(gpui::PathPromptOptions {
+                                                    files: false,
+                                                    directories: true,
+                                                    multiple: false,
+                                                    prompt: Some("Select folder".into()),
+                                                });
                                             cx.notify();
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                let path = match picked.await {
+                                                    Ok(Ok(Some(paths))) => {
+                                                        paths.into_iter().next().map(|path| {
+                                                            path.to_string_lossy().to_string()
+                                                        })
+                                                    }
+                                                    Ok(Ok(None)) => None,
+                                                    Ok(Err(error)) => {
+                                                        tracing::warn!(
+                                                            "folder picker failed: {error}"
+                                                        );
+                                                        None
+                                                    }
+                                                    Err(_) => None,
+                                                };
+                                                let _ = this.update_in(cx, |this, window, cx| {
+                                                    this.finish_folder_pick(path, window, cx);
+                                                });
+                                            })
+                                            .detach();
                                         }),
                                     )
                                 }),

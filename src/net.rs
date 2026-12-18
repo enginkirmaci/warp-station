@@ -414,9 +414,6 @@ pub enum NetCommand {
         folder: String,
     },
     NugetRegister,
-    /// Opens the native folder picker on the net thread (a native modal must
-    /// not block the UI thread); the pick settles as [UiEvent::FolderPicked].
-    BrowseFolder,
     /// One prompt-template op from the Settings card; the settled state
     /// returns as [UiEvent::TemplateLoaded] for every op.
     TemplateIo {
@@ -1021,10 +1018,6 @@ pub enum UiEvent {
     ClipboardHotkey {
         message: &'static str,
     },
-    /// The native folder picker closed; None = cancelled or unavailable.
-    FolderPicked {
-        path: Option<String>,
-    },
     /// A prompt template's settled state after any TemplateIo op: the raw
     /// body plus whether it differs from the built-in default.
     TemplateLoaded {
@@ -1071,8 +1064,7 @@ impl UiEvent {
             | UiEvent::StatusSettled { .. }
             | UiEvent::StatusProbed { .. }
             | UiEvent::DeepScanSettled { .. }
-            | UiEvent::CloneSettled { .. }
-            | UiEvent::FolderPicked { .. } => UiEventGroup::Scan,
+            | UiEvent::CloneSettled { .. } => UiEventGroup::Scan,
             UiEvent::ChangesLoaded { .. }
             | UiEvent::ChangePatchLoaded { .. }
             | UiEvent::HistoryLoaded { .. }
@@ -2410,15 +2402,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             NetCommand::NugetStop => nuget.stop(),
             NetCommand::NugetSetFolder { folder } => nuget.set_folder(folder),
             NetCommand::NugetRegister => nuget.register_source(),
-            NetCommand::BrowseFolder => {
-                let evt_tx = evt_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let path = rfd::FileDialog::new()
-                        .pick_folder()
-                        .map(|folder| folder.to_string_lossy().to_string());
-                    let _ = evt_tx.send_blocking(UiEvent::FolderPicked { path });
-                });
-            }
             NetCommand::TemplateIo { id, op } => {
                 // unknown ids are ignored: no file, no event
                 if let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES

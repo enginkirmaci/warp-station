@@ -2452,10 +2452,16 @@ fn add_dialog_scans_the_picked_folder(cx: &mut TestAppContext) {
     dialog_draw(cx);
     dialog_click(cx, "add-repo-button");
 
-    // the portal's answer lands on the store; the page drains it while drawing
-    cx.update_entity(&store, |s: &mut Store, cx| {
-        s.folder_pick_result = Some(Some("/probe/picked".into()));
-        cx.notify();
+    dialog_click(cx, "btn-Browse…");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "Browse opens the platform folder picker"
+    );
+    cx.simulate_path_prompt_response(|options| {
+        assert!(!options.files, "the picker selects folders only");
+        assert!(options.directories);
+        assert!(!options.multiple);
+        Some(vec!["/probe/picked".into()])
     });
     cx.run_until_parked();
     dialog_draw(cx);
@@ -2494,10 +2500,12 @@ fn add_dialog_scans_the_picked_folder(cx: &mut TestAppContext) {
 
     // a cancelled picker answers with no folder: nothing is scanned, and the
     // button stops waiting (the dialog stays as it was)
-    cx.update_entity(&store, |s: &mut Store, cx| {
-        s.folder_pick_result = Some(None);
-        cx.notify();
-    });
+    dialog_click(cx, "btn-Browse…");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "Browse opens the platform folder picker again"
+    );
+    cx.simulate_path_prompt_response(|_| None);
     cx.run_until_parked();
     dialog_draw(cx);
     assert!(
@@ -2530,11 +2538,17 @@ fn add_dialog_rescans_a_pick_that_lands_mid_scan(cx: &mut TestAppContext) {
     dialog_draw(cx);
     dialog_click(cx, "add-repo-button");
 
-    // a typed path starts a scan of its own
+    // type a path, open the picker, then start the typed scan before the
+    // picker answers
     dialog_click(cx, "add-root-input");
     cx.simulate_input("/probe/typed");
     cx.run_until_parked();
     dialog_draw(cx);
+    dialog_click(cx, "btn-Browse…");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "Browse opens the platform folder picker"
+    );
     dialog_click(cx, "btn-Scan");
     let mut roots = Vec::new();
     while let Ok(command) = net_rx.try_recv() {
@@ -2549,10 +2563,7 @@ fn add_dialog_rescans_a_pick_that_lands_mid_scan(cx: &mut TestAppContext) {
     );
 
     // the pick lands before that scan settles: no second scan yet
-    cx.update_entity(&store, |s: &mut Store, cx| {
-        s.folder_pick_result = Some(Some("/probe/picked".into()));
-        cx.notify();
-    });
+    cx.simulate_path_prompt_response(|_| Some(vec!["/probe/picked".into()]));
     cx.run_until_parked();
     dialog_draw(cx);
     assert!(

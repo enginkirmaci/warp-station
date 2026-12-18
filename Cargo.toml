@@ -1,6 +1,6 @@
 [package]
 name = "warp-station"
-version = "0.1.153"
+version = "0.1.154"
 edition = "2024"
 description = "Warp Station — repository workbench"
 license = "GPL-3.0"
@@ -29,9 +29,6 @@ anyhow = "1"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
-# the Add-Repositories Browse… button; portal backend shares gpui's ashpd
-# stack on Linux (no GTK dependency), IFileDialog on Windows
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
