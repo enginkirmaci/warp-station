@@ -595,6 +595,65 @@ pub fn default_remote_name(folder: &Path) -> Option<String> {
     .flatten()
 }
 
+/// Where the checked-out branch's `git pull` gets the branch it merges: the
+/// configured upstream remote and the remote branch. Only a single
+/// `refs/heads/...` merge ref is represented, the shape a narrowed fetch can
+/// map into `refs/remotes/<remote>/<branch>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullUpstream {
+    pub remote: String,
+    /// The remote branch name without `refs/heads/`, e.g. `feature/x`.
+    pub branch: String,
+}
+
+impl PullUpstream {
+    /// The remote ref `git pull` merges.
+    pub fn merge_ref(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+
+    /// The remote-tracking ref a fetch writes the branch to.
+    pub fn tracking_ref(&self) -> String {
+        format!("refs/remotes/{}/{}", self.remote, self.branch)
+    }
+}
+
+/// The checked-out branch's configured pull upstream: `branch.<name>.remote`
+/// and its single `branch.<name>.merge` branch ref. None on a detached HEAD,
+/// on a branch with no upstream, or when the upstream names several merge
+/// refs (an octopus pull cannot be narrowed to one branch). The local `.`
+/// remote is skipped too: it has no remote-tracking namespace to write into.
+pub fn pull_upstream(folder: &Path) -> Option<PullUpstream> {
+    with_repo(folder, |repo| {
+        let head = repo.find_reference("HEAD").ok()?;
+        let branch = head
+            .symbolic_target()
+            .ok()
+            .flatten()?
+            .strip_prefix("refs/heads/")?
+            .to_string();
+        let config = repo.config().ok()?;
+        let remote = config.get_string(&format!("branch.{branch}.remote")).ok()?;
+        if remote.is_empty() || remote == "." {
+            return None;
+        }
+        let mut merges = config
+            .multivar(&format!("branch.{branch}.merge"), None)
+            .ok()?;
+        let merge = merges.next()?.ok()?.value().ok()?.to_string();
+        // a second merge ref is an octopus pull: keep the original command
+        if merges.next().is_some() {
+            return None;
+        }
+        let branch = merge.strip_prefix("refs/heads/")?.to_string();
+        if branch.is_empty() {
+            return None;
+        }
+        Some(PullUpstream { remote, branch })
+    })
+    .flatten()
+}
+
 /// One commit's changed files with line counts (empty for a merge commit,
 /// whose combined diff prints nothing) plus the message body after the subject
 /// block.
@@ -2976,5 +3035,102 @@ mod stash_subject_tests {
         let (branch, title) = stash_subject("WIP on main: abc1234");
         assert_eq!(branch.as_deref(), Some("main"));
         assert_eq!(title, "main");
+    }
+}
+
+#[cfg(test)]
+mod pull_upstream_tests {
+    use super::*;
+
+    /// A repository on `main` with one commit and an `origin` remote; the
+    /// caller writes the branch config it wants to exercise.
+    fn repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ws-read-pull-upstream-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("refs/heads/main"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        repo.remote("origin", "https://example.com/example.git")
+            .unwrap();
+        dir
+    }
+
+    fn set_config(dir: &Path, key: &str, value: &str) {
+        let repo = git2::Repository::open(dir).unwrap();
+        repo.config().unwrap().set_str(key, value).unwrap();
+    }
+
+    #[test]
+    fn reads_the_configured_remote_and_single_merge_branch() {
+        let dir = repo("tracked");
+        set_config(&dir, "branch.main.remote", "origin");
+        set_config(&dir, "branch.main.merge", "refs/heads/release/main");
+
+        let upstream = pull_upstream(&dir).expect("upstream");
+        assert_eq!(upstream.remote, "origin");
+        assert_eq!(upstream.branch, "release/main");
+        assert_eq!(upstream.merge_ref(), "refs/heads/release/main");
+        assert_eq!(upstream.tracking_ref(), "refs/remotes/origin/release/main");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_merge_ref_is_an_octopus_and_is_not_narrowed() {
+        let dir = repo("octopus");
+        set_config(&dir, "branch.main.remote", "origin");
+        set_config(&dir, "branch.main.merge", "refs/heads/main");
+        {
+            let repo = git2::Repository::open(&dir).unwrap();
+            let mut config = repo.config().unwrap();
+            config
+                .set_multivar(
+                    "branch.main.merge",
+                    "^refs/heads/other$",
+                    "refs/heads/other",
+                )
+                .unwrap();
+        }
+        assert_eq!(pull_upstream(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_head_and_untracked_branches_have_no_upstream() {
+        let dir = repo("none");
+        assert_eq!(pull_upstream(&dir), None, "no branch config");
+
+        set_config(&dir, "branch.main.remote", "origin");
+        set_config(&dir, "branch.main.merge", "refs/heads/main");
+        assert!(pull_upstream(&dir).is_some());
+
+        let oid = head_oid(&dir).expect("base commit");
+        let repo = git2::Repository::open(&dir).unwrap();
+        repo.set_head_detached(oid).unwrap();
+        assert_eq!(pull_upstream(&dir), None, "detached HEAD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_dot_remote_and_non_branch_merge_refs_are_not_narrowed() {
+        let dir = repo("shapes");
+        set_config(&dir, "branch.main.remote", ".");
+        set_config(&dir, "branch.main.merge", "refs/heads/main");
+        assert_eq!(pull_upstream(&dir), None, "local remote");
+
+        set_config(&dir, "branch.main.remote", "origin");
+        set_config(&dir, "branch.main.merge", "refs/tags/v1");
+        assert_eq!(pull_upstream(&dir), None, "a tag is not a branch ref");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -124,12 +124,34 @@ async fn run_git_with_env(
     max_output_bytes: Option<usize>,
     extra_env: &[(&str, &str)],
 ) -> anyhow::Result<process::ProcessRunResult> {
+    run_git_program(
+        "git",
+        working_dir,
+        args,
+        timeout,
+        max_output_bytes,
+        extra_env,
+    )
+    .await
+}
+
+/// [`run_git_with_env`] against an explicit program, so a test can put a
+/// wrapper in front of the real git to reproduce an environment-specific
+/// failure (a case-insensitive ref store) the local filesystem cannot.
+async fn run_git_program(
+    program: &str,
+    working_dir: &Path,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: Option<usize>,
+    extra_env: &[(&str, &str)],
+) -> anyhow::Result<process::ProcessRunResult> {
     let mut environment: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
     for (key, value) in extra_env {
         environment.push(((*key).into(), (*value).into()));
     }
     let result = process::run(ProcessRunOptions {
-        file_name: "git",
+        file_name: program,
         args,
         working_dir: Some(working_dir),
         timeout: Some(timeout),
@@ -366,11 +388,24 @@ pub async fn fetch(folder: &Path) -> GitOutcome {
     // and the ahead/behind badges track the default remote's refs alone.
     // A folder without a resolvable remote keeps the plain fetch (its outcome
     // is "git rejected it", which the caller reports either way).
-    sync(
+    fetch_with("git", folder).await
+}
+
+/// [`fetch`] with an explicit git program, like [`pull_with`].
+async fn fetch_with(program: &str, folder: &Path) -> GitOutcome {
+    let outcome = sync_with(
+        program,
         folder,
         &fetch_args(read::default_remote_name(folder).as_deref()),
     )
-    .await
+    .await;
+    if !case_colliding_remote_refs(&outcome) {
+        return outcome;
+    }
+    let Some(upstream) = read::pull_upstream(folder) else {
+        return outcome;
+    };
+    sync_with(program, folder, &fetch_recovery_args(&upstream)).await
 }
 
 /// The Fetch action's command line. Separated from [`fetch`] so a unit test
@@ -388,7 +423,64 @@ pub fn fetch_args(remote: Option<&str>) -> Vec<String> {
 }
 
 pub async fn pull(folder: &Path) -> GitOutcome {
-    sync(folder, &["pull".into()]).await
+    pull_with("git", folder).await
+}
+
+/// [`pull`] with an explicit git program, so a test can stand a wrapper in
+/// front of the real binary that reproduces the case-insensitive ref-store
+/// failure the test machine's filesystem cannot.
+async fn pull_with(program: &str, folder: &Path) -> GitOutcome {
+    let outcome = sync_with(program, folder, &["pull".into()]).await;
+    if !case_colliding_remote_refs(&outcome) {
+        return outcome;
+    }
+    let Some(upstream) = read::pull_upstream(folder) else {
+        return outcome;
+    };
+    sync_with(program, folder, &pull_recovery_args(&upstream)).await
+}
+
+/// Git's refusal when a fetch would store remote refs that differ only in
+/// case on a case-insensitive filesystem: the files ref backend cannot hold
+/// both, so the whole fetch exits non-zero. The summarized line is
+/// "error: You're on a case-insensitive filesystem, and the remote you are";
+/// a per-ref rejection carries the shorter "reference conflict" wording.
+fn case_colliding_remote_refs(outcome: &GitOutcome) -> bool {
+    if outcome.ok {
+        return false;
+    }
+    outcome.error.as_deref().is_some_and(|error| {
+        error.contains("You're on a case-insensitive filesystem, and the remote you are")
+            || error.contains("reference conflict due to case-insensitive filesystem")
+    })
+}
+
+/// The narrowed retry after the full `git pull` fetch tripped over remote
+/// refs that differ only in case: fetch and merge just the upstream branch,
+/// without tags so a case-colliding tag pair cannot trip the same rule.
+/// Naming the remote and refspec explicitly leaves the branch's `rebase` and
+/// `ff` configuration in charge, as with the plain verb.
+fn pull_recovery_args(upstream: &read::PullUpstream) -> Vec<String> {
+    vec![
+        "pull".into(),
+        "--no-tags".into(),
+        upstream.remote.clone(),
+        upstream.merge_ref(),
+    ]
+}
+
+/// The narrowed retry after a full fetch tripped over remote refs that differ
+/// only in case: update only the checked-out branch's remote-tracking ref,
+/// without tags. The other remote-tracking refs stay as they were; a files
+/// ref store on a case-insensitive filesystem cannot hold the colliding pair.
+fn fetch_recovery_args(upstream: &read::PullUpstream) -> Vec<String> {
+    vec![
+        "fetch".into(),
+        "--prune".into(),
+        "--no-tags".into(),
+        upstream.remote.clone(),
+        format!("+{}:{}", upstream.merge_ref(), upstream.tracking_ref()),
+    ]
 }
 
 pub async fn push(folder: &Path) -> GitOutcome {
@@ -504,7 +596,12 @@ pub async fn abort_operation(folder: &Path, operation: MergeOperation) -> GitOut
 }
 
 async fn sync(folder: &Path, args: &[String]) -> GitOutcome {
-    match run_git(folder, args, SYNC_TIMEOUT, None).await {
+    sync_with("git", folder, args).await
+}
+
+/// [`sync`] with an explicit git program (see [`run_git_program`]).
+async fn sync_with(program: &str, folder: &Path, args: &[String]) -> GitOutcome {
+    match run_git_program(program, folder, args, SYNC_TIMEOUT, None, &[]).await {
         Ok(r) => GitOutcome::from(&r),
         Err(err) => GitOutcome::failed(err.to_string()),
     }
@@ -1884,5 +1981,194 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "staged\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_args_narrow_to_the_upstream_branch() {
+        let upstream = read::PullUpstream {
+            remote: "origin".into(),
+            branch: "release/main".into(),
+        };
+        assert_eq!(
+            pull_recovery_args(&upstream),
+            vec!["pull", "--no-tags", "origin", "refs/heads/release/main"]
+        );
+        assert_eq!(
+            fetch_recovery_args(&upstream),
+            vec![
+                "fetch",
+                "--prune",
+                "--no-tags",
+                "origin",
+                "+refs/heads/release/main:refs/remotes/origin/release/main"
+            ]
+        );
+    }
+
+    #[test]
+    fn case_colliding_remote_refs_recognises_git_refusals() {
+        let first_line = GitOutcome::failed(
+            "error: You're on a case-insensitive filesystem, and the remote you are",
+        );
+        assert!(case_colliding_remote_refs(&first_line));
+        let per_ref = GitOutcome::failed(
+            "error: fetching ref refs/heads/foo failed: reference conflict due to case-insensitive filesystem",
+        );
+        assert!(case_colliding_remote_refs(&per_ref));
+        assert!(!case_colliding_remote_refs(&GitOutcome::failed(
+            "error: could not read from remote"
+        )));
+        assert!(!case_colliding_remote_refs(&GitOutcome::success()));
+        // a different refusal that merely mentions a case-insensitive
+        // filesystem is not a narrowed-fetch candidate
+        assert!(!case_colliding_remote_refs(&GitOutcome::failed(
+            "error: paths differ only in case on a case-insensitive filesystem"
+        )));
+    }
+
+    #[cfg(unix)]
+    fn git_head(dir: &Path, rev: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "rev-parse {rev}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A bare remote holding `main` plus the case-colliding branches `foo`
+    /// and `Foo`, a local clone tracking `origin/main`, and the seed repo.
+    /// Only a case-sensitive filesystem can hold the colliding pair, so the
+    /// fixture and its tests are Unix-only.
+    #[cfg(unix)]
+    fn case_colliding_remote(
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("ws-cli-case-refs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let remote = base.join("remote.git");
+        let seed = base.join("seed");
+        let local = base.join("local");
+        std::fs::create_dir_all(&seed).unwrap();
+        run(&base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        run(&seed, &["init", "-q"]);
+        run(&seed, &["config", "user.name", "t"]);
+        run(&seed, &["config", "user.email", "t@example.com"]);
+        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+        run(&seed, &["add", "a.txt"]);
+        run(&seed, &["commit", "-qm", "one"]);
+        run(&seed, &["branch", "-m", "main"]);
+        run(&seed, &["branch", "foo"]);
+        run(&seed, &["branch", "Foo"]);
+        run(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run(&seed, &["push", "-q", "origin", "main", "foo", "Foo"]);
+        run(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(
+            &base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                local.to_str().unwrap(),
+            ],
+        );
+        run(&local, &["config", "user.name", "t"]);
+        run(&local, &["config", "user.email", "t@example.com"]);
+        (base, seed, local)
+    }
+
+    /// Advances `main` on the fixture's seed repo and pushes it.
+    #[cfg(unix)]
+    fn advance_remote_main(seed: &Path, text: &str) {
+        run(seed, &["checkout", "-q", "main"]);
+        std::fs::write(seed.join("a.txt"), text).unwrap();
+        run(seed, &["commit", "-qam", "advance"]);
+        run(seed, &["push", "-q", "origin", "main"]);
+    }
+
+    /// A `git` stand-in that refuses one exact command line with the
+    /// case-insensitive ref-store error and delegates every other call to the
+    /// real git, recording each invocation.
+    #[cfg(unix)]
+    fn fake_git(dir: &Path, log: &Path, intercept: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-git");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$*\" = '{}' ]; then\n  printf '%s\\n' \"error: You're on a case-insensitive filesystem, and the remote you are\" >&2\n  printf '%s\\n' \"trying to fetch from has references that only differ in casing. It\" >&2\n  exit 1\nfi\nexec git \"$@\"\n",
+            log.display(),
+            intercept
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The first `git pull` fails with git's case-insensitive ref refusal;
+    /// the retry fetches only the upstream branch, updates its tracking ref
+    /// and merges it, leaving the colliding remote-tracking refs untouched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_retries_with_only_the_upstream_branch_after_a_case_refusal() {
+        let (base, seed, local) = case_colliding_remote("pull");
+        advance_remote_main(&seed, "two\n");
+        let remote_main = git_head(&seed, "refs/heads/main");
+        let remote_foo = git_head(&seed, "refs/heads/foo");
+        let log = base.join("calls.log");
+        let git = fake_git(&base, &log, "pull");
+
+        let outcome = pull_with(git.to_str().unwrap(), &local).await;
+        assert!(outcome.ok, "pull recovers: {:?}", outcome.error);
+        assert_eq!(
+            std::fs::read_to_string(local.join("a.txt")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(git_head(&local, "HEAD"), remote_main);
+        assert_eq!(git_head(&local, "refs/remotes/origin/main"), remote_main);
+        assert_eq!(git_head(&local, "refs/remotes/origin/foo"), remote_foo);
+        assert_eq!(git_head(&local, "refs/remotes/origin/Foo"), remote_foo);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec!["pull", "pull --no-tags origin refs/heads/main"]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The full fetch is refused the same way; the retry refreshes only the
+    /// checked-out branch's remote-tracking ref and leaves the worktree alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_retries_with_only_the_upstream_branch_after_a_case_refusal() {
+        let (base, seed, local) = case_colliding_remote("fetch");
+        advance_remote_main(&seed, "two\n");
+        let remote_main = git_head(&seed, "refs/heads/main");
+        let remote_foo = git_head(&seed, "refs/heads/foo");
+        let log = base.join("calls.log");
+        let git = fake_git(&base, &log, "fetch --prune --no-tags origin");
+
+        let outcome = fetch_with(git.to_str().unwrap(), &local).await;
+        assert!(outcome.ok, "fetch recovers: {:?}", outcome.error);
+        assert_eq!(git_head(&local, "refs/remotes/origin/main"), remote_main);
+        assert_eq!(git_head(&local, "refs/remotes/origin/foo"), remote_foo);
+        assert_eq!(
+            std::fs::read_to_string(local.join("a.txt")).unwrap(),
+            "one\n",
+            "fetch does not touch the worktree"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![
+                "fetch --prune --no-tags origin",
+                "fetch --prune --no-tags origin +refs/heads/main:refs/remotes/origin/main",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
