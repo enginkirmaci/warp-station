@@ -3431,22 +3431,23 @@ impl Store {
         cx.notify();
     }
 
-    /// Resolves the warp-agent binary when the AI surface is enabled; None =
-    /// the features are off (not registered or toggled off). The warp-agent
-    /// switch stands alone: runs go through its door, so the OpenCode CLI
-    /// switch — which only arms the repo row's launch button — never gates
-    /// them.
+    /// Resolves the companion `warp-agent-cli` when the AI surface is enabled;
+    /// None = the features are off (companion missing or toggled off). The
+    /// warp-agent switch stands alone: runs go through the headless door, so
+    /// the OpenCode CLI switch — which only arms the repo row's launch button
+    /// — never gates them.
     fn warp_ready(&self) -> Option<std::path::PathBuf> {
         let settings = self.settings();
         if !ai_enabled(&settings) {
             return None;
         }
-        warpui_kit_platform::sibling::binary("warp-agent")
+        warpui_kit_platform::agent::companion_path().ok()
     }
 
-    /// Resolves warp-agent for an event-handler launch: a missing registry
-    /// entry may ask the bundle helper to repair it. Never call this from a
-    /// render path.
+    /// Resolves the Warp Agent GUI for an explicit UI action (open a
+    /// workspace, start a worktree chat): a missing registry entry may ask the
+    /// bundle helper to repair it. Never call this from a render path or for
+    /// background AI work.
     fn warp_launch(&self) -> Option<std::path::PathBuf> {
         let settings = self.settings();
         if !ai_enabled(&settings) {
@@ -3471,13 +3472,11 @@ impl Store {
             cx.notify();
             return;
         }
-        let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
-            self.notify_error(
-                "warp-agent is not registered — run the suite installer or `warp-installer register`",
-            );
+        if self.warp_ready().is_none() {
+            self.notify_error("warp-agent-cli is missing — update or reinstall Warp Agent");
             cx.notify();
             return;
-        };
+        }
         let choice = warp_station_core::warp::ModelChoice::from_settings(&settings);
         let folders: Vec<(String, std::path::PathBuf)> = self
             .repos
@@ -3500,7 +3499,6 @@ impl Store {
             folders,
             day,
             choice,
-            warp_exe: exe.to_string_lossy().to_string(),
             summaries_dir,
         });
         cx.notify();
@@ -3683,8 +3681,8 @@ impl Store {
         let auto_commit = auto_commit && kind == WandKind::Commit;
         // the gate is checked at the click so a disabled or missing
         // warp-agent reports now; a queued run re-checks when it starts
-        let (exe, choice) = match self.wand_launch() {
-            Ok(launch) => launch,
+        let choice = match self.wand_launch() {
+            Ok(choice) => choice,
             Err(message) => {
                 self.notify_error(message);
                 cx.notify();
@@ -3694,7 +3692,7 @@ impl Store {
         if self.wand_busy.is_some() {
             self.enqueue_wand(kind, folder, auto_commit, pull_range);
         } else {
-            self.start_wand(kind, folder, exe, choice, auto_commit, pull_range);
+            self.start_wand(kind, folder, choice, auto_commit, pull_range);
         }
         cx.notify();
     }
@@ -3793,10 +3791,9 @@ impl Store {
                 continue;
             }
             match self.wand_launch() {
-                Ok((exe, choice)) => self.start_wand(
+                Ok(choice) => self.start_wand(
                     next.kind,
                     next.folder,
-                    exe,
                     choice,
                     next.auto_commit,
                     next.pull_range,
@@ -3815,24 +3812,21 @@ impl Store {
 
     /// What a run needs, or why it cannot start. Checked at the click and
     /// again when a queued request takes the slot.
-    fn wand_launch(
-        &self,
-    ) -> Result<(std::path::PathBuf, warp_station_core::warp::ModelChoice), String> {
+    fn wand_launch(&self) -> Result<warp_station_core::warp::ModelChoice, String> {
         let settings = self.settings();
         if !settings.warp_agent.enable_warp_agent {
             return Err(
                 "Could not generate — warp-agent integration is disabled in settings".to_string(),
             );
         }
-        let Some(exe) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
+        if self.warp_ready().is_none() {
             return Err(
-                "Could not generate — warp-agent is not registered; run the suite installer or `warp-installer register`"
+                "Could not generate — warp-agent-cli is missing; update or reinstall Warp Agent"
                     .to_string(),
             );
-        };
-        Ok((
-            exe,
-            warp_station_core::warp::ModelChoice::from_settings(&settings),
+        }
+        Ok(warp_station_core::warp::ModelChoice::from_settings(
+            &settings,
         ))
     }
 
@@ -3841,7 +3835,6 @@ impl Store {
         &mut self,
         kind: WandKind,
         folder: String,
-        exe: std::path::PathBuf,
         choice: warp_station_core::warp::ModelChoice,
         auto_commit: bool,
         pull_range: Option<(String, String)>,
@@ -3859,7 +3852,6 @@ impl Store {
             folder: std::path::PathBuf::from(folder),
             pull_range,
             choice,
-            warp_exe: exe.to_string_lossy().to_string(),
         });
     }
 
@@ -3911,7 +3903,7 @@ impl Store {
             return;
         }
         match self.wand_launch() {
-            Ok((exe, choice)) => {
+            Ok(choice) => {
                 self.ai_tag_busy.insert(folder.to_string());
                 let existing_tags = self.tag_vocabulary();
                 self.send_net(NetCommand::TagRepos {
@@ -3919,7 +3911,6 @@ impl Store {
                     mode: TagMode::Manual,
                     existing_tags,
                     choice,
-                    warp_exe: exe.to_string_lossy().to_string(),
                 });
                 cx.notify();
             }
@@ -3942,9 +3933,9 @@ impl Store {
         if !settings.repos.auto_tag_with_ai {
             return;
         }
-        let Some(exe) = self.warp_ready() else {
+        if self.warp_ready().is_none() {
             return;
-        };
+        }
         let folders: Vec<std::path::PathBuf> = folders
             .iter()
             .filter(|folder| {
@@ -3963,7 +3954,6 @@ impl Store {
             mode: TagMode::Auto,
             existing_tags,
             choice,
-            warp_exe: exe.to_string_lossy().to_string(),
         });
     }
 
@@ -4001,8 +3991,8 @@ impl Store {
         if !settings.repos.auto_tag_with_ai {
             return;
         }
-        let (exe, choice) = match self.wand_launch() {
-            Ok(launch) => launch,
+        let choice = match self.wand_launch() {
+            Ok(choice) => choice,
             Err(message) => {
                 self.notify_error(message);
                 cx.notify();
@@ -4063,7 +4053,6 @@ impl Store {
             repos,
             existing_tags,
             choice,
-            warp_exe: exe.to_string_lossy().to_string(),
         });
         cx.notify();
     }

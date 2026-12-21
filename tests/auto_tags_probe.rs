@@ -16,6 +16,8 @@ use warp_station_core::scan::ScannedRepo;
 use warp_station_core::settings::SettingsService;
 use warp_station_core::tags::{BatchRepoAssignment, BatchTagAnswer, BatchTagRepo};
 
+mod common;
+
 /// Serializes the HOME-swapping probes in this binary.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -48,16 +50,7 @@ impl ScratchHome {
             std::env::set_var("USERPROFILE", &home);
             std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
         }
-        let registry = home.join(".warp").join("apps.json");
-        std::fs::write(
-            &registry,
-            serde_json::json!({
-                "schema_version": 1,
-                "apps": { "warp-agent": std::env::current_exe().expect("test binary path") }
-            })
-            .to_string(),
-        )
-        .expect("scratch registry");
+        common::install_fake_warp_agent(&home);
         Self { home, saved }
     }
 }

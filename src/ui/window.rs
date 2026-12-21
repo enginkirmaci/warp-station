@@ -1604,6 +1604,7 @@ impl MainWindow {
         let dismiss = self.store.clone();
         let submit = div()
             .id("wand-form-submit")
+            .debug_selector(|| "wand-form-submit".into())
             .a11y_button("Submit the form answer")
             .cursor_pointer()
             .rounded_md()
@@ -1645,6 +1646,7 @@ impl MainWindow {
             .child("Submit");
         let dismiss = div()
             .id("wand-form-dismiss")
+            .debug_selector(|| "wand-form-dismiss".into())
             .a11y_button("Dismiss the wand form")
             .cursor_pointer()
             .px_2()
@@ -1658,6 +1660,7 @@ impl MainWindow {
             .child("Dismiss");
         div()
             .id("wand-form")
+            .debug_selector(|| "wand-form".into())
             .absolute()
             .bottom(px(72.))
             .right_3()
@@ -1738,6 +1741,7 @@ impl MainWindow {
             buttons = buttons.child(
                 div()
                     .id(format!("wand-approval-{decision}"))
+                    .debug_selector(move || format!("wand-approval-{decision}"))
                     .a11y_button(format!("{label} for the wand run"))
                     .cursor_pointer()
                     .rounded_md()
@@ -1757,6 +1761,7 @@ impl MainWindow {
         buttons = buttons.child(
             div()
                 .id("wand-approval-dismiss")
+                .debug_selector(|| "wand-approval-dismiss".into())
                 .a11y_button("Dismiss the wand permission")
                 .cursor_pointer()
                 .px_2()
@@ -1772,6 +1777,7 @@ impl MainWindow {
         Some(
             div()
                 .id("wand-approval")
+                .debug_selector(|| "wand-approval".into())
                 .absolute()
                 .bottom(px(72.))
                 .right_3()

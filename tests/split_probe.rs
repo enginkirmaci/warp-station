@@ -12,6 +12,8 @@ use warp_station_core::git::merge::{MergeOperation, MergeSession};
 use warp_station_core::repo_store::RepoEntry;
 use warp_station_core::settings::RepoSortMode;
 
+mod common;
+
 /// A scratch HOME for the whole probe binary: the suite's app registry and any
 /// other per-user file the window reads resolve there, never the developer's
 /// `~/.warp`.
@@ -938,18 +940,8 @@ fn the_branch_menu_closes_on_escape_and_outside_presses(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_letter_key_runs_its_launcher(cx: &mut TestAppContext) {
     let (store, net_rx) = scratch_store(cx, "letters", vec![entry("alpha", "/probe/alpha")]);
-    let exe = std::env::current_exe().expect("test binary path");
-    let home = std::env::var_os("HOME").expect("scratch home");
-    let registry = PathBuf::from(home).join(".warp").join("apps.json");
-    std::fs::write(
-        &registry,
-        serde_json::json!({
-            "schema_version": 1,
-            "apps": { "warp-agent": exe }
-        })
-        .to_string(),
-    )
-    .expect("scratch registry");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("scratch home"));
+    common::install_fake_warp_agent(&home);
     let cx = open_window(&store, cx);
 
     cx.simulate_keystrokes("shift-a");
@@ -2824,17 +2816,8 @@ fn the_description_wand_runs_on_the_branch_pair(cx: &mut TestAppContext) {
     use warp_station::net::WandKind;
 
     let (store, net_rx) = scratch_store(cx, "new-pull-wand", vec![entry("alpha", "/probe/alpha")]);
-    let exe = std::env::current_exe().expect("test binary path");
-    let home = std::env::var_os("HOME").expect("scratch home");
-    std::fs::write(
-        PathBuf::from(home).join(".warp").join("apps.json"),
-        serde_json::json!({
-            "schema_version": 1,
-            "apps": { "warp-agent": exe }
-        })
-        .to_string(),
-    )
-    .expect("scratch registry");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("scratch home"));
+    common::install_fake_warp_agent(&home);
     seed_github(&store, "/probe/alpha", 1, 0, cx);
     let cx = open_window(&store, cx);
     draw(cx);

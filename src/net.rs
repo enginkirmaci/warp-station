@@ -306,8 +306,8 @@ pub enum NetCommand {
         folder: PathBuf,
         gh_exe: String,
     },
-    /// One AI wand run: the prompt is built here, the turn runs in
-    /// warp-agent over its door (launching it when merely closed).
+    /// One AI wand run: the prompt is built here, the turn runs in the
+    /// headless Warp Agent runtime over its door (ensuring the companion).
     Wand {
         id: String,
         kind: WandKind,
@@ -316,7 +316,6 @@ pub enum NetCommand {
         /// other prompt kinds.
         pull_range: Option<(String, String)>,
         choice: ModelChoice,
-        warp_exe: String,
     },
     /// Stops one live wand run (the progress chip's Cancel). The run answers
     /// with its usual WandDone, so the busy flag always clears.
@@ -333,7 +332,6 @@ pub enum NetCommand {
         /// vocabulary instead of inventing unrelated names.
         existing_tags: Vec<String>,
         choice: ModelChoice,
-        warp_exe: String,
     },
     /// The Settings bulk pass: one prompt for all repositories, README paths
     /// given to warp-agent so it reads them itself, one shared vocabulary and
@@ -346,7 +344,6 @@ pub enum NetCommand {
         /// vocabulary instead of inventing unrelated names.
         existing_tags: Vec<String>,
         choice: ModelChoice,
-        warp_exe: String,
     },
     /// The warp-agent model catalog for one harness through its door (+
     /// cache). Passive: a closed door falls back to the cache, never a launch.
@@ -379,7 +376,6 @@ pub enum NetCommand {
         folders: Vec<(String, PathBuf)>,
         day: chrono::NaiveDate,
         choice: ModelChoice,
-        warp_exe: String,
         summaries_dir: PathBuf,
     },
     /// Opens a repo as a warp-agent workspace (added when missing).
@@ -2222,7 +2218,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 folders,
                 day,
                 choice,
-                warp_exe,
                 summaries_dir,
             } => {
                 let evt_tx = evt_tx.clone();
@@ -2259,15 +2254,23 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         &warp_station_core::opencode::format_repositories_block(&activities),
                     );
 
-                    // the summary runs silently in warp-agent's General
-                    // workspace: the note lands here, nothing surfaces there
-                    let run = match warp_station_core::warp::connect_or_launch(
-                        std::path::Path::new(&warp_exe),
-                        None,
-                    )
-                    .await
-                    {
+                    // the summary runs silently in the headless runtime's
+                    // General workspace: the note lands here, nothing surfaces
+                    // in the Warp Agent window
+                    // A fresh key is minted once for this logical action: the
+                    // Store's run id cannot be the idempotency key because it
+                    // restarts from 1 after a Station restart while runtime
+                    // idempotency records survive.
+                    let action_key = next_ai_key("summary");
+                    let run = match warp_station_core::warp::connect_or_start().await {
                         Ok(mut client) => {
+                            let run = warp_station_core::warp::PromptRun::new(
+                                warp_station_core::warp::GENERAL,
+                                &prompt,
+                                &choice,
+                                true,
+                            )
+                            .with_idempotency(format!("{action_key}-{id}"));
                             let logs = evt_tx.clone();
                             let log_id = id.clone();
                             let approvals = evt_tx.clone();
@@ -2275,10 +2278,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                             let (_kill_tx, kill_rx) = async_channel::unbounded::<()>();
                             client
                                 .run_prompt_with_harness_events(
-                                    warp_station_core::warp::GENERAL,
-                                    &prompt,
-                                    &choice,
-                                    true,
+                                    run,
                                     move |line| {
                                         let _ = logs.send_blocking(UiEvent::WandLog {
                                             wand_id: log_id.clone(),
@@ -2409,14 +2409,19 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 });
             }
             NetCommand::LoadModels { harness, refresh } => {
-                // passive on purpose: loading the catalog must never launch
-                // warp-agent; only runs launch it. A closed door serves the
-                // cache so the settings pickers keep working offline. Spawned
-                // because the door round-trip can take the full command answer
-                // timeout, which must not stall other user actions.
+                // Passive unless the user explicitly asked for a fresh
+                // catalog read: a closed door serves the cache so the settings
+                // pickers keep working offline without starting a daemon.
+                // Spawned because the door round-trip can take the full
+                // command answer timeout, which must not stall other actions.
                 let evt_tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let (catalog, fresh) = match warp_station_core::warp::Client::connect().await {
+                    let connected = if refresh {
+                        warp_station_core::warp::connect_or_start().await
+                    } else {
+                        warp_station_core::warp::Client::connect().await
+                    };
+                    let (catalog, fresh) = match connected {
                         Ok(mut client) => match client.models(&harness, refresh).await {
                             Ok(catalog) => {
                                 warp_station_core::opencode::store_harness_catalog(
@@ -2504,7 +2509,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 folder,
                 pull_range,
                 choice,
-                warp_exe,
             } => {
                 let evt_tx = evt_tx.clone();
                 let wands = wands.clone();
@@ -2521,30 +2525,27 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     .await
                     .unwrap_or_default();
 
-                    // the turn runs silently in warp-agent's General
-                    // workspace, like the daily summary: the prompt carries
-                    // the diff or the tree, so the run needs no repo folder —
-                    // and launching with one would add the repo to
-                    // warp-agent's sidebar, with its own server, just to write
-                    // a message. Station shows the progress and the result;
-                    // warp-agent's own UI stays untouched.
-                    let result = match warp_station_core::warp::connect_or_launch(
-                        std::path::Path::new(&warp_exe),
-                        None,
-                    )
-                    .await
-                    {
+                    // the turn runs silently in the headless runtime's
+                    // General workspace, like the daily summary: the prompt
+                    // carries the diff or the tree, so the run needs no repo
+                    // folder, and nothing surfaces in the Warp Agent window.
+                    let action_key = next_ai_key("wand");
+                    let result = match warp_station_core::warp::connect_or_start().await {
                         Ok(mut client) => {
+                            let run = warp_station_core::warp::PromptRun::new(
+                                warp_station_core::warp::GENERAL,
+                                &prompt,
+                                &choice,
+                                true,
+                            )
+                            .with_idempotency(format!("{action_key}-{id}"));
                             let logs = evt_tx.clone();
                             let log_id = id.clone();
                             let approvals = evt_tx.clone();
                             let approval_id = id.clone();
                             client
                                 .run_prompt_with_harness_events(
-                                    warp_station_core::warp::GENERAL,
-                                    &prompt,
-                                    &choice,
-                                    true,
+                                    run,
                                     move |line| {
                                         let _ = logs.send_blocking(UiEvent::WandLog {
                                             wand_id: log_id.clone(),
@@ -2599,7 +2600,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 mode,
                 existing_tags,
                 choice,
-                warp_exe,
             } => {
                 let evt_tx = evt_tx.clone();
                 let scan_lock = tag_scan_lock.clone();
@@ -2667,18 +2667,15 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                             &existing_tags_text,
                         );
                         if client.is_none() && unreachable.is_none() {
-                            match warp_station_core::warp::connect_or_launch(
-                                std::path::Path::new(&warp_exe),
-                                None,
-                            )
-                            .await
-                            {
+                            match warp_station_core::warp::connect_or_start().await {
                                 Ok(connected) => client = Some(connected),
                                 Err(err) => unreachable = Some(format!("{err:#}")),
                             }
                         }
                         let result = match (client.as_mut(), unreachable.as_deref()) {
-                            (Some(client), _) => run_tag_prompt(client, &prompt, &choice).await,
+                            (Some(client), _) => {
+                                run_tag_prompt(client, &prompt, &choice, next_ai_key("tags")).await
+                            }
                             (None, Some(err)) => Err(err.to_string()),
                             (None, None) => Err("warp-agent is unavailable".to_string()),
                         };
@@ -2725,7 +2722,6 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                 repos,
                 existing_tags,
                 choice,
-                warp_exe,
             } => {
                 let evt_tx = evt_tx.clone();
                 let scan_lock = tag_scan_lock.clone();
@@ -2767,12 +2763,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                         &lines,
                         &existing_tags_text,
                     );
-                    let mut client = match warp_station_core::warp::connect_or_launch(
-                        std::path::Path::new(&warp_exe),
-                        None,
-                    )
-                    .await
-                    {
+                    let mut client = match warp_station_core::warp::connect_or_start().await {
                         Ok(connected) => connected,
                         Err(err) => {
                             let _ = evt_tx.send_blocking(UiEvent::TagBatchDone {
@@ -2785,6 +2776,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     // one attempt plus one retry: a partial or unreadable
                     // answer gets a second chance, then the rows it did carry
                     // still reach the table
+                    let action_key = next_ai_key("tags-batch");
                     let mut answer = None;
                     let mut partial: Option<warp_station_core::tags::BatchTagAnswer> = None;
                     let mut last_error = "the batch answer could not be parsed".to_string();
@@ -2810,7 +2802,8 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                                 "{prompt}\n\nYour previous reply could not be used. Reply again with ONLY the required JSON object and include every repository id from the list above.{missing_note}"
                             )
                         };
-                        match run_tag_prompt(&mut client, &attempt_prompt, &choice).await {
+                        let key = format!("{action_key}-{attempt}");
+                        match run_tag_prompt(&mut client, &attempt_prompt, &choice, key).await {
                             Ok(text) => match warp_station_core::tags::parse_batch_tags(&text) {
                                 Some(parsed) => {
                                     let complete = expected_ids
@@ -3186,19 +3179,35 @@ async fn run_tag_prompt(
     client: &mut warp_station_core::warp::Client,
     prompt: &str,
     choice: &ModelChoice,
+    idempotency: String,
 ) -> Result<String, String> {
     let (_kill_tx, kill_rx) = async_channel::unbounded::<()>();
+    let run = warp_station_core::warp::PromptRun::new(
+        warp_station_core::warp::GENERAL,
+        prompt,
+        choice,
+        true,
+    )
+    .with_idempotency(idempotency);
     client
-        .run_prompt(
-            warp_station_core::warp::GENERAL,
-            prompt,
-            choice,
-            true,
-            |_| {},
-            kill_rx,
-        )
+        .run_prompt(run, |_| {}, kill_rx)
         .await
         .map_err(|err| format!("{err:#}"))
+}
+
+/// A globally unique idempotency key for one background action. Runtime
+/// idempotency survives Station restarts and Store event ids restart at 1,
+/// so neither the event id nor a process-local counter may be the whole key:
+/// the wall-clock nanos plus the process id and a process-local sequence stay
+/// unique across restarts and concurrent actions.
+fn next_ai_key(kind: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("warp-station-{kind}-{}-{nanos}-{seq}", std::process::id())
 }
 
 /// Builds a wand prompt for the kind from local git state.
@@ -3784,8 +3793,9 @@ mod tests {
         std::fs::write(dir.path().join("ipc.port"), format!("{port}\n")).unwrap();
         std::fs::write(dir.path().join("ipc.token"), "test-token\n").unwrap();
 
-        // one door connection: auth, answer the status snapshot (echoing the
-        // request's id), hang up — the hang-up ends the cycle's ride loop
+        // one door connection: auth, protocol-4 ping, answer the status
+        // snapshot (echoing the request's id), hang up — the hang-up ends the
+        // cycle's ride loop
         let door = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read_half, mut write_half) = stream.into_split();
@@ -3793,6 +3803,19 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             write_half.write_all(b"{\"ok\": true}\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let ping: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let pong = serde_json::json!({
+                "id": ping.get("id").cloned().unwrap_or(serde_json::json!(0)),
+                "ok": true,
+                "version": warpui_kit_platform::door::PROTOCOL,
+                "app": "warp-agent",
+            });
+            write_half
+                .write_all(format!("{pong}\n").as_bytes())
+                .await
+                .unwrap();
             line.clear();
             reader.read_line(&mut line).await.unwrap();
             let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();

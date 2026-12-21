@@ -7,6 +7,8 @@ use warp_station::net::{NetCommand, TemplateOp};
 use warp_station::store::Store;
 use warp_station::ui::settings::SettingsPage;
 
+mod common;
+
 /// Serializes the HOME-swapping probes against each other.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -760,20 +762,10 @@ fn the_model_refresh_asks_the_door_for_a_fresh_catalog(cx: &mut TestAppContext) 
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     }
 
-    // warp_ready() reads the suite's app registry; the test binary is a real
-    // executable, so the probe exercises the door path instead of the
-    // disabled/failed branch
-    let exe = std::env::current_exe().expect("the test binary path");
-    let registry = home.join(".warp").join("apps.json");
-    std::fs::write(
-        &registry,
-        serde_json::json!({
-            "schema_version": 1,
-            "apps": { "warp-agent": exe }
-        })
-        .to_string(),
-    )
-    .expect("scratch registry");
+    // warp_ready() reads the companion beside the registry's warp-agent; the
+    // probe installs a fake GUI + companion, so it exercises the door path
+    // instead of the disabled/missing branch.
+    common::install_fake_warp_agent(&home);
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(
         &scratch,

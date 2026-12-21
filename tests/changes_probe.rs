@@ -7,6 +7,8 @@ use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
 
+mod common;
+
 /// Serializes the HOME-swapping new-branch probe against its siblings.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -43,16 +45,7 @@ impl ScratchHome {
             std::env::set_var("USERPROFILE", &home);
             std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
         }
-        let registry = home.join(".warp").join("apps.json");
-        std::fs::write(
-            &registry,
-            serde_json::json!({
-                "schema_version": 1,
-                "apps": { "warp-agent": std::env::current_exe().expect("test binary path") }
-            })
-            .to_string(),
-        )
-        .expect("scratch registry");
+        common::install_fake_warp_agent(&home);
         Self { home, saved }
     }
 }

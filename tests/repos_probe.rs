@@ -10,6 +10,8 @@ use warp_station::store::projection::ProjectedRow;
 use warp_station::ui::window::MainWindow;
 use warp_station_core::repo_store::RepoEntry;
 
+mod common;
+
 /// Points HOME at a scratch folder: `Store::new` reads the settings file under
 /// it, and what a probe saves must never reach the developer's real one.
 fn scratch_home() {
@@ -18,18 +20,9 @@ fn scratch_home() {
         let home =
             std::env::temp_dir().join(format!("warp-station-repos-probe-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".warp")).expect("scratch home");
-        // The suite's app registry names the warp-agent executable for every
-        // AI gate in these probes; the test binary is a real file.
-        let registry = home.join(".warp").join("apps.json");
-        std::fs::write(
-            &registry,
-            serde_json::json!({
-                "schema_version": 1,
-                "apps": { "warp-agent": std::env::current_exe().expect("test binary path") }
-            })
-            .to_string(),
-        )
-        .expect("scratch registry");
+        // The suite's app registry names a fake warp-agent GUI with its
+        // companion beside it for every AI gate in these probes.
+        common::install_fake_warp_agent(&home);
         // SAFETY: process-global env; every probe here calls this first.
         // USERPROFILE too: Windows resolves the data root from it first, and
         // a HOME-only redirect leaves the real ~/.warp live for a save.

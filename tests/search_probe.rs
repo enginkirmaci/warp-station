@@ -10,6 +10,8 @@ use warp_station::ui::window::MainWindow;
 use warp_station_core::code_search::CodeHit;
 use warp_station_core::repo_store::RepoEntry;
 
+mod common;
+
 /// A scratch HOME for the whole probe binary: the suite's app registry and any
 /// other per-user file the window reads resolve there, never the developer's
 /// `~/.warp`.
@@ -222,18 +224,8 @@ fn titlebar_side_columns_stay_balanced(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let exe = std::env::current_exe().expect("test binary path");
-    let home = std::env::var_os("HOME").expect("scratch home");
-    let registry = PathBuf::from(home).join(".warp").join("apps.json");
-    std::fs::write(
-        &registry,
-        serde_json::json!({
-            "schema_version": 1,
-            "apps": { "warp-agent": exe }
-        })
-        .to_string(),
-    )
-    .expect("scratch registry");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("scratch home"));
+    common::install_fake_warp_agent(&home);
     let json = r#"{"schema_version": 1, "opencode": {"enable_opencode": true}, "warp_agent": {"enable_warp_agent": true}}"#;
     let scratch = std::env::temp_dir().join(format!(
         "warp-station-probe-titlebar-{}.json",

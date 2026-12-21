@@ -160,7 +160,15 @@ impl FakeDoor {
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve(stream, &token, &log),
+                        Ok((stream, _)) => {
+                            // The status watcher keeps one connection open for
+                            // its push stream; the UI action arrives on a
+                            // second connection. Serve each connection on its
+                            // own thread so neither can starve the other.
+                            let token = token.clone();
+                            let log = log.clone();
+                            std::thread::spawn(move || serve(stream, &token, &log));
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -216,17 +224,33 @@ fn serve(stream: std::net::TcpStream, token: &str, log: &Mutex<Vec<serde_json::V
     if writer.write_all(b"{\"ok\":true}\n").is_err() {
         return;
     }
-    let mut request = String::new();
-    if reader.read_line(&mut request).is_err() {
-        return;
+    loop {
+        let mut request = String::new();
+        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(request.trim()) else {
+            return;
+        };
+        let id = request.get("id").and_then(|id| id.as_u64()).unwrap_or(1);
+        log.lock().expect("log").push(request.clone());
+        let cmd = request
+            .get("cmd")
+            .and_then(|cmd| cmd.as_str())
+            .unwrap_or_default();
+        let payload = match cmd {
+            "ping" => serde_json::json!({
+                "version": warpui_kit_platform::door::PROTOCOL,
+                "app": "warp-agent",
+            }),
+            "status" => serde_json::json!({"workspaces": []}),
+            _ => serde_json::json!({}),
+        };
+        let frame = door::answer_frame(id, Ok(payload));
+        if writer.write_all(format!("{frame}\n").as_bytes()).is_err() {
+            return;
+        }
     }
-    let Ok(request) = serde_json::from_str::<serde_json::Value>(request.trim()) else {
-        return;
-    };
-    let id = request.get("id").and_then(|id| id.as_u64()).unwrap_or(1);
-    log.lock().expect("log").push(request.clone());
-    let frame = door::answer_frame(id, Ok(serde_json::json!({})));
-    let _ = writer.write_all(format!("{frame}\n").as_bytes());
 }
 
 #[test]
