@@ -63,8 +63,10 @@ pub struct ReposPage {
     sort_trigger: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     /// The detail head's trigger pair, shared with the views it draws.
     head_triggers: HeadTriggers,
-    /// Ctrl+\\ on the Repositories tab: the list is out of the way.
-    list_hidden: bool,
+    /// The Repositories tab's list toggle. `Auto` keeps the default (open,
+    /// except a wide detail tab on a compact window closes it on its own);
+    /// `Shown`/`Hidden` are the user's own choice and override that default.
+    home_list: HomeList,
     /// Ctrl+\\ inside a repo tab: the list is back.
     list_in_tab: bool,
     /// Keeps the active tab in view when the strip overflows.
@@ -87,6 +89,17 @@ pub struct ReposPage {
     /// The pointer card's keyboard owner; focused while it is up so Escape
     /// takes it down.
     menu_focus: FocusHandle,
+}
+
+/// The Repositories tab's list state. A repo tab is separate: it hides the
+/// list unless the user asked for it, and an asked-for list is never
+/// auto-hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HomeList {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
 }
 
 /// A page-level card opened by a right press, anchored where the pointer was.
@@ -165,7 +178,7 @@ impl ReposPage {
             tag_trigger: Rc::new(Cell::new(None)),
             sort_trigger: Rc::new(Cell::new(None)),
             head_triggers: HeadTriggers::default(),
-            list_hidden: false,
+            home_list: HomeList::Auto,
             strip_scroll: ScrollHandle::new(),
             strip_active: None,
             list_in_tab: false,
@@ -337,31 +350,46 @@ impl ReposPage {
     }
 
     /// Ctrl+\\ and the title bar's toggle: the list follows the view it is on.
-    pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_list(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.store.read(cx).active_repo_tab.is_some() {
             self.list_in_tab = !self.list_in_tab;
         } else {
-            self.list_hidden = !self.list_hidden;
+            // flip what is on screen, so the toggle can reopen the list the
+            // compact default closed
+            self.home_list = if self.list_visible(window, cx) {
+                HomeList::Hidden
+            } else {
+                HomeList::Shown
+            };
         }
         cx.notify();
     }
 
-    /// Whether the list pane draws. A repo tab hides it unless asked back; a
-    /// wide tab hides it on a narrow window. The title bar's toggle reads it
-    /// to pick its glyph and its verb.
+    /// Whether the list pane draws. A repo tab hides it unless asked back,
+    /// and an asked-for list stays open at every width and on every detail
+    /// tab: the toggle is the only way it opens there, so the compact window's
+    /// default cannot take it away. On the Repositories tab the list is open
+    /// unless the user closed it; a wide tab on a compact window closes it
+    /// only while the choice is still the default. The title bar's toggle
+    /// reads it to pick its glyph and its verb.
     pub fn list_visible(&self, window: &Window, cx: &App) -> bool {
         let store = self.store.read(cx);
-        let wide_tab = matches!(
-            store.active_detail_tab(),
-            crate::store::WorkspaceTab::Changes | crate::store::WorkspaceTab::History
-        );
-        let compact = window.viewport_size().width < px(shell::scaled(shell::COMPACT_WINDOW_WIDTH));
-        let wanted = if store.active_repo_tab.is_some() {
-            self.list_in_tab
-        } else {
-            !self.list_hidden
-        };
-        wanted && !(wide_tab && compact)
+        if store.active_repo_tab.is_some() {
+            return self.list_in_tab;
+        }
+        match self.home_list {
+            HomeList::Shown => true,
+            HomeList::Hidden => false,
+            HomeList::Auto => {
+                let wide_tab = matches!(
+                    store.active_detail_tab(),
+                    crate::store::WorkspaceTab::Changes | crate::store::WorkspaceTab::History
+                );
+                let compact =
+                    window.viewport_size().width < px(shell::scaled(shell::COMPACT_WINDOW_WIDTH));
+                !(wide_tab && compact)
+            }
+        }
     }
 
     pub fn close_repo_menu(&mut self, cx: &mut Context<Self>) {

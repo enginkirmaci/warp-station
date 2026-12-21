@@ -1960,7 +1960,8 @@ impl MainWindow {
             .any(|context| context.contains("Input"));
         match key {
             "\\" => {
-                self.repos_page.update(cx, |page, cx| page.toggle_list(cx));
+                self.repos_page
+                    .update(cx, |page, cx| page.toggle_list(window, cx));
                 true
             }
             "t" => self.open_selected_in_tab(cx),
@@ -2371,7 +2372,8 @@ impl MainWindow {
                 self.store.update(cx, |s, cx| s.refresh_panel(cx));
             }
             PaletteAction::ToggleRepoList => {
-                self.repos_page.update(cx, |page, cx| page.toggle_list(cx));
+                self.repos_page
+                    .update(cx, |page, cx| page.toggle_list(window, cx));
             }
             PaletteAction::OpenNotes => self.launch_notes(None, cx),
             PaletteAction::NewRepoTab => {
@@ -3210,8 +3212,9 @@ impl MainWindow {
                         "icons/icon-panel-left-off.svg"
                     },
                     show_tooltips,
-                    cx.listener(|this, _, _, cx| {
-                        this.repos_page.update(cx, |page, cx| page.toggle_list(cx));
+                    cx.listener(|this, _, window, cx| {
+                        this.repos_page
+                            .update(cx, |page, cx| page.toggle_list(window, cx));
                     }),
                 ))
                 .child(shell::bar_separator())

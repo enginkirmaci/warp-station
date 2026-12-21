@@ -4492,6 +4492,77 @@ fn the_list_toggle_follows_the_view_it_is_on(cx: &mut TestAppContext) {
     );
 }
 
+/// On the Repositories tab a compact window closes the default list on a wide
+/// detail tab, but the toggle must be able to reopen it and that explicit
+/// show must hold across detail tabs.
+#[gpui::test]
+fn a_compact_wide_tab_hides_only_the_default_list(cx: &mut TestAppContext) {
+    let (_store, cx) = two_repos(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(760.)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the Repositories list starts open"
+    );
+    click(cx, "detail-tab-changes");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "a wide tab on a compact window hides the default list"
+    );
+    click(cx, "list-toggle");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the toggle reopens it on a compact wide tab"
+    );
+    click(cx, "detail-tab-overview");
+    click(cx, "detail-tab-changes");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the explicit show holds across detail tabs"
+    );
+    click(cx, "list-toggle");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "a second toggle closes it"
+    );
+}
+
+/// A compact window must not take away a list the user asked for inside a
+/// repo tab — not when the tab switches to a wide detail view, and not when
+/// another repo opens in its own tab.
+#[gpui::test]
+fn an_open_list_in_a_repo_tab_survives_a_compact_wide_tab(cx: &mut TestAppContext) {
+    let (store, cx) = two_repos(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(760.)));
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-t");
+    draw(cx);
+    assert_eq!(active_tab(&store, cx).as_deref(), Some("/probe/alpha"));
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "a repo tab starts with the list hidden"
+    );
+    click(cx, "list-toggle");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the toggle opens it"
+    );
+    click(cx, "detail-tab-changes");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "switching to a wide tab keeps the open list on a compact window"
+    );
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.open_repo_tab("/probe/beta", cx);
+    });
+    draw(cx);
+    assert_eq!(active_tab(&store, cx).as_deref(), Some("/probe/beta"));
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "opening another repo as a tab keeps the open list"
+    );
+}
+
 #[gpui::test]
 fn the_rail_moves_between_sections(cx: &mut TestAppContext) {
     let (_store, cx) = two_repos(cx);
