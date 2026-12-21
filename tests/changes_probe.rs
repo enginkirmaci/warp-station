@@ -1035,8 +1035,8 @@ fn a_failed_generation_disarms_generate_and_commit(cx: &mut TestAppContext) {
         }
     }
 
-    // the scratch registry names the test binary as warp-agent, so the wand
-    // gate opens without a warp-agent install
+    // the fixture installs a fake warp-agent GUI with its companion, so the
+    // wand gate opens without a real Warp Agent install
     let settings =
         std::env::temp_dir().join(format!("warp-station-probe-wand-{}", std::process::id()));
     std::fs::write(

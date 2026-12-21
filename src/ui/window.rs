@@ -1680,7 +1680,7 @@ impl MainWindow {
                     .text_size(px(theme::font_body()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child(format!("warp-agent asks: {title}")),
+                    .child(format!("Warp Agent asks: {title}")),
             )
             .child(rows)
             .child(
@@ -1797,7 +1797,7 @@ impl MainWindow {
                         .text_size(px(theme::font_body()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text())
-                        .child(format!("warp-agent needs permission: {action}")),
+                        .child(format!("Warp Agent needs permission: {action}")),
                 )
                 .when(!message.is_empty(), |card| {
                     card.child(
@@ -3346,9 +3346,8 @@ impl MainWindow {
                                     })
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
-                                            this.store.update(cx, |s, cx| {
-                                                s.open_in_warp("general".into(), cx)
-                                            });
+                                            this.store
+                                                .update(cx, |s, cx| s.open_warp_agent_window(cx));
                                         },
                                     )),
                                 )

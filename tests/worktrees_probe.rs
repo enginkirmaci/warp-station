@@ -12,6 +12,8 @@ use warp_station::store::{Store, WorkspaceTab};
 use warp_station_core::repo_store::RepoEntry;
 use warpui_kit_platform::door;
 
+mod common;
+
 /// One scratch home per binary: `Store` and the door client both read paths
 /// under it, and nothing may reach the developer's real `~/.warp`.
 fn scratch_home() {
@@ -28,6 +30,7 @@ fn scratch_home() {
             #[cfg(windows)]
             std::env::set_var("USERPROFILE", &home);
         };
+        common::install_fake_warp_agent(&home);
     });
 }
 
@@ -243,7 +246,7 @@ fn serve(stream: std::net::TcpStream, token: &str, log: &Mutex<Vec<serde_json::V
                 "version": warpui_kit_platform::door::PROTOCOL,
                 "app": "warp-agent",
             }),
-            "status" => serde_json::json!({"workspaces": []}),
+            "status" => serde_json::json!({"workspaces": [], "gui_attached": true}),
             _ => serde_json::json!({}),
         };
         let frame = door::answer_frame(id, Ok(payload));
@@ -268,13 +271,12 @@ fn the_chat_button_sends_new_chat_for_the_worktree() {
     let folder = folder.to_string_lossy().to_string();
 
     let (_handle, cmd_tx, evt_rx) = spawn_net_thread();
+    let gui = warpui_kit_platform::sibling::launch_path("warp-agent")
+        .expect("the fake Warp Agent GUI is registered");
     cmd_tx
         .send_blocking(NetCommand::WorktreeNewChat {
             folder: folder.clone(),
-            warp_exe: std::env::current_exe()
-                .expect("probe exe")
-                .to_string_lossy()
-                .to_string(),
+            warp_exe: gui.to_string_lossy().to_string(),
         })
         .expect("send");
 

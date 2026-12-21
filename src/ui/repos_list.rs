@@ -596,7 +596,7 @@ fn repo_row(
                     .size(px(7.))
                     .bg(theme::SUCCESS_BRIGHT),
                 facts.show_tooltips,
-                SharedString::from(format!("warp-agent is running: {titles}")),
+                SharedString::from(format!("Warp Agent is running: {titles}")),
             ))
         });
 

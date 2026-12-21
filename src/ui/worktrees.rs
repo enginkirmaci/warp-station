@@ -63,7 +63,7 @@ impl WorktreeVerb {
         let branch = row.branch.clone();
         match self {
             Self::ChatHere => ActionSpec::new("worktree-menu-chat", "Chat here")
-                .effect(format!("Start a warp-agent chat in {branch}"))
+                .effect(format!("Start a Warp Agent chat in {branch}"))
                 .icon("icons/icon-agent-sparkle.svg"),
             Self::OpenFolder => ActionSpec::new("worktree-menu-folder", "Open folder")
                 .effect(format!("Open the {branch} checkout in the file manager"))
@@ -259,7 +259,7 @@ impl Render for WorktreesView {
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
                             .child(
-                                "Start a chat with the worktree toggle on in warp-agent and \
+                                "Start a chat with the worktree toggle on in Warp Agent and \
                                  its checkout appears here.",
                             ),
                     ),

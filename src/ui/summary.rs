@@ -250,11 +250,43 @@ fn file_name(path: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// The empty/readiness copy and its probe selector. The switch and the
+/// companion are separate states: off is a Settings action, while on with no
+/// `warp-agent-cli` beside the GUI is a runtime repair.
+fn summary_empty_copy(
+    warp_enabled: bool,
+    available: bool,
+    files_empty: bool,
+) -> (&'static str, &'static str) {
+    if !warp_enabled {
+        (
+            "Summaries run in the headless Warp Agent runtime. Enable Warp Agent in Settings.",
+            "summary-message-disabled",
+        )
+    } else if !available {
+        (
+            "Summaries run in the headless Warp Agent runtime, but warp-agent-cli is missing. Update or reinstall Warp Agent.",
+            "summary-message-runtime-missing",
+        )
+    } else if files_empty {
+        (
+            "Summarize yesterday to write the first one.",
+            "summary-message-empty",
+        )
+    } else {
+        ("Pick a summary from the list.", "summary-message-pick")
+    }
+}
+
 impl Render for SummaryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let (busy, available) = {
+        let (busy, available, warp_enabled) = {
             let store = self.store.read(cx);
-            (store.summary_busy, store.wand_available())
+            (
+                store.summary_busy,
+                store.wand_available(),
+                store.settings_with(|settings| settings.warp_agent.enable_warp_agent),
+            )
         };
         if !self.loaded || (self.was_busy && !busy) {
             self.reload(cx);
@@ -262,6 +294,8 @@ impl Render for SummaryPage {
         self.was_busy = busy;
 
         let files = self.files.clone();
+        let (empty_message, empty_selector) =
+            summary_empty_copy(warp_enabled, available, files.is_empty());
         let mut rows = div()
             .id("summary-list")
             .flex_1()
@@ -429,15 +463,13 @@ impl Render for SummaryPage {
                     }
                 }
                 None => div()
+                    .id("summary-message")
+                    .debug_selector(move || empty_selector.into())
+                    .role(gpui::Role::Label)
+                    .aria_label(empty_message)
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_dim())
-                    .child(if !available {
-                        "Summaries run through warp-agent. Turn it on in Settings."
-                    } else if files.is_empty() {
-                        "Summarize yesterday to write the first one."
-                    } else {
-                        "Pick a summary from the list."
-                    })
+                    .child(empty_message)
                     .into_any_element(),
             });
 
@@ -448,5 +480,33 @@ impl Render for SummaryPage {
                 .child(list.child(resize::handle(Pane::PageList)))
                 .child(shell::detail_pane().child(head).child(body)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_empty_copy;
+
+    #[test]
+    fn summary_empty_copy_distinguishes_disabled_from_missing_companion() {
+        let (disabled, disabled_id) = summary_empty_copy(false, false, true);
+        assert_eq!(disabled_id, "summary-message-disabled");
+        assert!(disabled.contains("Enable Warp Agent in Settings"));
+        assert!(!disabled.contains("warp-agent-cli"));
+
+        let (missing, missing_id) = summary_empty_copy(true, false, true);
+        assert_eq!(missing_id, "summary-message-runtime-missing");
+        assert!(missing.contains("warp-agent-cli"));
+        assert!(missing.contains("Update or reinstall Warp Agent"));
+        assert!(!missing.contains("Enable Warp Agent in Settings"));
+
+        assert_eq!(
+            summary_empty_copy(true, true, true).0,
+            "Summarize yesterday to write the first one."
+        );
+        assert_eq!(
+            summary_empty_copy(true, true, false).0,
+            "Pick a summary from the list."
+        );
     }
 }

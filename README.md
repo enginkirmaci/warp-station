@@ -49,9 +49,23 @@ the usual Wayland/Vulkan development packages.
   files from the focused diff body. In the Changes file list, `Space` stages or
   unstages the cursor row and moves to the next file.
 - **The AI surface** — the commit-message and README wands, the daily summary,
-  the harness/model/variant catalog — runs in Warp Agent. A missing Warp Agent
-  binary turns those features off; a merely closed one is launched on demand.
-  Wand runs appear as real Warp Agent chats in the repository's workspace.
+  README tagging and the harness/model/variant catalog — runs in the headless
+  [Warp Agent](https://github.com/enginkirmaci/warp-agent) runtime
+  (`warp-agent-cli`). Background actions start the headless runtime on demand
+  and never open a Warp Agent window; passive status/model reads stay passive.
+  The companion must sit beside the registered `warp-agent` GUI: with no
+  `warp-agent-cli`, those features are off and the readiness copy names
+  `warp-agent-cli` and asks to update or reinstall Warp Agent. Readiness
+  checks only that the companion file exists, so a stale executable is not
+  detected there; when an action connects, a live old/unknown door is refused
+  with restart/update Warp Agent guidance, never the missing-companion copy.
+  Explicit window actions — **Open in Warp Agent** and a worktree's **Chat
+  here** — ensure the runtime, then launch or attach the Warp Agent GUI and
+  hand it the workspace or chat; if the window cannot open, Station says so
+  once instead of pretending success. A folder launch assumes the GUI opens
+  that folder and reports success once it attaches without a duplicate open.
+  The titlebar **Open Warp Agent** tile launches the GUI directly and relies
+  on the GUI's single-instance behavior to focus an existing window.
 - **The Pomodoro page** is a live view of the sibling
   [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) timer: the
   countdown, phase, cycle dots and the day's focus counts, with Start/Pause and
@@ -59,7 +73,8 @@ the usual Wayland/Vulkan development packages.
   notifications live there, never here.
 - **Worktrees** for a repository are listed with their branch, path,
   uncommitted count and distance from upstream; a chat can be started inside
-  one with a single door call.
+  one by opening the Warp Agent window on that checkout and sending one
+  `new-chat` call for the checkout folder.
 - **Keyboard-first**: `?` opens the shortcut sheet, `Shift`+letter launches an
   app, and every list's right edge drags.
 

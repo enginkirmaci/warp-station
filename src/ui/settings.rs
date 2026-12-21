@@ -114,7 +114,7 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 10] = [
         "Apps and tools",
         "settings-ai",
         "AI",
-        "warp-agent, models and prompt templates",
+        "Warp Agent runtime, models and prompt templates",
     ),
     (
         Section::SuiteApps,
@@ -1740,7 +1740,7 @@ impl SettingsPage {
                     "set-auto-tag-ai",
                     "Tag repositories with AI",
                     "settings-row-Tag repositories with AI".to_string(),
-                    "When a repository is added, tag it from its README with warp-agent; folder and language tags are assigned at the same time",
+                    "When a repository is added, tag it from its README with the Warp Agent runtime; folder and language tags are assigned at the same time",
                     self.auto_tag_with_ai,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -1794,7 +1794,7 @@ impl SettingsPage {
                     rows.row_with_desc(
                         "settings-row-Tag all repositories",
                         "Tag all repositories",
-                        "Read every repository's README with warp-agent and propose new tags; all tags are replaced once you approve the table below",
+                        "Read every repository's README with the Warp Agent runtime and propose new tags; all tags are replaced once you approve the table below",
                         control,
                         false,
                     );
@@ -2050,7 +2050,7 @@ impl SettingsPage {
                 // prompt templates it runs
                 rows.switch_row(
                     "set-warp-agent",
-                    "Enable warp-agent",
+                    "Enable Warp Agent",
                     "settings-row-Enable warp-agent".to_string(),
                     self.warp_enabled,
                     rows.is_empty(),
@@ -2297,7 +2297,7 @@ impl SettingsPage {
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_dim())
                             .child(if running {
-                                "Tagging… warp-agent is reading the repositories in one pass"
+                                "Tagging… the Warp Agent runtime is reading the repositories in one pass"
                                     .to_string()
                             } else {
                                 format!("{total} repositories — review the proposed tags before applying")
@@ -3108,7 +3108,7 @@ fn model_data(
     if models.is_empty() {
         rows.push(PickerRow::Message {
             id: "model-message".into(),
-            label: "No models for this harness. Start warp-agent, then refresh.".to_string(),
+            label: "No models for this harness. Start warp-agent-cli, then refresh.".to_string(),
         });
     } else {
         let mut last_provider = String::new();

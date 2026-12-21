@@ -383,6 +383,12 @@ pub enum NetCommand {
         folder: PathBuf,
         warp_exe: String,
     },
+    /// Raises the Warp Agent window without a workspace handoff (the titlebar
+    /// action). Launches/focuses the registered GUI directly; the headless
+    /// companion is not required.
+    WarpAgentWindow {
+        warp_exe: String,
+    },
     /// One repository's worktrees for the Worktrees tab: the kit's listing and
     /// a git probe per checkout.
     Worktrees {
@@ -2677,7 +2683,7 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                                 run_tag_prompt(client, &prompt, &choice, next_ai_key("tags")).await
                             }
                             (None, Some(err)) => Err(err.to_string()),
-                            (None, None) => Err("warp-agent is unavailable".to_string()),
+                            (None, None) => Err("Warp Agent is unavailable".to_string()),
                         };
                         match result {
                             Ok(answer) => {
@@ -2908,18 +2914,12 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             NetCommand::WorktreeNewChat { folder, warp_exe } => {
                 let evt_tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let result = match warp_station_core::warp::connect_or_launch(
+                    let result = warp_station_core::warp::new_chat_window(
                         std::path::Path::new(&warp_exe),
-                        Some(std::path::Path::new(&folder)),
+                        &folder,
                     )
                     .await
-                    {
-                        Ok(mut client) => client
-                            .new_chat(&folder)
-                            .await
-                            .map_err(|err| format!("{err:#}")),
-                        Err(err) => Err(format!("{err:#}")),
-                    };
+                    .map_err(|err| format!("{err:#}"));
                     let _ = evt_tx
                         .send(UiEvent::WarpChatStarted {
                             folder,
@@ -2938,21 +2938,28 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
             NetCommand::WarpOpen { folder, warp_exe } => {
                 let evt_tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let result = match warp_station_core::warp::connect_or_launch(
+                    let result = warp_station_core::warp::open_workspace_window(
                         std::path::Path::new(&warp_exe),
-                        Some(&folder),
+                        &folder,
                     )
                     .await
-                    {
-                        Ok(mut client) => client
-                            .open_workspace(&folder)
-                            .await
-                            .map_err(|err| format!("{err:#}")),
-                        Err(err) => Err(format!("{err:#}")),
-                    };
+                    .map_err(|err| format!("{err:#}"));
                     let _ = evt_tx.send_blocking(UiEvent::WarpOpened {
                         folder: folder.to_string_lossy().to_string(),
                         error: result.err(),
+                    });
+                });
+            }
+            NetCommand::WarpAgentWindow { warp_exe } => {
+                let evt_tx = evt_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = warp_station_core::warp::launch_gui_window(
+                        std::path::Path::new(&warp_exe),
+                        None,
+                    );
+                    let _ = evt_tx.send_blocking(UiEvent::WarpOpened {
+                        folder: "general".into(),
+                        error: result.err().map(|err| format!("{err:#}")),
                     });
                 });
             }

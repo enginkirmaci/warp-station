@@ -179,8 +179,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_POLL: Duration = Duration::from_millis(50);
 /// Every sleep/timeout passed to the network or timer APIs must be positive.
 const MIN_WAIT: Duration = Duration::from_millis(1);
-/// How long a UI-action launch-and-connect attempt keeps polling the door.
-const LAUNCH_DEADLINE: Duration = Duration::from_secs(15);
+/// How long a window action waits for the registered Warp Agent GUI to attach
+/// after it is launched.
+pub const UI_ATTACH_DEADLINE: Duration = Duration::from_secs(15);
+/// Poll cadence while a window action waits for the GUI attachment.
+const UI_ATTACH_POLL: Duration = Duration::from_millis(200);
 /// How long a cancelled run waits for the door's final answer. The door
 /// persists the cancel intent, but a wedged or half-closed connection may never
 /// deliver the terminal frame; the client must not wait forever.
@@ -629,6 +632,26 @@ impl Client {
                 .cloned()
                 .unwrap_or(Value::Array(Vec::new()))
         })
+    }
+
+    /// Whether a Warp Agent window is currently attached to the door. Protocol
+    /// 4 exposes this in every `status` payload; a door without the field is
+    /// treated as unattached.
+    pub async fn gui_attached(&mut self) -> Result<bool> {
+        self.gui_attached_within(ANSWER_TIMEOUT).await
+    }
+
+    /// [`Self::gui_attached`] bounded by the caller's remaining budget. UI
+    /// actions use this so a silent door cannot outlive their attach deadline.
+    pub async fn gui_attached_within(&mut self, timeout: Duration) -> Result<bool> {
+        let answer =
+            tokio::time::timeout(timeout.max(MIN_WAIT), self.request(cmd::STATUS, json!({})))
+                .await
+                .map_err(|_| anyhow!("warp-agent did not answer status in time"))??;
+        Ok(answer
+            .get("gui_attached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     /// The protocol version this door speaks.
@@ -1087,24 +1110,10 @@ fn agent_error(error: AgentError) -> anyhow::Error {
     }
 }
 
-/// Legacy UI-action helper: connect to an existing protocol-4 door, or launch
-/// the Warp Agent GUI executable (`exe`, optionally with `folder`) and poll
-/// for the door it opens. It launches the GUI only — it does not resolve or
-/// ensure the headless `warp-agent-cli` companion and does not handle
-/// `gui-required:`/`gui-disconnected:` replies, so the UI-action path still
-/// needs the full ensure-CLI + attach/launch-GUI flow. Background AI work uses
-/// [`connect_or_start`] and never calls this. An old/unknown door is rejected
-/// instead of being replaced by a launch.
-pub async fn connect_or_launch(exe: &Path, folder: Option<&Path>) -> Result<Client> {
-    let failure =
-        match open_client_in(&config_dir(), &registry::file(), false, HANDSHAKE_TIMEOUT).await {
-            Ok(client) => return Ok(client),
-            Err(failure) => failure,
-        };
-    if !matches!(failure, ConnectFailure::Unavailable(_)) {
-        return Err(failure.into_anyhow());
-    }
-    let mut command = std::process::Command::new(exe);
+/// Spawns the registered Warp Agent GUI detached with null stdio. A folder
+/// argument is passed straight through when the caller's UX expects it.
+fn spawn_gui(gui_exe: &Path, folder: Option<&Path>) -> Result<()> {
+    let mut command = std::process::Command::new(gui_exe);
     if let Some(folder) = folder {
         command.arg(folder);
     }
@@ -1115,20 +1124,135 @@ pub async fn connect_or_launch(exe: &Path, folder: Option<&Path>) -> Result<Clie
     hide_console(&mut command);
     command
         .spawn_detached()
-        .with_context(|| format!("'{}' failed to start", exe.display()))?;
+        .with_context(|| format!("'{}' failed to start", gui_exe.display()))
+}
 
-    let deadline = Instant::now() + LAUNCH_DEADLINE;
+/// Launches the Warp Agent GUI for the titlebar window action: no companion
+/// ensure and no door call, so the window opens (or focuses an already-running
+/// instance) even when the headless runtime is missing. Focusing relies on the
+/// GUI's own single-instance behavior; Station only launches the registered
+/// executable again.
+pub fn launch_gui_window(gui_exe: &Path, folder: Option<&Path>) -> Result<()> {
+    spawn_gui(gui_exe, folder)
+        .map_err(|error| anyhow!("Warp Agent window could not be opened: {error:#}"))
+}
+
+/// Waits boundedly for the launched GUI to attach. A door without an attached
+/// window reads `gui_attached: false`; the timeout error still names both the
+/// failed window and the door's `gui-required:` state.
+async fn wait_for_gui_attach(client: &mut Client, deadline: Instant) -> Result<()> {
+    let mut last_state = "gui-required: no Warp Agent window is attached".to_string();
     loop {
-        if Instant::now() >= deadline {
-            return Err(anyhow!("warp-agent did not open its door within 15 s"));
+        match gui_attached_before(client, deadline).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                last_state = "gui-required: no Warp Agent window is attached".to_string();
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                if !text.trim().is_empty() {
+                    last_state = text;
+                }
+            }
         }
-        match open_client_in(&config_dir(), &registry::file(), false, HANDSHAKE_TIMEOUT).await {
-            Ok(client) => return Ok(client),
-            Err(failure) if failure.retryable() => {}
-            Err(failure) => return Err(failure.into_anyhow()),
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(anyhow!(
+                "Warp Agent window could not be opened ({last_state})"
+            ));
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep((deadline - now).min(UI_ATTACH_POLL).max(MIN_WAIT)).await;
     }
+}
+
+async fn gui_attached_before(client: &mut Client, deadline: Instant) -> Result<bool> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(anyhow!("gui-required: no Warp Agent window is attached"));
+    }
+    client.gui_attached_within(remaining).await
+}
+
+async fn ensure_window_client(
+    agent_dir: &Path,
+    registry_file: &Path,
+    deadline: Instant,
+) -> Result<Client> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(MIN_WAIT);
+    connect_or_start_within(agent_dir, registry_file, remaining).await
+}
+
+/// Opens one workspace in the Warp Agent window. An already-attached GUI gets
+/// the door's `open-workspace` command; otherwise the GUI is launched with the
+/// folder argument (which opens that workspace itself) and the action waits
+/// for it to attach without sending a duplicate command. Success after a folder
+/// launch assumes the GUI honors its folder argument and opens that workspace.
+pub async fn open_workspace_window(gui_exe: &Path, folder: &Path) -> Result<()> {
+    open_workspace_window_within(
+        gui_exe,
+        folder,
+        &config_dir(),
+        &registry::file(),
+        UI_ATTACH_DEADLINE,
+    )
+    .await
+}
+
+/// Test seam for [`open_workspace_window`] with explicit paths and deadline.
+pub async fn open_workspace_window_within(
+    gui_exe: &Path,
+    folder: &Path,
+    agent_dir: &Path,
+    registry_file: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout.max(MIN_WAIT);
+    let mut client = ensure_window_client(agent_dir, registry_file, deadline).await?;
+    let attached = gui_attached_before(&mut client, deadline)
+        .await
+        .map_err(|error| anyhow!("Warp Agent window could not be opened ({error:#})"))?;
+    if attached {
+        return client.open_workspace(folder).await;
+    }
+    launch_gui_window(gui_exe, Some(folder))?;
+    wait_for_gui_attach(&mut client, deadline).await
+}
+
+/// Creates a chat inside the worktree checkout folder in the Warp Agent
+/// window. The GUI is ensured/launched and attached first; the single
+/// `new-chat` call keeps `workspace: <checkout folder>` so the attached GUI
+/// adds the workspace row for the user.
+pub async fn new_chat_window(gui_exe: &Path, folder: &str) -> Result<()> {
+    new_chat_window_within(
+        gui_exe,
+        folder,
+        &config_dir(),
+        &registry::file(),
+        UI_ATTACH_DEADLINE,
+    )
+    .await
+}
+
+/// Test seam for [`new_chat_window`] with explicit paths and deadline.
+pub async fn new_chat_window_within(
+    gui_exe: &Path,
+    folder: &str,
+    agent_dir: &Path,
+    registry_file: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout.max(MIN_WAIT);
+    let mut client = ensure_window_client(agent_dir, registry_file, deadline).await?;
+    let attached = gui_attached_before(&mut client, deadline)
+        .await
+        .map_err(|error| anyhow!("Warp Agent window could not be opened ({error:#})"))?;
+    if !attached {
+        launch_gui_window(gui_exe, Some(Path::new(folder)))?;
+        wait_for_gui_attach(&mut client, deadline).await?;
+    }
+    client.new_chat(folder).await
 }
 
 /// Ensure the headless `warp-agent-cli` host is answering protocol 4 and

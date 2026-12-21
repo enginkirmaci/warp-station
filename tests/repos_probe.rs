@@ -704,8 +704,8 @@ fn a_second_wand_waits_for_the_live_run(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     scratch_home();
 
-    // the scratch registry names the test binary as warp-agent, so the queued
-    // start passes the gate without a warp-agent install
+    // the fixture installs a fake warp-agent GUI with its companion, so the
+    // queued start passes the gate without a real Warp Agent install
     let settings = std::env::temp_dir().join(format!(
         "warp-station-probe-wand-queue-{}.json",
         std::process::id()

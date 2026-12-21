@@ -27,9 +27,31 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
 
 ## Contracts
 
-- **warp-agent client.** The AI surface runs through warp-agent's door; Station
-  never spawns `opencode serve`. A missing binary disables the AI features, a
-  closed one is launched on demand.
+- **warp-agent client.** Station speaks protocol 4 to the CLI-owned door at
+  `~/.warp/agent/ipc.*`; it never spawns `opencode serve` and never hosts the
+  door itself. Background AI (wands, summary, tags, an explicit model refresh)
+  resolves the companion `warp-agent-cli` beside the registry's `warp-agent`
+  GUI through `warpui_kit_platform::agent` and ensures the headless host; the
+  status watcher and passive catalog reads use `Client::connect` and never
+  start a host or launch the GUI. Explicit window actions (**Open in Warp
+  Agent**, worktree **Chat here**) require both the companion and the GUI,
+  ensure the headless host, launch/attach the registered GUI within a bounded
+  wait, and send `open-workspace`/`new-chat` (a folder launch opens that
+  workspace without a duplicate `open-workspace`; a worktree chat keeps
+  `workspace: <checkout folder>`). `gui-required:`/`gui-disconnected:` and a
+  window that cannot open are named errors, never false success or a headless
+  chat fallback. The titlebar **Open Warp Agent** tile launches/focuses the
+  GUI directly and does not require the companion. A folder launch reports
+  success once the GUI attaches, assuming the GUI honors its folder argument
+  (no duplicate `open-workspace` is sent); titlebar focus relies on the GUI's
+  own single-instance behavior. Readiness has two distinct failures: a missing
+  `warp-agent-cli` beside the GUI turns background AI off, and readiness or
+  window-action copy names `warp-agent-cli` with update/reinstall guidance.
+  Readiness only checks that the companion file exists, so a stale companion
+  is not detected there; when an action connects, a live old/unknown door is
+  refused with restart/update Warp Agent guidance (e.g. "old Warp Agent door
+  speaks protocol N"; "unknown process owns the Warp Agent door"), never the
+  missing-companion copy.
 - **Pomodoro.** The rail section is a live view of the warp-pomodoro door
   (`status`, `start`, `pause`, `reset`, `skip`, `focus`), polled once a second
   only while its section is on screen and the window is active and visible,
@@ -130,8 +152,12 @@ workspace member of the root package; run its tests with
 directory). `changes_probe` and `git_parity` read this repository's own
 history, so run them from a full clone. Probes that write settings use a
 scratch `HOME`/`USERPROFILE` and a lock; `WARP_STATION_IPC_DIR` redirects the
-single-instance endpoint. The env hooks are read once at window construction
-and are listed in [`../warp-suite/docs/agents/testing-and-captures.md`](../warp-suite/docs/agents/testing-and-captures.md).
+single-instance endpoint. Probes that touch the AI surface or a window action
+install a fake `warp-agent` GUI with the companion `warp-agent-cli` beside it
+in the scratch registry; probes that do not touch the AI surface (About,
+approval) install neither. No probe launches a real Warp Agent. The env hooks
+are read once at window construction and are listed in
+[`../warp-suite/docs/agents/testing-and-captures.md`](../warp-suite/docs/agents/testing-and-captures.md).
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).

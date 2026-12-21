@@ -48,6 +48,10 @@ struct DoorBehavior {
     progress: Option<String>,
     submit_delay: Duration,
     close_mode: CloseMode,
+    gui_attached: bool,
+    gui_attach_marker: Option<PathBuf>,
+    ui_error: Option<String>,
+    silent_status: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +74,21 @@ impl DoorBehavior {
             progress: None,
             submit_delay: Duration::ZERO,
             close_mode: CloseMode::Never,
+            gui_attached: false,
+            gui_attach_marker: None,
+            ui_error: None,
+            silent_status: false,
         }
+    }
+}
+
+impl DoorBehavior {
+    fn gui_is_attached(&self) -> bool {
+        self.gui_attached
+            || self
+                .gui_attach_marker
+                .as_ref()
+                .is_some_and(|marker| marker.exists())
     }
 }
 
@@ -94,6 +112,7 @@ struct Inner {
     requests: Vec<Value>,
     submissions: Vec<Value>,
     cancel_targets: Vec<String>,
+    ui_requests: Vec<Value>,
     pings: usize,
 }
 
@@ -114,6 +133,10 @@ impl Shared {
 
     fn cancel_targets(&self) -> Vec<String> {
         self.inner.lock().unwrap().cancel_targets.clone()
+    }
+
+    fn ui_requests(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().ui_requests.clone()
     }
 
     fn turns_started(&self) -> usize {
@@ -415,12 +438,35 @@ fn serve_connection(
                 }
             }
             "status" => {
-                if write_json(
-                    &mut writer,
-                    &json!({"id": id, "ok": true, "workspaces": []}),
-                )
-                .is_err()
+                if !behavior.silent_status
+                    && write_json(
+                        &mut writer,
+                        &json!({
+                            "id": id,
+                            "ok": true,
+                            "workspaces": [],
+                            "gui_attached": behavior.gui_is_attached(),
+                        }),
+                    )
+                    .is_err()
                 {
+                    return;
+                }
+            }
+            "open-workspace" | "new-chat" => {
+                shared.inner.lock().unwrap().ui_requests.push(frame.clone());
+                let answer = if let Some(error) = &behavior.ui_error {
+                    json!({"id": id, "ok": false, "error": error})
+                } else if behavior.gui_is_attached() {
+                    json!({"id": id, "ok": true})
+                } else {
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "error": "gui-required: no Warp Agent window is attached",
+                    })
+                };
+                if write_json(&mut writer, &answer).is_err() {
                     return;
                 }
             }
@@ -669,6 +715,45 @@ impl Scratch {
         ));
     }
 
+    fn gui_script(&self, body: &str) -> PathBuf {
+        let gui = self
+            .root
+            .path()
+            .join("bin")
+            .join(warpui_kit_platform::sibling::exe_name("warp-agent"));
+        executable(&gui, &format!("#!/bin/sh\n{body}"));
+        gui
+    }
+
+    fn gui_attaching(&self, args_log: &Path, attach_marker: &Path) -> PathBuf {
+        self.gui_script(&format!(
+            "printf '%s\\n' \"$*\" >> {}\n: > {}\nexit 0\n",
+            sh_quote(args_log),
+            sh_quote(attach_marker)
+        ))
+    }
+
+    fn gui_not_attaching(&self, args_log: &Path) -> PathBuf {
+        self.gui_script(&format!(
+            "printf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            sh_quote(args_log)
+        ))
+    }
+
+    fn gui_broken(&self) -> PathBuf {
+        self.gui_script_raw("#!/definitely/not/a/real/interpreter\n")
+    }
+
+    fn gui_script_raw(&self, content: &str) -> PathBuf {
+        let gui = self
+            .root
+            .path()
+            .join("bin")
+            .join(warpui_kit_platform::sibling::exe_name("warp-agent"));
+        executable(&gui, content);
+        gui
+    }
+
     fn cli_spawns(&self) -> usize {
         std::fs::read_to_string(&self.cli_marker)
             .map(|text| text.lines().count())
@@ -691,6 +776,19 @@ fn expect_error<T, E>(result: Result<T, E>, message: &str) -> E {
     match result {
         Ok(_) => panic!("{message}"),
         Err(error) => error,
+    }
+}
+
+fn wait_for_lines(path: &Path, expected: usize, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines = std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        if lines >= expected || Instant::now() >= deadline {
+            return lines;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1277,6 +1375,298 @@ async fn terminal_failed_cancelled_and_interrupted_runs_are_typed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_workspace_window_launches_gui_with_folder_and_skips_duplicate_open() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let attach_marker = scratch.root.path().join("gui-attached");
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.gui_attach_marker = Some(attach_marker.clone());
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_attaching(&args_log, &attach_marker);
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    warp::open_workspace_window_within(
+        &gui,
+        &folder,
+        &scratch.agent_dir,
+        &scratch.registry,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("the launched GUI attaches and opens the folder");
+    assert_eq!(scratch.cli_spawns(), 1);
+    assert!(
+        shared.ui_requests().is_empty(),
+        "a folder launch must not send a duplicate open-workspace"
+    );
+    let logged = std::fs::read_to_string(&args_log).expect("GUI argv log");
+    assert!(
+        logged.contains(&folder.to_string_lossy().to_string()),
+        "{logged}"
+    );
+    assert_eq!(logged.lines().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_workspace_window_uses_the_door_when_the_gui_is_already_attached() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let attach_marker = scratch.root.path().join("gui-attached");
+    std::fs::write(&attach_marker, "attached\n").unwrap();
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.gui_attach_marker = Some(attach_marker);
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_not_attaching(&args_log);
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    warp::open_workspace_window_within(
+        &gui,
+        &folder,
+        &scratch.agent_dir,
+        &scratch.registry,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("the attached GUI answers open-workspace");
+    assert!(!args_log.exists(), "an attached GUI is not relaunched");
+    assert_eq!(scratch.cli_spawns(), 1);
+    let requests = shared.ui_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cmd"], "open-workspace");
+    assert_eq!(requests[0]["path"], folder.to_string_lossy().as_ref());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_chat_window_attaches_gui_and_sends_the_checkout_workspace() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let attach_marker = scratch.root.path().join("gui-attached");
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.gui_attach_marker = Some(attach_marker.clone());
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_attaching(&args_log, &attach_marker);
+    let checkout = scratch.root.path().join("worktree-checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let checkout_text = checkout.to_string_lossy().to_string();
+
+    warp::new_chat_window_within(
+        &gui,
+        &checkout_text,
+        &scratch.agent_dir,
+        &scratch.registry,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("the GUI attaches and receives the new-chat");
+    assert_eq!(scratch.cli_spawns(), 1);
+    let logged = std::fs::read_to_string(&args_log).expect("GUI argv log");
+    assert!(logged.contains(&checkout_text), "{logged}");
+    let requests = shared.ui_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cmd"], "new-chat");
+    assert_eq!(requests[0]["workspace"], checkout_text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_workspace_window_times_out_when_the_gui_never_attaches() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let attach_marker = scratch.root.path().join("gui-attached");
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.gui_attach_marker = Some(attach_marker.clone());
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_not_attaching(&args_log);
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let started = Instant::now();
+    let error = expect_error(
+        warp::open_workspace_window_within(
+            &gui,
+            &folder,
+            &scratch.agent_dir,
+            &scratch.registry,
+            Duration::from_millis(250),
+        )
+        .await,
+        "a GUI that never attaches must not report success",
+    );
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("Warp Agent window could not be opened"),
+        "{text}"
+    );
+    assert!(text.contains("gui-required:"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(shared.ui_requests().is_empty());
+    assert_eq!(scratch.cli_spawns(), 1);
+    assert_eq!(wait_for_lines(&args_log, 1, Duration::from_secs(1)), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_status_probe_is_bounded_and_never_treated_as_unattached() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.silent_status = true;
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_not_attaching(&args_log);
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let started = Instant::now();
+    let error = expect_error(
+        warp::open_workspace_window_within(
+            &gui,
+            &folder,
+            &scratch.agent_dir,
+            &scratch.registry,
+            Duration::from_millis(250),
+        )
+        .await,
+        "a silent status probe must not be swallowed as unattached",
+    );
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("Warp Agent window could not be opened"),
+        "{text}"
+    );
+    assert!(text.contains("status in time"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        !args_log.exists(),
+        "the action must not launch a GUI just because status was silent"
+    );
+    assert!(shared.ui_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_actions_surface_gui_required_and_gui_disconnected_from_the_door() {
+    for door_error in [
+        "gui-required: no Warp Agent window is attached",
+        "gui-disconnected: the Warp Agent window closed before answering",
+    ] {
+        let scratch = Scratch::new();
+        let shared = Shared::new();
+        let args_log = scratch.root.path().join("gui-args");
+        let mut behavior = DoorBehavior::v4("probe-token");
+        behavior.gui_attached = true;
+        behavior.ui_error = Some(door_error.to_string());
+        let door = FakeDoor::start(&shared, behavior);
+        scratch.companion_publishes(door.port, &door.token);
+        let gui = scratch.gui_not_attaching(&args_log);
+        let folder = scratch.root.path().join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let error = expect_error(
+            warp::new_chat_window_within(
+                &gui,
+                &folder.to_string_lossy(),
+                &scratch.agent_dir,
+                &scratch.registry,
+                Duration::from_secs(2),
+            )
+            .await,
+            "a door command error is surfaced, not swallowed",
+        );
+        let text = format!("{error:#}");
+        assert!(text.contains(door_error), "{text}");
+        assert!(!args_log.exists(), "an attached GUI is not relaunched");
+        assert_eq!(shared.ui_requests().len(), 1);
+        assert_eq!(scratch.cli_spawns(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_action_missing_companion_names_the_cli_and_never_launches_the_gui() {
+    let scratch = Scratch::new();
+    let gui = scratch.gui_script(&format!(
+        "printf 'gui\\n' >> {}\nexit 0\n",
+        sh_quote(&scratch.gui_marker)
+    ));
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let error = expect_error(
+        warp::open_workspace_window_within(
+            &gui,
+            &folder,
+            &scratch.agent_dir,
+            &scratch.registry,
+            Duration::from_millis(500),
+        )
+        .await,
+        "a missing companion is a named repair error",
+    );
+    let text = format!("{error:#}");
+    assert!(text.contains("warp-agent-cli"), "{text}");
+    assert!(
+        text.contains("reinstall") || text.contains("update"),
+        "{text}"
+    );
+    assert!(!scratch.gui_marker.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_workspace_window_spawn_failure_names_the_window() {
+    let scratch = Scratch::new();
+    let shared = Shared::new();
+    let mut behavior = DoorBehavior::v4("probe-token");
+    behavior.gui_attach_marker = Some(scratch.root.path().join("gui-attached"));
+    let door = FakeDoor::start(&shared, behavior);
+    scratch.companion_publishes(door.port, &door.token);
+    let gui = scratch.gui_broken();
+    let folder = scratch.root.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let error = expect_error(
+        warp::open_workspace_window_within(
+            &gui,
+            &folder,
+            &scratch.agent_dir,
+            &scratch.registry,
+            Duration::from_secs(1),
+        )
+        .await,
+        "a broken GUI executable is a named window error",
+    );
+    assert!(
+        format!("{error:#}").contains("Warp Agent window could not be opened"),
+        "{error:#}"
+    );
+    assert!(shared.ui_requests().is_empty());
+    assert_eq!(scratch.cli_spawns(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_gui_window_does_not_require_the_companion_or_door() {
+    let scratch = Scratch::new();
+    let args_log = scratch.root.path().join("gui-args");
+    let gui = scratch.gui_not_attaching(&args_log);
+    warp::launch_gui_window(&gui, None).expect("first launch");
+    warp::launch_gui_window(&gui, None).expect("second launch/focus");
+    assert_eq!(
+        wait_for_lines(&args_log, 2, Duration::from_secs(2)),
+        2,
+        "the titlebar helper launches/focuses the GUI directly"
+    );
+    assert!(!scratch.agent_dir.join("ipc.port").exists());
+    assert_eq!(scratch.cli_spawns(), 0);
+}
+
 fn code_text(source: &str) -> String {
     source
         .lines()
@@ -1325,6 +1715,16 @@ fn protocol4_client_source_guards() {
         !warp_src.contains("version < 3"),
         "no protocol-3 fallback may remain"
     );
+    assert!(
+        !warp_src.contains("connect_or_launch"),
+        "the legacy implicit connect-or-launch path is gone; UI actions ensure-only"
+    );
+    assert!(
+        warp_src.contains("pub async fn open_workspace_window")
+            && warp_src.contains("pub async fn new_chat_window")
+            && warp_src.contains("pub fn launch_gui_window"),
+        "the UI-action and titlebar GUI helpers exist"
+    );
     let ensure_at = warp_src
         .find("pub async fn connect_or_start_within")
         .expect("the ensure seam exists");
@@ -1372,5 +1772,25 @@ fn protocol4_client_source_guards() {
     assert!(
         !watcher.contains("connect_or_start") && !watcher.contains("connect_or_launch"),
         "the status watcher must stay passive"
+    );
+    for (arm, helper) in [
+        ("WarpOpen", "open_workspace_window"),
+        ("WorktreeNewChat", "new_chat_window"),
+        ("WarpAgentWindow", "launch_gui_window"),
+    ] {
+        let body = net_arm(&net_src, arm);
+        assert!(
+            body.contains(helper),
+            "the {arm} window action uses {helper}"
+        );
+        assert!(
+            !body.contains("connect_or_launch"),
+            "the {arm} window action must not use the legacy implicit helper"
+        );
+    }
+    let titlebar = net_arm(&net_src, "WarpAgentWindow");
+    assert!(
+        !titlebar.contains("connect_or_start"),
+        "raising the titlebar window must not require the headless companion"
     );
 }

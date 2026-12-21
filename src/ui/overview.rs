@@ -1045,7 +1045,7 @@ fn tag_row(repo: &RepoEntry, target: &TagRow, window: &Window, cx: &App) -> AnyE
                         "Tag with AI"
                     })
                     .tooltip(crate::ui::tooltip_text(
-                        "Read the README and add tags with warp-agent",
+                        "Read the README and add tags with the Warp Agent runtime",
                     ))
                     .cursor_pointer()
                     .h(px(24.))

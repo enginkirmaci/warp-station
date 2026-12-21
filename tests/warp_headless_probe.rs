@@ -152,6 +152,41 @@ fn install_publishing_cli(
     cli
 }
 
+/// Install a fake `warp-agent` GUI that records its argv, optionally marks
+/// itself attached and optionally publishes the door endpoint.
+fn install_window_gui(
+    home: &Path,
+    log: &Path,
+    attach_marker: Option<&Path>,
+    publish: Option<(u16, &str, &Path)>,
+) -> PathBuf {
+    let gui = home
+        .join("bin")
+        .join(warpui_kit_platform::sibling::exe_name("warp-agent"));
+    let mut body = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", sh_quote(log));
+    if let Some(marker) = attach_marker {
+        body.push_str(&format!(": > {}\n", sh_quote(marker)));
+    }
+    if let Some((port, token, agent_dir)) = publish {
+        body.push_str(&format!(
+            "printf '%s\\n' '{token}' > {token_file}\n\
+             printf '%s\\n' '{port}' > {port_file}\n",
+            token_file = sh_quote(&door::token_file_in(agent_dir)),
+            port_file = sh_quote(&door::port_file_in(agent_dir)),
+        ));
+    }
+    body.push_str("exit 0\n");
+    common::write_script(&gui, &body);
+    common::write_registry(home, &gui);
+    gui
+}
+
+fn launch_count(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
 fn spawn_count(marker: &Path) -> usize {
     std::fs::read_to_string(marker)
         .map(|text| text.lines().count())
@@ -175,6 +210,9 @@ struct DoorState {
     next_run: u64,
     ask_flow: bool,
     phase: u8,
+    gui_attach_marker: Option<PathBuf>,
+    ui_requests: Vec<Value>,
+    ui_error: Option<String>,
 }
 
 struct AppDoor {
@@ -201,6 +239,9 @@ impl AppDoor {
             next_run: 0,
             ask_flow: false,
             phase: 0,
+            gui_attach_marker: None,
+            ui_requests: Vec::new(),
+            ui_error: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
@@ -246,6 +287,18 @@ impl AppDoor {
 
     fn harness_calls(&self) -> Vec<Value> {
         self.state.lock().expect("state").harness_calls.clone()
+    }
+
+    fn ui_requests(&self) -> Vec<Value> {
+        self.state.lock().expect("state").ui_requests.clone()
+    }
+
+    fn set_gui_attach_marker(&self, path: PathBuf) {
+        self.state.lock().expect("state").gui_attach_marker = Some(path);
+    }
+
+    fn set_ui_error(&self, error: &str) {
+        self.state.lock().expect("state").ui_error = Some(error.to_string());
     }
 
     fn enable_ask_flow(&self) {
@@ -495,12 +548,50 @@ fn serve_app_door(stream: TcpStream, token: &str, state: &Arc<Mutex<DoorState>>)
                 }
             }
             "status" => {
+                let gui_attached = state
+                    .lock()
+                    .expect("state")
+                    .gui_attach_marker
+                    .as_ref()
+                    .is_some_and(|path| path.exists());
                 if write_json(
                     &mut writer,
-                    &json!({"id": id, "ok": true, "workspaces": []}),
+                    &json!({
+                        "id": id,
+                        "ok": true,
+                        "workspaces": [],
+                        "gui_attached": gui_attached,
+                    }),
                 )
                 .is_err()
                 {
+                    return;
+                }
+            }
+            "open-workspace" | "new-chat" => {
+                let (attached, error) = {
+                    let mut state = state.lock().expect("state");
+                    state.ui_requests.push(frame.clone());
+                    (
+                        state
+                            .gui_attach_marker
+                            .as_ref()
+                            .is_some_and(|path| path.exists()),
+                        state.ui_error.clone(),
+                    )
+                };
+                let answer = if let Some(error) = error {
+                    json!({"id": id, "ok": false, "error": error})
+                } else if attached {
+                    json!({"id": id, "ok": true})
+                } else {
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "error": "gui-required: no Warp Agent window is attached",
+                    })
+                };
+                if write_json(&mut writer, &answer).is_err() {
                     return;
                 }
             }
@@ -1161,6 +1252,315 @@ fn restarted_station_actions_get_fresh_idempotency_keys() {
     assert_eq!(spawn_count(&cli_marker), 1);
     assert!(!gui_marker.exists());
 
+    drop(cmd_tx);
+    let _ = handle.join();
+}
+
+#[test]
+fn open_workspace_action_ensures_cli_launches_gui_with_folder_and_skips_duplicate_open() {
+    let _guard = lock_env();
+    let scratch = ScratchHome::new();
+    let home = scratch.path();
+    let cli_marker = home.join("cli-spawned");
+    let gui_log = home.join("gui-log");
+    let attach_marker = home.join("gui-attached");
+    let door = AppDoor::start();
+    door.set_gui_attach_marker(attach_marker.clone());
+    install_publishing_cli(
+        home,
+        &scratch.agent_dir(),
+        door.port,
+        &door.token,
+        &cli_marker,
+    );
+    let gui = install_window_gui(
+        home,
+        &gui_log,
+        Some(&attach_marker),
+        Some((door.port, &door.token, &scratch.agent_dir())),
+    );
+    let folder = home.join("repo-one");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let folder_text = folder.to_string_lossy().to_string();
+    let second = home.join("repo-two");
+    std::fs::create_dir_all(&second).expect("second folder");
+    let second_text = second.to_string_lossy().to_string();
+    let (handle, cmd_tx, evt_rx) = spawn_net_thread();
+
+    cmd_tx
+        .send_blocking(NetCommand::WarpOpen {
+            folder: folder.clone(),
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send open");
+    let error = wait_for(&evt_rx, "the open action", |event| match event {
+        UiEvent::WarpOpened { error, .. } => Some(error),
+        _ => None,
+    });
+    assert_eq!(error, None, "launching with the folder opens the workspace");
+    assert_eq!(spawn_count(&cli_marker), 1, "the headless host is ensured");
+    assert_eq!(launch_count(&gui_log), 1, "the GUI is launched once");
+    let logged = std::fs::read_to_string(&gui_log).expect("GUI argv log");
+    assert!(
+        logged.contains(&folder_text),
+        "the launched GUI carries the folder argument: {logged}"
+    );
+    assert!(
+        door.ui_requests().is_empty(),
+        "a folder launch must not send a duplicate open-workspace"
+    );
+
+    // A second action finds the GUI already attached and sends the door call.
+    cmd_tx
+        .send_blocking(NetCommand::WarpOpen {
+            folder: second.clone(),
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send second open");
+    let error = wait_for(&evt_rx, "the second open action", |event| match event {
+        UiEvent::WarpOpened { error, .. } => Some(error),
+        _ => None,
+    });
+    assert_eq!(error, None);
+    assert_eq!(
+        launch_count(&gui_log),
+        1,
+        "an attached GUI is not launched again"
+    );
+    let requests = door.ui_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cmd"], "open-workspace");
+    assert_eq!(requests[0]["path"], second_text);
+    assert_eq!(spawn_count(&cli_marker), 1);
+
+    drop(cmd_tx);
+    let _ = handle.join();
+}
+
+#[test]
+fn worktree_new_chat_ensures_cli_launches_gui_and_sends_the_checkout_workspace() {
+    let _guard = lock_env();
+    let scratch = ScratchHome::new();
+    let home = scratch.path();
+    let cli_marker = home.join("cli-spawned");
+    let gui_log = home.join("gui-log");
+    let attach_marker = home.join("gui-attached");
+    let door = AppDoor::start();
+    door.set_gui_attach_marker(attach_marker.clone());
+    install_publishing_cli(
+        home,
+        &scratch.agent_dir(),
+        door.port,
+        &door.token,
+        &cli_marker,
+    );
+    let gui = install_window_gui(
+        home,
+        &gui_log,
+        Some(&attach_marker),
+        Some((door.port, &door.token, &scratch.agent_dir())),
+    );
+    let checkout = home.join("repo").join(".worktrees").join("agent-one");
+    std::fs::create_dir_all(&checkout).expect("checkout");
+    let checkout_text = checkout.to_string_lossy().to_string();
+    let (handle, cmd_tx, evt_rx) = spawn_net_thread();
+
+    cmd_tx
+        .send_blocking(NetCommand::WorktreeNewChat {
+            folder: checkout_text.clone(),
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send worktree chat");
+    let error = wait_for(&evt_rx, "the worktree chat", |event| match event {
+        UiEvent::WarpChatStarted { error, .. } => Some(error),
+        _ => None,
+    });
+    assert_eq!(error, None);
+    assert_eq!(spawn_count(&cli_marker), 1);
+    assert_eq!(launch_count(&gui_log), 1);
+    let logged = std::fs::read_to_string(&gui_log).expect("GUI argv log");
+    assert!(
+        logged.contains(&checkout_text),
+        "the worktree chat launches the GUI with the checkout: {logged}"
+    );
+    let requests = door.ui_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["cmd"], "new-chat");
+    assert_eq!(
+        requests[0]["workspace"], checkout_text,
+        "new-chat keeps the checkout folder as its single workspace argument"
+    );
+
+    drop(cmd_tx);
+    let _ = handle.join();
+}
+
+#[test]
+fn ui_action_surfaces_gui_disconnected_without_false_success() {
+    let _guard = lock_env();
+    let scratch = ScratchHome::new();
+    let home = scratch.path();
+    let cli_marker = home.join("cli-spawned");
+    let gui_log = home.join("gui-log");
+    let attach_marker = home.join("gui-attached");
+    std::fs::write(&attach_marker, "attached\n").expect("pre-attached GUI");
+    let door = AppDoor::start();
+    door.set_gui_attach_marker(attach_marker.clone());
+    door.set_ui_error("gui-disconnected: the Warp Agent window closed before answering");
+    install_publishing_cli(
+        home,
+        &scratch.agent_dir(),
+        door.port,
+        &door.token,
+        &cli_marker,
+    );
+    let gui = install_window_gui(
+        home,
+        &gui_log,
+        Some(&attach_marker),
+        Some((door.port, &door.token, &scratch.agent_dir())),
+    );
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let (handle, cmd_tx, evt_rx) = spawn_net_thread();
+
+    cmd_tx
+        .send_blocking(NetCommand::WarpOpen {
+            folder,
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send open");
+    let error = wait_for(&evt_rx, "the disconnected open", |event| match event {
+        UiEvent::WarpOpened { error, .. } => Some(error),
+        _ => None,
+    })
+    .expect("the door's gui-disconnected error is surfaced");
+    assert!(error.contains("gui-disconnected:"), "{error}");
+    assert_eq!(spawn_count(&cli_marker), 1);
+    assert_eq!(
+        launch_count(&gui_log),
+        0,
+        "an attached GUI is reused, not relaunched"
+    );
+    assert_eq!(door.ui_requests().len(), 1);
+
+    drop(cmd_tx);
+    let _ = handle.join();
+}
+
+#[test]
+fn ui_action_launch_failure_is_named_and_never_false_succeeds() {
+    let _guard = lock_env();
+    let scratch = ScratchHome::new();
+    let home = scratch.path();
+    let cli_marker = home.join("cli-spawned");
+    let attach_marker = home.join("gui-attached");
+    let door = AppDoor::start();
+    door.set_gui_attach_marker(attach_marker.clone());
+    install_publishing_cli(
+        home,
+        &scratch.agent_dir(),
+        door.port,
+        &door.token,
+        &cli_marker,
+    );
+    let gui = home
+        .join("bin")
+        .join(warpui_kit_platform::sibling::exe_name("warp-agent"));
+    common::write_script(&gui, "#!/definitely/not/a/real/interpreter\n");
+    common::write_registry(home, &gui);
+    let checkout = home.join("checkout");
+    std::fs::create_dir_all(&checkout).expect("checkout");
+    let (handle, cmd_tx, evt_rx) = spawn_net_thread();
+
+    cmd_tx
+        .send_blocking(NetCommand::WorktreeNewChat {
+            folder: checkout.to_string_lossy().to_string(),
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send worktree chat");
+    let error = wait_for(&evt_rx, "the launch failure", |event| match event {
+        UiEvent::WarpChatStarted { error, .. } => Some(error),
+        _ => None,
+    })
+    .expect("a GUI launch failure is a named error");
+    assert!(
+        error.contains("Warp Agent window could not be opened"),
+        "{error}"
+    );
+    assert!(
+        door.ui_requests().is_empty(),
+        "no new-chat reaches a headless door when the window cannot open"
+    );
+    assert_eq!(spawn_count(&cli_marker), 1);
+    assert!(!attach_marker.exists());
+
+    drop(cmd_tx);
+    let _ = handle.join();
+}
+
+#[test]
+fn missing_companion_ui_action_names_repair_error_and_titlebar_launches_gui_directly() {
+    let _guard = lock_env();
+    let scratch = ScratchHome::new();
+    let home = scratch.path();
+    let gui_log = home.join("gui-log");
+    let gui = install_window_gui(home, &gui_log, None, None);
+    // A fake registry with the GUI but no warp-agent-cli companion.
+    let (handle, cmd_tx, evt_rx) = spawn_net_thread();
+    let folder = home.join("repo");
+    std::fs::create_dir_all(&folder).expect("folder");
+
+    cmd_tx
+        .send_blocking(NetCommand::WarpOpen {
+            folder,
+            warp_exe: gui.to_string_lossy().to_string(),
+        })
+        .expect("send open");
+    let error = wait_for(
+        &evt_rx,
+        "the missing-companion UI action",
+        |event| match event {
+            UiEvent::WarpOpened { error, .. } => Some(error),
+            _ => None,
+        },
+    )
+    .expect("a missing companion is a named repair error");
+    assert!(error.contains("warp-agent-cli"), "{error}");
+    assert!(
+        error.contains("reinstall") || error.contains("update"),
+        "{error}"
+    );
+    assert_eq!(
+        launch_count(&gui_log),
+        0,
+        "a UI action never launches the GUI when the companion is missing"
+    );
+
+    // The titlebar launch needs only the GUI, so it still opens/focuses even
+    // while the headless companion is missing.
+    for expected in 1..=2 {
+        cmd_tx
+            .send_blocking(NetCommand::WarpAgentWindow {
+                warp_exe: gui.to_string_lossy().to_string(),
+            })
+            .expect("send titlebar launch");
+        let error = wait_for(&evt_rx, "the titlebar launch", |event| match event {
+            UiEvent::WarpOpened { error, .. } => Some(error),
+            _ => None,
+        });
+        assert_eq!(error, None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while launch_count(&gui_log) < expected {
+            assert!(Instant::now() < deadline, "the GUI was not launched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(spawn_count(&home.join("cli-spawned")), 0);
+    assert!(
+        !home.join(".warp/agent/ipc.port").exists(),
+        "the titlebar launch does not require a door endpoint"
+    );
     drop(cmd_tx);
     let _ = handle.join();
 }

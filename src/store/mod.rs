@@ -3078,8 +3078,8 @@ impl Store {
             UiEvent::WarpChatStarted { folder, error } => {
                 match error {
                     Some(err) => {
-                        tracing::warn!("warp-agent chat failed for {folder}: {err}");
-                        self.notify_error(format!("warp-agent: {err}"));
+                        tracing::warn!("Warp Agent chat failed for {folder}: {err}");
+                        self.notify_error(format!("Warp Agent: {err}"));
                     }
                     None => {
                         let name = std::path::Path::new(&folder)
@@ -3154,17 +3154,21 @@ impl Store {
             UiEvent::WarpOpened { folder, error } => {
                 match error {
                     Some(err) => {
-                        tracing::warn!("warp-agent open failed for {folder}: {err}");
-                        self.notify_error(format!("warp-agent: {err}"));
+                        tracing::warn!("Warp Agent open failed for {folder}: {err}");
+                        self.notify_error(format!("Warp Agent: {err}"));
                     }
                     None => {
-                        let name = self
-                            .repos
-                            .iter()
-                            .find(|r| r.folder_path.to_string_lossy() == folder)
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| folder.clone());
-                        self.notify_success(format!("opened {name} in warp-agent"));
+                        if folder == "general" {
+                            self.notify_success("Opened Warp Agent".to_string());
+                        } else {
+                            let name = self
+                                .repos
+                                .iter()
+                                .find(|r| r.folder_path.to_string_lossy() == folder)
+                                .map(|r| r.name.clone())
+                                .unwrap_or_else(|| folder.clone());
+                            self.notify_success(format!("opened {name} in Warp Agent"));
+                        }
                     }
                 }
                 cx.notify();
@@ -3456,6 +3460,33 @@ impl Store {
         warpui_kit_platform::sibling::launch_path("warp-agent")
     }
 
+    /// What an explicit window action needs: the companion CLI (so a protocol-4
+    /// door can be ensured) and the registered Warp Agent GUI. The titlebar
+    /// window launch uses [`Self::warp_launch`] directly and does not require
+    /// the companion.
+    fn warp_window_launch(&self) -> Result<std::path::PathBuf, String> {
+        let settings = self.settings();
+        if !settings.warp_agent.enable_warp_agent {
+            return Err("Warp Agent is disabled in Settings".to_string());
+        }
+        // Resolve/repair the GUI first: a missing registry entry may ask the
+        // bundle helper to repair it, and a missing GUI must not be reported
+        // as a missing companion.
+        let Some(gui) = warpui_kit_platform::sibling::launch_path("warp-agent") else {
+            return Err(
+                "Warp Agent window could not be opened — Warp Agent is not registered; update or reinstall Warp Agent"
+                    .to_string(),
+            );
+        };
+        if self.warp_ready().is_none() {
+            return Err(
+                "Warp Agent window could not be opened — warp-agent-cli is missing; update or reinstall Warp Agent"
+                    .to_string(),
+            );
+        }
+        Ok(gui)
+    }
+
     /// Kicks the yesterday-summary wand across every tracked repo.
     /// Opens one note in the external notes app; the window drains this.
     pub fn open_note_in_notes(&mut self, path: std::path::PathBuf) {
@@ -3468,7 +3499,7 @@ impl Store {
         }
         let settings = self.settings();
         if !settings.warp_agent.enable_warp_agent {
-            self.notify_error("warp-agent integration is disabled in settings");
+            self.notify_error("Warp Agent is disabled in Settings");
             cx.notify();
             return;
         }
@@ -3588,7 +3619,9 @@ impl Store {
         } else {
             if refresh {
                 self.models_refresh_requested = None;
-                self.notify_error("Could not refresh models — warp-agent is disabled or missing");
+                self.notify_error(
+                    "Could not refresh models — enable Warp Agent in Settings or update/reinstall Warp Agent",
+                );
             }
             self.apply_catalog(
                 &harness,
@@ -3815,9 +3848,7 @@ impl Store {
     fn wand_launch(&self) -> Result<warp_station_core::warp::ModelChoice, String> {
         let settings = self.settings();
         if !settings.warp_agent.enable_warp_agent {
-            return Err(
-                "Could not generate — warp-agent integration is disabled in settings".to_string(),
-            );
+            return Err("Could not generate — Warp Agent is disabled in Settings".to_string());
         }
         if self.warp_ready().is_none() {
             return Err(
@@ -4230,18 +4261,20 @@ impl Store {
         });
     }
 
-    /// Starts a chat inside a worktree through warp-agent's door, which opens
-    /// that checkout as a workspace and creates the chat there.
+    /// Opens the Warp Agent window (ensuring the headless host first) and starts
+    /// a chat inside the worktree checkout. The door call keeps
+    /// `workspace: <checkout folder>`, so the attached GUI adds the workspace
+    /// row and creates the chat there.
     pub fn worktree_new_chat(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(exe) = self.warp_launch() else {
-            self.notify_error("warp-agent is not available");
-            cx.notify();
-            return;
-        };
-        self.send_net(NetCommand::WorktreeNewChat {
-            folder: path,
-            warp_exe: exe.to_string_lossy().to_string(),
-        });
+        match self.warp_window_launch() {
+            Ok(exe) => {
+                self.send_net(NetCommand::WorktreeNewChat {
+                    folder: path,
+                    warp_exe: exe.to_string_lossy().to_string(),
+                });
+            }
+            Err(message) => self.notify_error(message),
+        }
         cx.notify();
     }
 
@@ -4292,13 +4325,36 @@ impl Store {
     }
 
     pub fn open_in_warp(&mut self, folder: String, cx: &mut Context<Self>) {
+        match self.warp_window_launch() {
+            Ok(exe) => {
+                self.send_net(NetCommand::WarpOpen {
+                    folder: std::path::PathBuf::from(folder),
+                    warp_exe: exe.to_string_lossy().to_string(),
+                });
+            }
+            Err(message) => self.notify_error(message),
+        }
+        cx.notify();
+    }
+
+    /// Titlebar "Open Warp Agent": launch/focus the registered GUI directly.
+    /// The headless companion is not required for raising the window, so a
+    /// missing CLI never blocks a person from opening Warp Agent.
+    pub fn open_warp_agent_window(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings();
+        if !settings.warp_agent.enable_warp_agent {
+            self.notify_error("Warp Agent is disabled in Settings");
+            cx.notify();
+            return;
+        }
         let Some(exe) = self.warp_launch() else {
-            self.notify_error("warp-agent is not available");
+            self.notify_error(
+                "Warp Agent window could not be opened — update or reinstall Warp Agent",
+            );
             cx.notify();
             return;
         };
-        self.send_net(NetCommand::WarpOpen {
-            folder: std::path::PathBuf::from(folder),
+        self.send_net(NetCommand::WarpAgentWindow {
             warp_exe: exe.to_string_lossy().to_string(),
         });
         cx.notify();

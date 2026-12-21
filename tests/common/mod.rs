@@ -1,10 +1,10 @@
 //! Shared fixtures for the app probes.
 //!
 //! Warp Station's readiness gate resolves the companion `warp-agent-cli` beside
-//! the registered `warp-agent` executable. The old probes named the test binary
-//! as `warp-agent` and had no companion; these helpers install a tiny fake GUI
-//! and companion in the scratch home instead, so the gate opens without a real
-//! installation and nothing ever runs a real Warp Agent.
+//! the registered `warp-agent` executable. Probes touching the AI surface or a
+//! window action use these helpers to install a tiny fake GUI and companion in
+//! the scratch home, so the gate opens without a real installation and nothing
+//! ever runs a real Warp Agent.
 
 #![allow(dead_code)]
 
