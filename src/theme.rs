@@ -7,7 +7,7 @@ pub use warpui_kit_core::fonts::*;
 // the fixed semantic colors stay constants (they never follow the palette)
 pub use warpui_kit_core::palette::{
     ADD, AHEAD, AMBER_BRIGHT, BEHIND, BRANCH, CHANGES, DANGER, DEL, DIFF_ADD_BG, DIFF_DEL_BG,
-    GHOST_BORDER_HOVER, ISSUE, ON_DANGER, PR, SCRIM, SUCCESS_BRIGHT, SUCCESS_DEEP, WARN,
+    GHOST_BORDER_HOVER, HOVER, ISSUE, ON_DANGER, PR, SCRIM, SUCCESS_BRIGHT, SUCCESS_DEEP, WARN,
     highlight_theme, tint,
 };
 // ---- gpui-kit theme mapping ------------------------------------------------

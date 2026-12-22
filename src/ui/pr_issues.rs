@@ -11,7 +11,7 @@ use crate::ui::A11y;
 use crate::ui::icon;
 use crate::ui::issue_detail::IssueDetailView;
 use crate::ui::new_pull::NewPullView;
-use crate::ui::pull_request::PullRequestView;
+use crate::ui::pull_request::{PullRequestView, menu_layer};
 use crate::ui::repos::{segment, segment_row};
 use crate::ui::resize;
 use gpui::prelude::*;
@@ -21,7 +21,7 @@ use gpui::{
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -352,6 +352,9 @@ pub struct ItemListView {
     folder: Option<String>,
     closed: bool,
     sort_open: bool,
+    /// The Sort trigger's bounds, captured at prepaint so the menu drops from
+    /// the button that opened it.
+    sort_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Setting the field needs the window, so this waits for the next render.
     clear_filter: bool,
     /// The list's keyboard focus and its offset.
@@ -406,6 +409,7 @@ impl ItemListView {
             folder: None,
             closed: false,
             sort_open: false,
+            sort_trigger: Rc::new(Cell::new(None)),
             clear_filter: false,
             list_focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::default(),
@@ -639,6 +643,7 @@ impl ItemListView {
     ) -> impl IntoElement + use<> {
         let this = cx.entity();
         let closed_view = this.clone();
+        let sort_trigger = self.sort_trigger.clone();
         let label = new_verb(
             self.pull_requests,
             new_target.as_ref().map(|target| target.source),
@@ -691,35 +696,39 @@ impl ItemListView {
                 )
                 .child(
                     div()
-                        .id("issue-sort")
-                        .debug_selector(|| "issue-sort".into())
-                        .a11y_button(format!("Sort: {}", sort.label()))
-                        .cursor_pointer()
-                        .h(px(shell::CONTROL_HEIGHT))
-                        .px_2()
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(theme::font_control()))
-                        .text_color(theme::text_muted())
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_open = !this.sort_open;
-                            cx.notify();
-                        }))
-                        .child("Sort:")
+                        .on_prepaint(move |bounds, _, _| sort_trigger.set(Some(bounds)))
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(sort.label()),
-                        )
-                        .child(icon(
-                            "icons/icon-chevron-down.svg",
-                            px(theme::icon_tiny()),
-                            theme::text_muted(),
-                        )),
+                                .id("issue-sort")
+                                .debug_selector(|| "issue-sort".into())
+                                .a11y_button(format!("Sort: {}", sort.label()))
+                                .cursor_pointer()
+                                .h(px(shell::CONTROL_HEIGHT))
+                                .px_2()
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(theme::font_control()))
+                                .text_color(theme::text_muted())
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sort_open = !this.sort_open;
+                                    cx.notify();
+                                }))
+                                .child("Sort:")
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(sort.label()),
+                                )
+                                .child(icon(
+                                    "icons/icon-chevron-down.svg",
+                                    px(theme::icon_tiny()),
+                                    theme::text_muted(),
+                                )),
+                        ),
                 )
             })
             .child(div().flex_1())
@@ -770,9 +779,6 @@ impl ItemListView {
         let mut menu = div()
             .id("issue-sort-menu")
             .debug_selector(|| "issue-sort-menu".into())
-            .absolute()
-            .top(px(50.))
-            .left(px(shell::DETAIL_PADDING + 390.))
             .w(px(200.))
             .p(px(4.))
             .rounded(px(8.))
@@ -781,10 +787,6 @@ impl ItemListView {
             .bg(theme::popup())
             .shadow_lg()
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.sort_open = false;
-                cx.notify();
-            }))
             .flex()
             .flex_col()
             .gap(px(2.));
@@ -804,7 +806,7 @@ impl ItemListView {
                     .justify_between()
                     .text_size(px(theme::font_control()))
                     .text_color(theme::text())
-                    .hover(|d| d.bg(theme::line_strong()))
+                    .hover(|d| d.bg(theme::HOVER))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |s, cx| s.set_issue_sort(sort, cx));
                         this.sort_open = false;
@@ -820,7 +822,21 @@ impl ItemListView {
                     }),
             );
         }
-        gpui::deferred(menu).into_any_element()
+        let trigger = self.sort_trigger.clone();
+        let close = cx.entity();
+        let outside = cx.entity();
+        menu = menu.on_mouse_down_out(move |_, _, cx| {
+            outside.update(cx, |this, cx| {
+                this.sort_open = false;
+                cx.notify();
+            });
+        });
+        menu_layer("issue-sort-layer", menu, &trigger, move |_, _, cx| {
+            close.update(cx, |this, cx| {
+                this.sort_open = false;
+                cx.notify();
+            });
+        })
     }
 }
 
@@ -1735,7 +1751,7 @@ fn no_match(query: &str, cx: &mut Context<ItemListView>) -> gpui::AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .child(
             div()
                 .text_size(px(theme::font_heading()))
@@ -1746,7 +1762,7 @@ fn no_match(query: &str, cx: &mut Context<ItemListView>) -> gpui::AnyElement {
         .child(
             div()
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
+                .text_color(theme::text_dim())
                 .child(format!("Nothing matches “{query}”.")),
         )
         .child(
@@ -1824,19 +1840,19 @@ fn empty_note(title: String, detail: String) -> gpui::AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .child(
             div()
-                .text_size(px(theme::font_body()))
+                .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_dim())
+                .text_color(theme::text())
                 .child(title),
         )
         .when(!detail.is_empty(), |column| {
             column.child(
                 div()
                     .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
+                    .text_color(theme::text_dim())
                     .child(detail),
             )
         })

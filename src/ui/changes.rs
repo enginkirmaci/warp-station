@@ -4070,7 +4070,7 @@ impl ChangesView {
                             .a11y_button("Copy file path")
                             .cursor_pointer()
                             .rounded_md()
-                            .p_1()
+                            .p(px(5.))
                             .flex()
                             .items_center()
                             .hover(|d| d.bg(theme::raised()))
@@ -4108,7 +4108,7 @@ impl ChangesView {
                             .a11y_button("Open in editor")
                             .cursor_pointer()
                             .rounded_md()
-                            .p_1()
+                            .p(px(5.))
                             .flex()
                             .items_center()
                             .hover(|d| d.bg(theme::raised()))
@@ -4145,8 +4145,18 @@ impl ChangesView {
                             // list key is taken by a control the person has
                             // not asked for
                             .child({
-                                let button = icon_button("diff-find", "Find in diff")
+                                let button = div()
+                                    .id("diff-find")
                                     .debug_selector(|| "diff-find".into())
+                                    .a11y_button("Find in diff")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .size(px(26.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme::raised()))
                                     .on_click(move |_, window, cx| {
                                         find_view.update(cx, |this, cx| {
                                             this.open_diff_find(window, cx);
@@ -4259,7 +4269,7 @@ impl ChangesView {
             .a11y_toggle("Tree view", tree)
             .cursor_pointer()
             .rounded_md()
-            .p_1()
+            .p(px(5.))
             .flex()
             .items_center()
             .when(tree, |d| d.bg(theme::raised()))
@@ -5515,7 +5525,7 @@ impl ChangesView {
                 .debug_selector(move || selector.clone())
                 .a11y_button(discard_hint.clone())
                 .cursor_pointer()
-                .rounded(px(4.))
+                .rounded(px(6.))
                 .h(px(24.))
                 .min_w(px(24.))
                 .flex()
@@ -6781,7 +6791,7 @@ impl ChangesView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(theme::font_control()))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(color)
                             .child("Commit & Push"),
                     ),
@@ -6915,11 +6925,7 @@ impl ChangesView {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(theme::font_control()))
-                        .font_weight(if commit_is_primary {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(color)
                         .child(label),
                 )
@@ -8810,7 +8816,7 @@ fn stash_empty_state(title: &'static str, hint: &'static str) -> gpui::AnyElemen
         ))
         .child(
             div()
-                .text_size(px(theme::font_body()))
+                .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(title),
@@ -8818,7 +8824,7 @@ fn stash_empty_state(title: &'static str, hint: &'static str) -> gpui::AnyElemen
         .child(
             div()
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_faint())
+                .text_color(theme::text_dim())
                 .child(hint),
         )
         .into_any_element()
@@ -9058,7 +9064,7 @@ fn section_header(
         .w_full()
         .h(px(FILE_ROW_H))
         .px_1()
-        .rounded(px(4.))
+        .rounded(px(6.))
         .hover(|s| s.bg(theme::panel()))
         .child(title.flex_1())
         .child(actions)
@@ -9327,7 +9333,7 @@ fn clean_state(store: &Entity<Store>, cx: &mut gpui::App) -> gpui::AnyElement {
             div()
                 .max_w(px(warpui_kit_core::shell::READING_WIDTH))
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
+                .text_color(theme::text_dim())
                 .child(last)
         }))
         .into_any_element()

@@ -1815,7 +1815,7 @@ impl ReposPage {
                 .gap_2()
                 .text_size(px(theme::font_control()))
                 .text_color(theme::text())
-                .hover(|d| d.bg(theme::line_strong()))
+                .hover(|d| d.bg(theme::HOVER))
                 .child(div().flex_1().min_w_0().child(label))
                 .when(on, |d| {
                     d.child(icon(
@@ -1941,7 +1941,7 @@ impl ReposPage {
                     .justify_between()
                     .text_size(px(theme::font_control()))
                     .text_color(theme::text())
-                    .hover(|d| d.bg(theme::line_strong()))
+                    .hover(|d| d.bg(theme::HOVER))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |s, cx| {
                             let ascending = if s.sort_mode == mode {

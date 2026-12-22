@@ -2755,9 +2755,9 @@ impl MainWindow {
                 .gap_2()
                 .text_size(px(theme::font_micro()))
                 .text_color(theme::text_faint())
-                .child("↑↓ gezin")
-                .child("↵ aç")
-                .child("Ctrl ↵ sekmede aç"),
+                .child("↑↓ move")
+                .child("↵ open")
+                .child("Ctrl ↵ open in tab"),
         );
         Some(popup.into_any_element())
     }
@@ -3041,34 +3041,6 @@ fn marked_text(text: &str, query: &str, ink: gpui::Rgba, mono: bool) -> gpui::An
     row.into_any_element()
 }
 
-/// A title bar icon button: a control island inside the drag region.
-fn title_icon(
-    id: &'static str,
-    label: &'static str,
-    icon_path: &'static str,
-    show_tooltip: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl gpui::IntoElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .cursor_pointer()
-        .occlude()
-        .flex_shrink_0()
-        .w(px(34.))
-        .h(px(32.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(|d| d.bg(theme::raised()))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .when(show_tooltip, |d| d.tooltip(crate::ui::tooltip_text(label)))
-        .child(icon(icon_path, px(theme::icon_medium()), theme::text_dim()))
-}
-
 impl MainWindow {
     fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // the platform's flag is not enough on Wayland — see the kit helper
@@ -3203,15 +3175,20 @@ impl MainWindow {
                 // The toggle is an icon, so the rule after it has one on its
                 // left. It lives inside this branch so a section without a
                 // toggle leaves no rule hanging after the flexible spacer.
-                row.child(title_icon(
+                row.child(shell::window_button(
                     "list-toggle",
                     if list_open { "Hide list" } else { "Show list" },
-                    if list_open {
-                        "icons/icon-panel-left-on.svg"
-                    } else {
-                        "icons/icon-panel-left-off.svg"
-                    },
                     show_tooltips,
+                    icon(
+                        if list_open {
+                            "icons/icon-panel-left-on.svg"
+                        } else {
+                            "icons/icon-panel-left-off.svg"
+                        },
+                        px(theme::icon_medium()),
+                        theme::text_muted(),
+                    )
+                    .into_any_element(),
                     cx.listener(|this, _, window, cx| {
                         this.repos_page
                             .update(cx, |page, cx| page.toggle_list(window, cx));

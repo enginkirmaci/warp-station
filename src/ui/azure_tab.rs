@@ -1142,7 +1142,7 @@ impl AzureView {
                         ),
                         (None, false) => diff_controls::state("Reading the run…"),
                     })
-                    .children(detail.map(|detail| log_card(&detail.log))),
+                    .children(detail.map(|detail| log_card(&detail.log, run.source))),
             );
 
         div()
@@ -1376,7 +1376,20 @@ fn state_pill(run: &ActivityRun) -> AnyElement {
         .text_size(px(theme::font_meta()))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(icon(glyph, px(theme::icon_tiny()), color))
+        .child(if run.is_running() {
+            status_spinner(
+                SharedString::from(format!(
+                    "run-state-spinner-{}-{}",
+                    run.source.label(),
+                    run.id
+                )),
+                "icons/icon-spinner.svg",
+                px(theme::icon_tiny()),
+                color,
+            )
+        } else {
+            icon(glyph, px(theme::icon_tiny()), color).into_any_element()
+        })
         .child(run.state_word())
         .into_any_element()
 }
@@ -1417,7 +1430,7 @@ fn stage_card(ix: usize, stage: &RunStage) -> AnyElement {
         .rounded(px(8.))
         .border_1()
         .border_color(theme::hairline())
-        .bg(theme::surface())
+        .bg(theme::panel())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1618,13 +1631,13 @@ fn job_row(stage_ix: usize, job_ix: usize, job: &RunJob) -> AnyElement {
 }
 
 /// The run's closing log, tinted where it says something went wrong.
-fn log_card(log: &str) -> AnyElement {
+fn log_card(log: &str, source: ActivitySource) -> AnyElement {
     let card = div()
         .debug_selector(|| "run-log".into())
         .rounded(px(8.))
         .border_1()
         .border_color(theme::hairline())
-        .bg(theme::surface())
+        .bg(theme::panel())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1649,7 +1662,7 @@ fn log_card(log: &str) -> AnyElement {
                     div()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_muted())
-                        .child("Azure Pipelines"),
+                        .child(source.label()),
                 ),
         );
     if log.trim().is_empty() {
@@ -1742,19 +1755,19 @@ fn empty_note(title: &'static str, detail: &'static str) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .p_6()
         .child(
             div()
                 .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_dim())
+                .text_color(theme::text())
                 .child(title),
         )
         .child(
             div()
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
+                .text_color(theme::text_dim())
                 .child(detail),
         )
         .into_any_element()
@@ -1767,8 +1780,10 @@ fn empty_state(text: String) -> gpui::AnyElement {
         .items_center()
         .justify_center()
         .p_6()
-        .text_size(px(theme::font_body()))
-        .text_color(theme::text_faint())
+        .text_size(px(theme::font_heading()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text())
+        .text_align(gpui::TextAlign::Center)
         .child(text)
         .into_any_element()
 }

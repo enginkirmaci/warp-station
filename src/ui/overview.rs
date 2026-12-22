@@ -123,12 +123,10 @@ pub fn render(
 pub(crate) fn empty_state() -> AnyElement {
     div()
         .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(theme::font_meta()))
-        .text_color(theme::text_muted())
-        .child("No repositories yet")
+        .child(warpui_kit_core::shell::empty_state(
+            "No repositories yet",
+            "Add a repository to get started.",
+        ))
         .into_any_element()
 }
 
@@ -434,7 +432,7 @@ pub(crate) fn launch_menu(
                 .gap_2()
                 .text_size(px(theme::font_control()))
                 .text_color(theme::text())
-                .hover(|d| d.bg(theme::line_strong()))
+                .hover(|d| d.bg(theme::HOVER))
                 .on_click(move |_, _, cx| {
                     launch.run(&path, &target, cx);
                     close.update(cx, |this, cx| this.close_popups(cx));
@@ -445,11 +443,10 @@ pub(crate) fn launch_menu(
                     theme::text_dim(),
                 ))
                 .child(div().flex_1().child(launcher.label))
-                .child(keycap(
-                    format!("Shift {}", launcher.key),
-                    theme::text_dim(),
-                    theme::key_border(),
-                )),
+                .child(warpui_kit_core::field::kbd(format!(
+                    "Shift {}",
+                    launcher.key
+                ))),
         );
     }
     menu_layer("insp-launch-catcher", menu, &triggers.launch_menu, page)
@@ -1190,7 +1187,7 @@ fn status_section(
         .h(px(26.))
         .px(px(6.))
         .ml(px(-6.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .font_family(theme::code_font())
         .text_size(px(theme::font_mono_meta()))
         .text_color(theme::text_dim())
@@ -1321,7 +1318,10 @@ fn status_section(
         .items_center()
         .gap(px(5.))
         .min_w_0()
-        .rounded(px(5.))
+        .h(px(26.))
+        .px(px(6.))
+        .ml(px(-6.))
+        .rounded(px(6.))
         .group("insp-last-commit")
         .hover(|d| d.bg(theme::raised()))
         .on_click(move |_, _, cx| {
@@ -1481,11 +1481,10 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
                         .text_ellipsis()
                         .child(short),
                 )
-                .child(keycap(
-                    format!("Shift {}", launcher.key),
-                    theme::text_dim(),
-                    theme::key_border(),
-                )),
+                .child(warpui_kit_core::field::kbd(format!(
+                    "Shift {}",
+                    launcher.key
+                ))),
         );
     }
     shell::card()
@@ -1907,7 +1906,7 @@ fn needy_link(id: &'static str, label: &'static str, on_click: Action) -> AnyEle
         .a11y_button(label)
         .cursor_pointer()
         .flex_shrink_0()
-        .h(px(26.))
+        .h(px(30.))
         .px_2p5()
         .flex()
         .items_center()
@@ -1915,7 +1914,7 @@ fn needy_link(id: &'static str, label: &'static str, on_click: Action) -> AnyEle
         .text_size(px(theme::font_control()))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::accent_ink())
-        .hover(|el| el.bg(theme::raised()).text_color(theme::accent_hover()))
+        .hover(|el| el.bg(theme::raised()).text_color(theme::text()))
         .on_click(on_click)
         .child(label)
         .into_any_element()
@@ -2022,7 +2021,7 @@ fn details_section(store: &Store, repo: &RepoEntry, entities: &Entity<Store>) ->
             .h(px(26.))
             .ml(px(-6.))
             .px(px(6.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .group("insp-folder-path")
             .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
             .on_click(move |_, _, cx| {
@@ -2111,24 +2110,6 @@ fn format_created(iso: &str) -> String {
         .and_then(|head| chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d").ok())
         .map(|d| d.format("%-d %b %Y").to_string())
         .unwrap_or_else(|| iso.to_string())
-}
-
-fn keycap(label: impl Into<SharedString>, color: Rgba, border: Rgba) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(20.))
-        .min_w(px(20.))
-        .px_1()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(border)
-        .font_family(theme::code_font())
-        .text_size(px(theme::font_micro()))
-        .text_color(color)
-        .child(label.into())
-        .into_any_element()
 }
 
 #[cfg(test)]

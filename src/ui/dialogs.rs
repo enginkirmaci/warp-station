@@ -218,7 +218,7 @@ fn ghost_button(
         .a11y_button(label.to_string())
         .rounded(px(6.))
         .h(warpui_kit_core::shell::control_height())
-        .px(px(9.))
+        .px_3()
         .flex()
         .items_center()
         .text_size(px(theme::font_control()))
@@ -234,7 +234,7 @@ fn ghost_button(
                         .text_color(theme::text())
                 })
             } else {
-                d.text_color(theme::text_muted()).opacity(0.45)
+                d.text_color(theme::text_muted()).opacity(0.5)
             }
         })
         .when(enabled, |d| d.on_click(on_click))
@@ -254,7 +254,7 @@ fn ghost_busy(label: &'static str) -> gpui::AnyElement {
         .tooltip(crate::ui::tooltip_text(label))
         .rounded(px(6.))
         .h(warpui_kit_core::shell::control_height())
-        .px(px(9.))
+        .px_3()
         .flex()
         .items_center()
         .gap(px(6.))

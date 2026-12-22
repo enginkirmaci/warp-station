@@ -25,8 +25,8 @@ use warpui_kit_core::a11y::A11y;
 use warpui_kit_core::controls::icon_button;
 use warpui_kit_core::shell;
 use warpui_kit_diff::{
-    AlignedOptions, AlignedRow, AlignedSide, aligned_pane_head, aligned_pick_box, lang_from_path,
-    render_aligned, row_height, visible_window,
+    AlignedOptions, AlignedRow, AlignedSide, aligned_pane_head_for, aligned_pick_box,
+    lang_from_path, render_aligned, row_height, visible_window,
 };
 
 /// The pick box's cell, left of each gutter in both panes; it matches the
@@ -1443,7 +1443,7 @@ impl MergePage {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(aligned_pane_head(&head, true))
+            .child(aligned_pane_head_for(&head, true, theme::font_mono_meta()))
             .child(
                 div()
                     .id("merge-panes-scroll")
@@ -1907,7 +1907,7 @@ fn loading(target: &str) -> AnyElement {
                 .child(status_spinner(
                     "merge-loading",
                     "icons/icon-spinner.svg",
-                    px(16.),
+                    px(theme::icon_small()),
                     theme::text_muted(),
                 ))
                 .child(
@@ -1931,7 +1931,7 @@ fn resolved_body(session: &MergeSession) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
+        .gap_1p5()
         .child(
             div()
                 .text_size(px(theme::font_heading()))
@@ -1942,7 +1942,7 @@ fn resolved_body(session: &MergeSession) -> AnyElement {
         .child(
             div()
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
+                .text_color(theme::text_dim())
                 .child(match session.operation {
                     Some(operation) => format!(
                         "{} ends the operation; the result is already in the index.",

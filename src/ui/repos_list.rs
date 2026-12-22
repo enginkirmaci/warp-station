@@ -237,7 +237,7 @@ fn group_band(
         .relative()
         .cursor_pointer()
         .flex_shrink_0()
-        .size(px(18.))
+        .size(px(22.))
         .flex()
         .items_center()
         .justify_center()
@@ -249,9 +249,13 @@ fn group_band(
             solo_target.update(cx, |s, cx| s.solo_group(&solo_key, cx));
         })
         .child(
-            icon("icons/icon-folder.svg", px(13.), theme::muted_icon())
-                .when(soloed, |glyph| glyph.opacity(0.))
-                .group_hover(BAND_GROUP, |s| s.opacity(0.)),
+            icon(
+                "icons/icon-folder.svg",
+                px(theme::icon_tiny()),
+                theme::muted_icon(),
+            )
+            .when(soloed, |glyph| glyph.opacity(0.))
+            .group_hover(BAND_GROUP, |s| s.opacity(0.)),
         )
         .child(
             div()
@@ -263,7 +267,7 @@ fn group_band(
                 .child(
                     icon(
                         "icons/icon-filter.svg",
-                        px(12.),
+                        px(theme::icon_tiny()),
                         if soloed {
                             theme::accent_ink()
                         } else {
@@ -298,7 +302,7 @@ fn group_band(
             } else {
                 "icons/icon-chevron-down.svg"
             },
-            px(13.),
+            px(theme::icon_tiny()),
             theme::muted_icon(),
         ))
         .child(solo)

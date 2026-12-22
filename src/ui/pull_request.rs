@@ -3084,7 +3084,7 @@ fn head_actions(
                 .items_center()
                 .gap_2()
                 .text_size(px(theme::font_control()))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .when(ready, |d| {
                     d.cursor_pointer()
                         .bg(if armed {
@@ -3824,7 +3824,7 @@ pub(crate) fn menu_item_keyed(
         .text_color(theme::text())
         .when(enabled, |d| {
             d.cursor_pointer()
-                .hover(|s| s.bg(theme::line_strong()))
+                .hover(|s| s.bg(theme::HOVER))
                 .on_click(on_click)
         })
         .when(!enabled, |d| d.opacity(0.45))

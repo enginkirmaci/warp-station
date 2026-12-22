@@ -375,7 +375,7 @@ impl Render for PomodoroPage {
                                     .flex_shrink_0()
                                     .px_2p5()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .bg(theme::raised())
                                     .text_size(px(theme::font_meta()))
                                     .font_weight(FontWeight::MEDIUM)

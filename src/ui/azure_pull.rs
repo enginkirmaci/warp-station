@@ -771,7 +771,7 @@ impl AzurePullView {
                     .items_center()
                     .gap_2()
                     .text_size(px(theme::font_control()))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .bg(if armed {
                         theme::DANGER
                     } else {

@@ -13,14 +13,17 @@ use crate::theme;
 use crate::ui::changes::{ChangesView, CommitMeta};
 use crate::ui::diff_controls;
 use crate::ui::diff_features;
-use crate::ui::pull_request::{short_sha, source_tag, split_button};
+use crate::ui::pull_request::{menu_layer, short_sha, source_tag, split_button};
 use crate::ui::{A11y, icon, status_spinner};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, SharedString, Window, div,
-    px,
+    AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels,
+    SharedString, Window, div, px,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use std::cell::Cell;
+use std::rc::Rc;
 use warp_station_core::activity::ActivitySource;
 use warp_station_core::azure::{PULL_DESCRIPTION_MAX_CHARS, PULL_TITLE_MAX_CHARS};
 use warp_station_core::model::ComparePreview;
@@ -107,6 +110,9 @@ pub struct NewPullView {
     base_picker: Entity<FilteredPicker>,
     /// The Create split's menu.
     primary_menu: bool,
+    /// The Create split's bounds, captured at prepaint so the menu hangs off
+    /// the button that opened it.
+    create_menu_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The form is the whole detail pane: the workbench's list is not beside it.
     pub stacked: bool,
     /// The reviewer field's completion list is up, and the row the keys pick.
@@ -229,6 +235,7 @@ impl NewPullView {
             source_picker,
             base_picker,
             primary_menu: false,
+            create_menu_trigger: Rc::new(Cell::new(None)),
             stacked: false,
             reviewer_open: false,
             reviewer_index: 0,
@@ -845,13 +852,13 @@ impl NewPullView {
                 .debug_selector(|| "new-pull-reviewer-suggestions".into())
                 .mt_1()
                 .overflow_hidden()
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(theme::line_strong())
-                .bg(theme::well())
+                .bg(theme::popup())
                 .flex()
                 .flex_col()
-                .py_1();
+                .p_1();
             for (index, candidate) in matches.iter().enumerate() {
                 card = card.child(self.reviewer_suggestion_row(index, candidate, selected, cx));
             }
@@ -933,13 +940,14 @@ impl NewPullView {
             .debug_selector(move || format!("new-pull-reviewer-suggestion-{index}"))
             .a11y_button(format!("Use reviewer {label}"))
             .cursor_pointer()
-            .h(px(34.))
-            .px_2()
+            .h(px(32.))
+            .px_3()
             .flex()
             .items_center()
             .gap_2()
+            .rounded_md()
             .when(index == selected, |row| row.bg(theme::raised()))
-            .hover(|row| row.bg(theme::raised()))
+            .when(index != selected, |row| row.hover(|s| s.bg(theme::HOVER)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1777,6 +1785,7 @@ impl NewPullView {
                 });
             }
         };
+        let trigger = self.create_menu_trigger.clone();
         let primary = if creating {
             div()
                 .id("new-pull-create")
@@ -1827,7 +1836,11 @@ impl NewPullView {
                 !creating,
                 cancel,
             ))
-            .child(split_button("new-pull-primary", primary, true, menu))
+            .child(
+                div()
+                    .on_prepaint(move |bounds, _, _| trigger.set(Some(bounds)))
+                    .child(split_button("new-pull-primary", primary, true, menu)),
+            )
             .into_any_element()
     }
 
@@ -1860,15 +1873,14 @@ impl NewPullView {
                 !creating && !over_limits,
                 draft,
             ));
-        // the form's head sits at the pane's top; the menu hangs under it
-        gpui::deferred(
-            div()
-                .absolute()
-                .top(px(56.))
-                .right(px(warpui_kit_core::shell::DETAIL_PADDING))
-                .child(menu),
-        )
-        .into_any_element()
+        let trigger = self.create_menu_trigger.clone();
+        let close = this.clone();
+        menu_layer("new-pull-menu-layer", menu, &trigger, move |_, _, cx| {
+            close.update(cx, |view, cx| {
+                view.primary_menu = false;
+                cx.notify();
+            });
+        })
     }
 }
 
@@ -1957,19 +1969,19 @@ fn empty_state(title: &'static str, detail: &'static str) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap_1p5()
         .p_6()
         .child(
             div()
                 .text_size(px(theme::font_heading()))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_dim())
+                .text_color(theme::text())
                 .child(title),
         )
         .child(
             div()
                 .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
+                .text_color(theme::text_dim())
                 .child(detail),
         )
         .into_any_element()

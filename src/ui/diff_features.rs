@@ -13,7 +13,6 @@ use crate::ui::{A11y, icon, with_tooltip};
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, Focusable as _, Window, div, px};
 use gpui_kit::component::input::InputState;
-use warpui_kit_core::controls::icon_button;
 use warpui_kit_diff::{DiffDocument, DiffScrollHandles};
 
 /// A patch's identity for the find session: its length and a 64-bit hash.
@@ -355,7 +354,7 @@ pub fn copy_path_button(path: &str, store: Entity<Store>) -> AnyElement {
         .a11y_button("Copy file path")
         .cursor_pointer()
         .rounded_md()
-        .p_1()
+        .p(px(5.))
         .flex()
         .items_center()
         .hover(|d| d.bg(theme::raised()))
@@ -395,7 +394,7 @@ pub fn open_editor_button(file: String, store: Entity<Store>, show_tooltips: boo
         .a11y_button("Open in editor")
         .cursor_pointer()
         .rounded_md()
-        .p_1()
+        .p(px(5.))
         .flex()
         .items_center()
         .hover(|d| d.bg(theme::raised()))
@@ -437,7 +436,7 @@ pub fn tree_toggle(
         .a11y_toggle("Tree view", tree)
         .cursor_pointer()
         .rounded_md()
-        .p_1()
+        .p(px(5.))
         .flex()
         .items_center()
         .when(tree, |d| d.bg(theme::raised()))
@@ -469,8 +468,18 @@ pub fn find_button(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     show_tooltips: bool,
 ) -> AnyElement {
-    let button = icon_button("diff-find", "Find in diff")
+    let button = div()
+        .id("diff-find")
         .debug_selector(|| "diff-find".into())
+        .a11y_button("Find in diff")
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(26.))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(theme::raised()))
         .on_click(on_click)
         .child(icon(
             "icons/icon-search.svg",
