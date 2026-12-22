@@ -753,6 +753,15 @@ fn commit_detail_gate_walks_the_commit_files(cx: &mut TestAppContext) {
         .find(|path| path.join(".git").exists())
         .expect("probe repo is a git checkout")
         .to_path_buf();
+    let history = warp_station_core::git::read::history_commits(&here, 30).unwrap_or_default();
+    let details = history
+        .iter()
+        .find_map(|commit| {
+            warp_station_core::git::read::commit_details(&here, &commit.hash)
+                .filter(|details| details.files.len() >= 2)
+        })
+        .expect("the probe repo has a commit with two files");
+    let head_hash = details.hash.clone();
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|cx| {
         let mut store = Store::with_settings(net_tx, scratch_service());
@@ -764,21 +773,10 @@ fn commit_detail_gate_walks_the_commit_files(cx: &mut TestAppContext) {
         store.open_detail_tab(WorkspaceTab::History, cx);
         store.set_changes(warp_station_core::git::read::change_snapshot(&here));
         store.changes_loaded_for = Some(here.to_string_lossy().to_string());
-        store.set_history(
-            warp_station_core::git::read::history_commits(&here, 30).unwrap_or_default(),
-        );
+        store.set_history(history.clone());
         store.set_tree_view(false);
         store
     });
-    let head_hash = cx.read_entity(&store, |s, _| {
-        s.history()
-            .first()
-            .map(|c| c.hash.clone())
-            .unwrap_or_default()
-    });
-    let details = warp_station_core::git::read::commit_details(&here, &head_hash)
-        .expect("the newest commit's details");
-    assert!(details.files.len() >= 2, "the probe commit has two files");
     let first = details.files[0].path.clone();
     let second = details.files[1].path.clone();
     let patches = vec![
