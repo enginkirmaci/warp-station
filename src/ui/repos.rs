@@ -1512,8 +1512,8 @@ impl ReposPage {
                     .a11y_button(format!("Tag: {tag_label}"))
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .h(px(26.))
-                    .px_2()
+                    .h(px(30.))
+                    .px_2p5()
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -1695,8 +1695,8 @@ impl ReposPage {
                     .a11y_button(format!("Sort: {}", sort_label(sort_mode)))
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .h(px(26.))
-                    .px_2()
+                    .h(px(30.))
+                    .px_2p5()
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -2043,6 +2043,8 @@ fn icon_action(
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_dim())
                 .child(status_spinner(
                     SharedString::from(format!("{id}-spin")),
                     icon_path,

@@ -7,6 +7,7 @@
 
 use crate::store::{Pane, Store};
 use crate::theme;
+use crate::ui::diff_controls;
 use crate::ui::{icon, neutral_button, primary_button, resize, status_spinner, tooltip_text};
 use gpui::prelude::*;
 use gpui::{
@@ -1579,6 +1580,7 @@ impl MergePage {
                     },
                 )
                 .debug_selector(|| "merge-base".into())
+                .when(base_on, |button| button.bg(theme::raised()))
                 .on_click(move |_, _, cx| {
                     base_entity.update(cx, |this, cx| {
                         this.show_base = !this.show_base;
@@ -1589,7 +1591,7 @@ impl MergePage {
                     "icons/icon-diff-split.svg",
                     px(theme::icon_small()),
                     if base_on {
-                        theme::accent()
+                        theme::text()
                     } else {
                         theme::text_dim()
                     },
@@ -2006,15 +2008,7 @@ fn resolved(target: &str) -> AnyElement {
 }
 
 fn empty_detail(text: &str) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(theme::font_meta()))
-        .text_color(theme::text_muted())
-        .child(text.to_string())
-        .into_any_element()
+    diff_controls::state(text)
 }
 
 fn repo_name(folder: &str) -> String {

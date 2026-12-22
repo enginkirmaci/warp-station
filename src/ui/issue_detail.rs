@@ -6,6 +6,7 @@
 
 use crate::store::Store;
 use crate::theme;
+use crate::ui::diff_controls;
 use crate::ui::pull_request::{avatar, comment_card, plural, source_tag};
 use crate::ui::{A11y, icon};
 use gpui::prelude::*;
@@ -139,15 +140,11 @@ impl Render for IssueDetailView {
             .p(px(shell::DETAIL_PADDING))
             .child(match issue {
                 Some(issue) => thread(issue, cx),
-                None => div()
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::text_muted())
-                    .child(if open.failed {
-                        "GitHub did not answer."
-                    } else {
-                        "Loading the issue…"
-                    })
-                    .into_any_element(),
+                None => diff_controls::state(if open.failed {
+                    "GitHub did not answer."
+                } else {
+                    "Loading the issue…"
+                }),
             });
 
         div()

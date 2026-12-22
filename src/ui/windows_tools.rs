@@ -7,7 +7,7 @@ use crate::store::Store;
 use crate::theme;
 use crate::ui::{A11y, icon};
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, Rgba, SharedString, Window, div, px};
+use gpui::{Context, Entity, FontWeight, IntoElement, Rgba, SharedString, Window, div, px};
 use warp_station_core::snapit::{self, SnapLayout};
 use warpui_kit_core::shell;
 
@@ -90,17 +90,17 @@ impl Render for SnapItPage {
             .a11y_button(label)
             .cursor_pointer()
             .flex_shrink_0()
-            .h(px(shell::CONTROL_HEIGHT))
+            .h(shell::control_height())
             .px_3()
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .bg(theme::accent())
             .text_size(px(theme::font_control()))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme::on_accent())
-            .hover(|s| s.bg(theme::accent_hover()))
+            .hover(|s| s.opacity(0.9))
             .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
             .child(icon(
                 if running {
@@ -128,7 +128,7 @@ impl Render for SnapItPage {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(if selected {
-                        theme::accent_hover()
+                        theme::accent()
                     } else {
                         theme::line_strong()
                     })
@@ -138,7 +138,7 @@ impl Render for SnapItPage {
                     .gap_2()
                     .text_size(px(theme::font_control()))
                     .text_color(theme::text())
-                    .hover(|s| s.bg(theme::raised()))
+                    .when(!selected, |d| d.hover(|s| s.bg(theme::raised())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = ix;
                         cx.notify();
@@ -191,8 +191,8 @@ impl Render for SnapItPage {
             running,
             if running { "Running" } else { "Stopped" },
             "Reads the layouts in ~/.warp/snapit",
+            run,
         )
-        .child(div().flex_shrink_0().pb_4().flex().flex_row().child(run))
         .child(
             div()
                 .id("snapit-body")
@@ -259,84 +259,73 @@ impl Render for KeepAwakePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let on = warp_station_core::keepawake::is_enabled();
         let label = if on { "Let it sleep" } else { "Keep awake" };
+        let toggle = div()
+            .id("keep-awake-toggle")
+            .debug_selector(|| "keep-awake-toggle".into())
+            .a11y_button(label)
+            .cursor_pointer()
+            .h(shell::control_height())
+            .px_3()
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .bg(theme::accent())
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::on_accent())
+            .hover(|s| s.opacity(0.9))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let wanted = !warp_station_core::keepawake::is_enabled();
+                this.store.update(cx, |s, cx| {
+                    match warp_station_core::keepawake::set_enabled(wanted) {
+                        Ok(()) => s.update_settings(|settings| {
+                            settings.keep_awake.enabled = wanted;
+                        }),
+                        Err(err) => s.notify_error(err),
+                    }
+                    cx.notify();
+                });
+                cx.notify();
+            }))
+            .child(label);
         page(
             "Keep Awake",
             on,
             if on { "On" } else { "Off" },
             "Holds the system and the display awake",
-        )
-        .child(
-            div().flex().flex_row().child(
-                div()
-                    .id("keep-awake-toggle")
-                    .debug_selector(|| "keep-awake-toggle".into())
-                    .a11y_button(label)
-                    .cursor_pointer()
-                    .h(px(shell::CONTROL_HEIGHT))
-                    .px_3()
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .bg(theme::accent())
-                    .text_size(px(theme::font_control()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::on_accent())
-                    .hover(|s| s.bg(theme::accent_hover()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let wanted = !warp_station_core::keepawake::is_enabled();
-                        this.store.update(cx, |s, cx| {
-                            match warp_station_core::keepawake::set_enabled(wanted) {
-                                Ok(()) => s.update_settings(|settings| {
-                                    settings.keep_awake.enabled = wanted;
-                                }),
-                                Err(err) => s.notify_error(err),
-                            }
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }))
-                    .child(label),
-            ),
+            toggle,
         )
     }
 }
 
 /// The two pages' head: title, a state dot with its word, and what it does.
-fn page(title: &'static str, on: bool, state: &'static str, hint: &'static str) -> gpui::Div {
+fn page(
+    title: &'static str,
+    on: bool,
+    state: &'static str,
+    hint: &'static str,
+    actions: impl IntoElement,
+) -> gpui::Div {
+    let status = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(theme::font_meta()))
+        .text_color(theme::text_dim())
+        .child(div().size(px(8.)).rounded_full().bg(if on {
+            theme::SUCCESS_BRIGHT
+        } else {
+            theme::text_muted()
+        }))
+        .child(state)
+        .child(hint);
     div()
         .size_full()
         .min_h_0()
         .flex()
         .flex_col()
         .gap_4()
+        .max_w(px(shell::READING_WIDTH + 2. * shell::DETAIL_PADDING))
         .p(px(shell::DETAIL_PADDING))
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(theme::font_screen_title()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
-                        .child(div().size(px(8.)).rounded_full().bg(if on {
-                            theme::SUCCESS_BRIGHT
-                        } else {
-                            theme::line_strong()
-                        }))
-                        .child(state)
-                        .child(hint),
-                ),
-        )
+        .child(crate::ui::tool_header_actions(title, status, actions))
 }

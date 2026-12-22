@@ -238,15 +238,15 @@ impl Render for ClipboardPasswordDrawer {
                             } else {
                                 theme::line_strong()
                             })
-                            .bg(gpui::transparent_black())
+                            .bg(theme::panel())
                             .text_size(px(theme::font_control()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if clear_armed {
                                 theme::DANGER
                             } else {
-                                theme::text_dim()
+                                theme::text()
                             })
-                            .when(!stored, |d| d.opacity(0.45))
+                            .when(!stored, |d| d.opacity(0.5))
                             .when(clear_armed, |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                     this.clear(cx);

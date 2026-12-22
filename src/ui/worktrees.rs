@@ -10,7 +10,7 @@
 
 use crate::store::Store;
 use crate::theme;
-use crate::ui::{danger_button, neutral_button, primary_button, status_spinner};
+use crate::ui::{danger_button, danger_ink_button, neutral_button, primary_button, status_spinner};
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Entity, FocusHandle, FontWeight, MouseButton, Pixels, Point, SharedString,
@@ -580,7 +580,7 @@ impl WorktreesView {
                         match verb {
                             WorktreeVerb::ChatHere => primary_button(id, label, true, on_click),
                             WorktreeVerb::OpenFolder => neutral_button(id, label, true, on_click),
-                            WorktreeVerb::Remove => danger_button(id, label, on_click),
+                            WorktreeVerb::Remove => danger_ink_button(id, label, on_click),
                         }
                     })),
             )

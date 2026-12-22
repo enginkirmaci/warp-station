@@ -1607,14 +1607,16 @@ impl MainWindow {
             .debug_selector(|| "wand-form-submit".into())
             .a11y_button("Submit the form answer")
             .cursor_pointer()
-            .rounded_md()
-            .border_1()
-            .border_color(theme::accent())
-            .px_2()
-            .py_1()
-            .text_size(px(theme::font_meta()))
-            .text_color(theme::accent_ink())
-            .hover(|s| s.bg(theme::tint(theme::accent())))
+            .h(warpui_kit_core::shell::control_height())
+            .rounded(px(6.))
+            .px_3()
+            .flex()
+            .items_center()
+            .bg(theme::accent())
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::on_accent())
+            .hover(|s| s.opacity(0.9))
             .on_click(move |_, _, cx| {
                 let values = inputs
                     .iter()
@@ -1744,14 +1746,28 @@ impl MainWindow {
                     .debug_selector(move || format!("wand-approval-{decision}"))
                     .a11y_button(format!("{label} for the wand run"))
                     .cursor_pointer()
-                    .rounded_md()
+                    .h(warpui_kit_core::shell::control_height())
+                    .rounded(px(6.))
                     .border_1()
-                    .border_color(theme::hairline())
-                    .px_2()
-                    .py_1()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text())
-                    .hover(|s| s.bg(theme::hover_bg()))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(decision == "once", |button| {
+                        button
+                            .border_color(theme::accent())
+                            .bg(theme::accent())
+                            .text_color(theme::on_accent())
+                            .hover(|s| s.opacity(0.9))
+                    })
+                    .when(decision != "once", |button| {
+                        button
+                            .border_color(theme::line_strong())
+                            .bg(theme::panel())
+                            .text_color(theme::text())
+                            .hover(|s| s.bg(theme::raised()))
+                    })
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| s.respond_wand_approval(decision, cx));
                     })
@@ -3306,48 +3322,43 @@ impl MainWindow {
                                 px(theme::icon_large()),
                                 theme::accent_ink(),
                             ))
-                            .child(shell::wordmark(about::AppId::Station)),
+                            // Below the wide threshold the family row and the
+                            // centred search need the width more than the
+                            // wordmark; the bare mark keeps the bar's identity.
+                            .when(window.bounds().size.width.as_f32() >= 1080., |row| {
+                                row.child(shell::wordmark(about::AppId::Station))
+                            }),
                     )
                     .child(shell::bar_separator())
-                    // the family: the sibling apps this window can open, right
-                    // after its own mark and name. Suite order (agent, then
-                    // notes) in every window, so the row never reorders.
-                    .child(
-                        shell::app_links()
-                            .when(warp_agent_enabled, |row| {
-                                row.child(
-                                    shell::app_link(
-                                        "agent-toggle",
-                                        about::AppId::Agent,
-                                        "Open Warp Agent",
-                                    )
-                                    .when(show_tooltips, |d| {
-                                        d.tooltip(crate::ui::tooltip_text("Open Warp Agent"))
-                                    })
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.store
-                                                .update(cx, |s, cx| s.open_warp_agent_window(cx));
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(warp_notes_enabled, |row| {
-                                row.child(
-                                    shell::app_link(
-                                        "notes-toggle",
-                                        about::AppId::Notes,
-                                        "Open Warp Notes",
-                                    )
-                                    .when(show_tooltips, |d| {
-                                        d.tooltip(crate::ui::tooltip_text("Open Warp Notes"))
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.launch_notes(None, cx)),
-                                    ),
-                                )
-                            }),
-                    ),
+                    // the family: the shared titlebar row, with Station's own
+                    // gates and launch paths for Agent and Notes.
+                    .child({
+                        let this = cx.entity();
+                        let store = self.store.clone();
+                        shell::family_links_with(
+                            about::AppId::Station,
+                            show_tooltips,
+                            move |id| match id {
+                                about::AppId::Agent => warp_agent_enabled,
+                                about::AppId::Notes => warp_notes_enabled,
+                                _ => true,
+                            },
+                            move |id, _, _, cx| match id {
+                                about::AppId::Agent => {
+                                    store.update(cx, |s, cx| s.open_warp_agent_window(cx));
+                                }
+                                about::AppId::Notes => {
+                                    this.update(cx, |this, cx| this.launch_notes(None, cx));
+                                }
+                                _ => {
+                                    let binary = about::app(id).binary;
+                                    if let Err(error) = warpui_kit_platform::sibling::open(binary) {
+                                        tracing::warn!("could not launch {binary}: {error}");
+                                    }
+                                }
+                            },
+                        )
+                    }),
             )
             .child(
                 div()

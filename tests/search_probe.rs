@@ -322,7 +322,7 @@ fn titlebar_bar_is_a_full_width_drag_surface(cx: &mut TestAppContext) {
         "titlebar-brand",
         "titlebar-right",
         "list-toggle",
-        "notes-toggle",
+        "station-launch-notes",
     ] {
         let bounds = wcx
             .debug_bounds(selector)
@@ -370,8 +370,12 @@ fn titlebar_orders_brand_apps_then_list_and_window_buttons(cx: &mut TestAppConte
 
     let brand = cx.debug_bounds("titlebar-brand").expect("brand");
     let list = cx.debug_bounds("list-toggle").expect("list toggle");
-    let notes = cx.debug_bounds("notes-toggle").expect("notes button");
-    let agent = cx.debug_bounds("agent-toggle").expect("agent button");
+    let notes = cx
+        .debug_bounds("station-launch-notes")
+        .expect("notes button");
+    let agent = cx
+        .debug_bounds("station-launch-agent")
+        .expect("agent button");
     // Rule R4 of the family title bars hides the minimize control on Hyprland,
     // so the cluster is anchored on `zoom` — the control that is always drawn
     // where the window can be maximized. Anchoring on minimize made this

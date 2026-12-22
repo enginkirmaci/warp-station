@@ -122,7 +122,7 @@ fn titlebar_and_window_action_readiness_split(cx: &mut TestAppContext) {
 
     // The titlebar tile raises the GUI directly and does not require the
     // companion CLI.
-    click(cx, "agent-toggle");
+    click(cx, "station-launch-agent");
     let commands = drain(&net_rx);
     assert!(
         commands.iter().any(|command| matches!(

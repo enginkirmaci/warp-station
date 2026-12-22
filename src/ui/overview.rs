@@ -1387,20 +1387,10 @@ fn primary_action(
     let target = entities.clone();
     let path = folder.to_string();
     let launch = launcher.launch.clone();
-    let (fill, hover, ink, edge) = if filled {
-        (
-            theme::accent(),
-            theme::accent_hover(),
-            theme::on_accent(),
-            theme::accent(),
-        )
+    let (fill, ink, edge) = if filled {
+        (theme::accent(), theme::on_accent(), theme::accent())
     } else {
-        (
-            theme::panel(),
-            theme::raised(),
-            theme::text(),
-            theme::line_strong(),
-        )
+        (theme::panel(), theme::text(), theme::line_strong())
     };
     div()
         .id("insp-primary")
@@ -1416,13 +1406,14 @@ fn primary_action(
         .bg(fill)
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1p5()
         .text_size(px(theme::font_control()))
         // the fill marks the primary; the label weight stays the family's one
         // button weight, so a filled twin never reads larger than its neighbor
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
-        .hover(move |el| el.bg(hover))
+        .when(filled, |d| d.hover(|s| s.opacity(0.9)))
+        .when(!filled, |d| d.hover(|s| s.bg(theme::raised())))
         .on_click(move |_, _, cx| launch.run(&path, &target, cx))
         .child(icon(launcher.icon, px(theme::icon_small()), ink))
         .child(launcher.label)

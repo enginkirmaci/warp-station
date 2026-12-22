@@ -6,7 +6,7 @@ use crate::store::Store;
 use crate::theme;
 use crate::ui::A11y;
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
+use gpui::{Context, Entity, Window, div, px};
 use gpui_kit::component::input::{InputEvent, TextareaState};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,56 +126,44 @@ impl Render for FormattersDrawer {
             self.input
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
-        // the design's segmented control: a recessed well trough, the active
+        // the family's segmented control: a recessed well trough, the active
         // mode on the raised step — no accent on a plain mode switch
-        let mut modes = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(theme::well())
-            .self_start();
-        for mode in [
-            FormatterMode::Base64Encode,
-            FormatterMode::Base64Decode,
-            FormatterMode::SnakeCase,
-            FormatterMode::PascalCase,
-        ] {
-            let active = self.mode == mode;
-            modes = modes.child(
-                div()
-                    .id(SharedString::from(format!("fmt-mode-{}", mode.label())))
-                    .debug_selector({
-                        let sel = format!("fmt-mode-{}", mode.label());
-                        move || sel.clone()
-                    })
-                    .a11y_toggle(mode.label(), active)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded(px(6.))
-                    .text_size(px(theme::font_meta()))
-                    .when(active, |d| {
-                        d.bg(theme::raised())
-                            .text_color(theme::text())
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |d| {
-                        d.text_color(theme::text_dim())
-                            .hover(|s| s.text_color(theme::text()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mode = mode;
-                        cx.notify();
-                    }))
-                    .child(mode.label()),
-            );
-        }
+        let modes = div()
+            .self_start()
+            .child(warpui_kit_core::settings::segmented(
+                "fmt-mode",
+                [
+                    FormatterMode::Base64Encode,
+                    FormatterMode::Base64Decode,
+                    FormatterMode::SnakeCase,
+                    FormatterMode::PascalCase,
+                ]
+                .into_iter()
+                .map(|mode| {
+                    warpui_kit_core::settings::Choice::new(
+                        mode.label(),
+                        mode.label(),
+                        self.mode == mode,
+                    )
+                })
+                .collect(),
+                {
+                    let this = cx.entity();
+                    move |key, _, cx| {
+                        let mode = match key.as_ref() {
+                            "Base64 Encode" => FormatterMode::Base64Encode,
+                            "Base64 Decode" => FormatterMode::Base64Decode,
+                            "Snake Case" => FormatterMode::SnakeCase,
+                            "Pascal Case" => FormatterMode::PascalCase,
+                            _ => return,
+                        };
+                        this.update(cx, |this, cx| {
+                            this.mode = mode;
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
 
         let mut history = div()
             .id("fmt-history-list")
@@ -213,7 +201,7 @@ impl Render for FormattersDrawer {
                             .cursor_pointer()
                             .rounded_md()
                             .px_1()
-                            .text_size(px(theme::font_control()))
+                            .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
                             .hover(|s| s.text_color(theme::accent_ink()))
                             .on_click({
@@ -288,7 +276,7 @@ impl Render for FormattersDrawer {
                     .rounded_md()
                     .bg(theme::card())
                     .border_1()
-                    .border_color(theme::border_light())
+                    .border_color(theme::hairline())
                     .p_2()
                     .min_h(px(72.))
                     .max_h(px(180.))

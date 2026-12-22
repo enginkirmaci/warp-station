@@ -1111,8 +1111,8 @@ impl NewPullView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .h(px(36.))
-                    .px_3()
+                    .h(px(34.))
+                    .px_4()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1152,8 +1152,8 @@ impl NewPullView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_2()
-                    .h(px(32.))
-                    .pl(px(10.))
+                    .h(px(34.))
+                    .pl(px(13.))
                     .pr_2()
                     .border_l(px(3.))
                     .border_color(if selected {
@@ -1366,11 +1366,13 @@ impl NewPullView {
                     div()
                         .flex_shrink_0()
                         .h(px(26.))
-                        .px(px(13.))
+                        .px_4()
                         .flex()
-                        .items_center()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
+                        .items_end()
+                        .pb_0p5()
+                        .text_size(px(theme::font_sub()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_dim())
                         .child(label),
                 );
             }
@@ -1795,20 +1797,19 @@ impl NewPullView {
                 .flex_shrink_0()
                 .h(warpui_kit_core::shell::control_height())
                 .px_3()
-                .rounded_l(px(6.))
-                .bg(theme::accent())
-                .opacity(0.6)
+                .rounded(px(6.))
+                .bg(theme::raised())
                 .flex()
                 .items_center()
                 .gap_2()
                 .text_size(px(theme::font_control()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::on_accent())
+                .text_color(theme::text_muted())
                 .child(status_spinner(
                     "new-pull-spinner",
                     "icons/icon-spinner.svg",
                     px(theme::icon_small()),
-                    theme::on_accent(),
+                    theme::text_muted(),
                 ))
                 .child(label)
                 .into_any_element()
@@ -1839,7 +1840,11 @@ impl NewPullView {
             .child(
                 div()
                     .on_prepaint(move |bounds, _, _| trigger.set(Some(bounds)))
-                    .child(split_button("new-pull-primary", primary, true, menu)),
+                    .child(if creating {
+                        primary
+                    } else {
+                        split_button("new-pull-primary", primary, true, menu)
+                    }),
             )
             .into_any_element()
     }

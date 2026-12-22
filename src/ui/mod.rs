@@ -71,6 +71,38 @@ pub fn danger_button(
         .into_any_element()
 }
 
+/// A quiet destructive verb: the outlined control with danger ink, for a
+/// first press that opens a confirmation rather than the confirmed fill.
+pub fn danger_ink_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    let id = id.into();
+    let label = label.into();
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .a11y_button(label.clone())
+        .cursor_pointer()
+        .rounded(px(6.))
+        .h(warpui_kit_core::shell::control_height())
+        .px_3()
+        .flex()
+        .items_center()
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(theme::line_strong())
+        .bg(theme::panel())
+        .text_color(theme::DANGER)
+        .hover(|s| s.bg(theme::tint(theme::DANGER)))
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
 use crate::theme;
 use warpui_kit_core::controls;
 

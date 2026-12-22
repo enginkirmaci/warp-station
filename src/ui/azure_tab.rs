@@ -694,11 +694,7 @@ impl AzureView {
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(if focused {
-                gpui::Hsla::from(theme::accent())
-            } else {
-                gpui::Hsla::from(theme::hairline())
-            })
+            .border_color(theme::hairline())
             .bg(theme::surface())
             .track_focus(&self.list_focus)
             .on_key_down(cx.listener(|this, event, window, cx| {
@@ -1741,7 +1737,7 @@ trait TintedRow: Sized {
 impl TintedRow for gpui::Stateful<gpui::Div> {
     fn when_run_tint(self, failed: bool) -> Self {
         if failed {
-            self.bg(theme::tint(theme::DEL))
+            self.bg(theme::DIFF_DEL_BG)
         } else {
             self
         }

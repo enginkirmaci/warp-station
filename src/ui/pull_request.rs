@@ -1231,7 +1231,7 @@ impl PullRequestView {
                     .flex()
                     .gap_1p5()
                     .font_family(theme::code_font())
-                    .text_size(px(theme::font_meta()))
+                    .text_size(px(theme::font_micro()))
                     .child(
                         div()
                             .text_color(theme::SUCCESS_BRIGHT)
@@ -1977,12 +1977,14 @@ impl PullRequestView {
             if label != day {
                 list = list.child(
                     div()
-                        .px(px(13.))
-                        .h(px(30.))
+                        .px_4()
+                        .h(px(26.))
                         .flex()
-                        .items_center()
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::text_muted())
+                        .items_end()
+                        .pb_0p5()
+                        .text_size(px(theme::font_sub()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_dim())
                         .child(label.clone()),
                 );
                 day = label;
@@ -2029,7 +2031,8 @@ impl PullRequestView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(theme::font_meta()))
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .child(entry.headline.clone()),
                     )
@@ -2038,9 +2041,9 @@ impl PullRequestView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(theme::font_micro()))
+                            .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
-                            .child(avatar(&who, 16.))
+                            .child(avatar(&who, 20.))
                             .child(
                                 div()
                                     .flex_1()
@@ -2217,7 +2220,7 @@ impl PullRequestView {
                     .items_center()
                     .gap_2()
                     .h(px(34.))
-                    .px(px(13.))
+                    .px_4()
                     .border_b_1()
                     .border_color(if files_focused {
                         gpui::Hsla::from(theme::accent())
@@ -2264,8 +2267,8 @@ impl PullRequestView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_2()
-                    .h(px(30.))
-                    .pl(px(10.))
+                    .h(px(34.))
+                    .pl(px(13.))
                     .pr_2()
                     .border_l(px(3.))
                     .border_color(if selected {

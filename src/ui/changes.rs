@@ -445,7 +445,7 @@ const COMMIT_RAIL_ROW_H: f32 = 34.;
 /// The git toolbar's height.
 const TOOLBAR_H: f32 = 52.;
 /// The file and commit lists' head height: the same band the work list uses.
-const LIST_HEAD_H: f32 = 40.;
+const LIST_HEAD_H: f32 = 34.;
 /// The branch selector's width.
 const BRANCH_W: f32 = 260.;
 /// How far the shared picker's rail popup insets itself inside the slot the
@@ -4993,6 +4993,7 @@ impl ChangesView {
                     .role(gpui::Role::Label)
                     .aria_label(label)
                     .test_support()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(label),
             )
             .child(
@@ -7516,14 +7517,14 @@ impl ChangesView {
                 })
                 .child(
                     div()
-                        .w(px(26.))
-                        .h(px(14.))
+                        .w(px(36.))
+                        .h(px(20.))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
                         .px(px(2.))
-                        .rounded(px(7.))
+                        .rounded_full()
                         .bg(if include_untracked {
                             theme::accent()
                         } else {
@@ -7531,7 +7532,7 @@ impl ChangesView {
                         })
                         .when(include_untracked, |track| track.justify_end())
                         .when(!include_untracked, |track| track.justify_start())
-                        .child(div().size(px(10.)).rounded(px(5.)).bg(theme::surface())),
+                        .child(div().size(px(16.)).rounded_full().bg(theme::surface())),
                 )
                 .child(
                     div()
@@ -9063,7 +9064,8 @@ fn section_header(
         .gap_1p5()
         .w_full()
         .h(px(FILE_ROW_H))
-        .px_1()
+        .pl(px(16.))
+        .pr_2()
         .rounded(px(6.))
         .hover(|s| s.bg(theme::panel()))
         .child(title.flex_1())
