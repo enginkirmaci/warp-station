@@ -2989,6 +2989,9 @@ impl Store {
                 self.focus_requested = true;
                 cx.notify();
             }
+            UiEvent::OpenRepoRequested { path } => {
+                self.request_open_repo(&path, cx);
+            }
             UiEvent::ClipboardHotkey { message } => {
                 // the copy ran on the trigger thread (gpui's Wayland
                 // clipboard write is focus-gated); here we only toast
@@ -8096,6 +8099,15 @@ impl Store {
     /// single-instance door; the window activates itself and clears it.
     pub fn take_focus_request(&mut self) -> bool {
         std::mem::take(&mut self.focus_requested)
+    }
+
+    /// Ask the window to open one repository: select it when the list knows it,
+    /// otherwise wait for the scan and never add an unknown path silently.
+    pub fn request_open_repo(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.focus_requested = true;
+        self.pending_selection = Some(path.to_owned());
+        self.ensure_row_selected(cx);
+        cx.notify();
     }
 
     /// Drops the selection. The page's next pass picks a row again, so this is

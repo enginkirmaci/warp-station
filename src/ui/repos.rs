@@ -24,7 +24,7 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use std::cell::Cell;
 use std::rc::Rc;
-use warp_station_core::settings::RepoSortMode;
+use warp_station_core::settings::{RepoListState, RepoSortMode};
 use warpui_kit_core::{list_nav, motion, pane_nav, shell};
 
 /// The pane head's running totals over the live (non-archived) list.
@@ -66,7 +66,8 @@ pub struct ReposPage {
     /// The Repositories tab's list toggle. `Auto` keeps the default (open,
     /// except a wide detail tab on a compact window closes it on its own);
     /// `Shown`/`Hidden` are the user's own choice and override that default.
-    home_list: HomeList,
+    /// Seeded from the settings and written back on every toggle.
+    home_list: RepoListState,
     /// Ctrl+\\ inside a repo tab: the list is back.
     list_in_tab: bool,
     /// Keeps the active tab in view when the strip overflows.
@@ -89,17 +90,6 @@ pub struct ReposPage {
     /// The pointer card's keyboard owner; focused while it is up so Escape
     /// takes it down.
     menu_focus: FocusHandle,
-}
-
-/// The Repositories tab's list state. A repo tab is separate: it hides the
-/// list unless the user asked for it, and an asked-for list is never
-/// auto-hidden.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum HomeList {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
 }
 
 /// A page-level card opened by a right press, anchored where the pointer was.
@@ -164,6 +154,11 @@ impl ReposPage {
         })
         .detach();
         store.update(cx, |s, cx| s.ensure_row_selected(cx));
+        // the toggle's last choice outlives the window; a fresh settings file
+        // reads as `Auto` and the repo-tab list as closed
+        let (home_list, list_in_tab) = store
+            .read(cx)
+            .settings_with(|settings| (settings.repos.home_list, settings.repos.list_in_tab));
         Self {
             store,
             dialog: None,
@@ -178,10 +173,10 @@ impl ReposPage {
             tag_trigger: Rc::new(Cell::new(None)),
             sort_trigger: Rc::new(Cell::new(None)),
             head_triggers: HeadTriggers::default(),
-            home_list: HomeList::Auto,
+            home_list,
             strip_scroll: ScrollHandle::new(),
             strip_active: None,
-            list_in_tab: false,
+            list_in_tab,
             list_version,
             repo_focus,
             repo_scroll: ScrollHandle::new(),
@@ -353,14 +348,22 @@ impl ReposPage {
     pub fn toggle_list(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.store.read(cx).active_repo_tab.is_some() {
             self.list_in_tab = !self.list_in_tab;
+            let open = self.list_in_tab;
+            self.store.update(cx, |store, _| {
+                store.update_settings(|settings| settings.repos.list_in_tab = open);
+            });
         } else {
             // flip what is on screen, so the toggle can reopen the list the
             // compact default closed
             self.home_list = if self.list_visible(window, cx) {
-                HomeList::Hidden
+                RepoListState::Hidden
             } else {
-                HomeList::Shown
+                RepoListState::Shown
             };
+            let state = self.home_list;
+            self.store.update(cx, |store, _| {
+                store.update_settings(|settings| settings.repos.home_list = state);
+            });
         }
         cx.notify();
     }
@@ -378,9 +381,9 @@ impl ReposPage {
             return self.list_in_tab;
         }
         match self.home_list {
-            HomeList::Shown => true,
-            HomeList::Hidden => false,
-            HomeList::Auto => {
+            RepoListState::Shown => true,
+            RepoListState::Hidden => false,
+            RepoListState::Auto => {
                 let wide_tab = matches!(
                     store.active_detail_tab(),
                     crate::store::WorkspaceTab::Changes | crate::store::WorkspaceTab::History

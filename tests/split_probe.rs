@@ -198,6 +198,31 @@ fn scratch_store(
     (store, net_rx)
 }
 
+/// A store on a settings file a previous window wrote: the restart half of a
+/// persistence probe. The channel stays open for the whole probe.
+fn reopened_store(
+    cx: &mut TestAppContext,
+    path: &std::path::Path,
+    repos: Vec<RepoEntry>,
+) -> gpui::Entity<Store> {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        let mut store = Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                path.to_path_buf(),
+            )),
+        );
+        store.group_by_root = false;
+        store.replace_repos(repos);
+        store
+    });
+    std::mem::forget(net_rx);
+    store
+}
+
 /// Two folder groups, for the probes that drive the bands.
 fn grouped_store(cx: &mut TestAppContext, name: &str) -> gpui::Entity<Store> {
     cx.update(gpui_kit::init);
@@ -4498,6 +4523,81 @@ fn the_list_toggle_follows_the_view_it_is_on(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
         "and the toggle brings it back"
+    );
+}
+
+/// The Repositories list toggle is a saved choice: a window reopened on the
+/// same settings file shows the list the last window left, not the default.
+#[gpui::test]
+fn the_list_toggle_choice_survives_a_restart(cx: &mut TestAppContext) {
+    let scratch = scratch_path("list-restart");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
+    let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
+    {
+        let vcx = open_window(&store, cx);
+        assert!(
+            vcx.debug_bounds("repos-list-pane").is_some(),
+            "the untouched default list is open"
+        );
+        click(vcx, "list-toggle");
+        assert!(
+            vcx.debug_bounds("repos-list-pane").is_none(),
+            "the toggle hides it"
+        );
+    }
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.settings().repos.home_list),
+        warp_station_core::settings::RepoListState::Hidden,
+        "the explicit hide is saved"
+    );
+
+    let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
+    let vcx = open_window(&store, cx);
+    assert!(
+        vcx.debug_bounds("repos-list-pane").is_none(),
+        "a restart on the same settings keeps the list hidden"
+    );
+    click(vcx, "list-toggle");
+    assert!(vcx.debug_bounds("repos-list-pane").is_some());
+}
+
+/// A list the user opened inside a repo tab is restored with the tab; the
+/// repo tab's own toggle is separate from the Repositories tab's.
+#[gpui::test]
+fn the_repo_tab_list_choice_survives_a_restart(cx: &mut TestAppContext) {
+    let scratch = scratch_path("repo-tab-list-restart");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
+    let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
+    {
+        let vcx = open_window(&store, cx);
+        vcx.simulate_keystrokes("ctrl-t");
+        draw(vcx);
+        assert_eq!(active_tab(&store, vcx).as_deref(), Some("/probe/alpha"));
+        assert!(
+            vcx.debug_bounds("repos-list-pane").is_none(),
+            "a repo tab starts with the list hidden"
+        );
+        click(vcx, "list-toggle");
+        assert!(
+            vcx.debug_bounds("repos-list-pane").is_some(),
+            "the toggle opens it"
+        );
+    }
+    assert!(
+        cx.read_entity(&store, |s, _| s.settings().repos.list_in_tab),
+        "the open repo-tab list is saved"
+    );
+
+    let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
+    let vcx = open_window(&store, cx);
+    assert_eq!(
+        active_tab(&store, vcx).as_deref(),
+        Some("/probe/alpha"),
+        "the repo tab comes back on screen"
+    );
+    assert!(
+        vcx.debug_bounds("repos-list-pane").is_some(),
+        "so does the list left open inside it"
     );
 }
 

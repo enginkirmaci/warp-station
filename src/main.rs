@@ -42,6 +42,7 @@ fn main() {
 
     // a live instance owns the single-instance door: hand it this launch and
     // exit before logging touches the same files
+    let initial_repo = warp_station::ipc::repo_arg();
     if warp_station::ipc::try_forward() {
         return;
     }
@@ -65,9 +66,12 @@ fn main() {
 
     application()
         .with_assets(assets::EmbedAssets::new())
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             let (_net_handle, net_sender, event_rx) = warp_station::net::spawn_net_thread();
             let store = cx.new(|cx| Store::new(cx, net_sender));
+            if let Some(repo) = initial_repo.clone() {
+                store.update(cx, |store, cx| store.request_open_repo(&repo, cx));
+            }
             // the shared startup: kit init, the shared text size (seeded from
             // this app's old setting) and palette, follow hooks, the first
             // kit-theme pass and reduced motion

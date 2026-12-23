@@ -19,8 +19,36 @@ use tokio::net::TcpListener;
 use tokio::net::tcp::OwnedReadHalf;
 use warpui_kit_platform::door::{self, MAX_LINE, token_matches};
 
-/// The one command the door answers: bring the running window forward.
+/// The door commands: bring the running window forward, or bring it forward
+/// with one repository selected.
 pub const FOCUS: &str = "focus";
+pub const OPEN_REPO: &str = "open_repo";
+
+/// The repository passed on this launch as `--repo <path>` (or
+/// `--repo=<path>`), for both the cold start and the second-launch handoff.
+pub fn repo_arg() -> Option<String> {
+    repo_arg_in(std::env::args_os().skip(1))
+}
+
+fn repo_arg_in<I>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if let Some(path) = arg.strip_prefix("--repo=") {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(path.to_owned());
+            }
+        }
+        if arg == "--repo" {
+            return args.next().map(|path| path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
 
 /// Where the endpoint lives. Tests (and a scratch home) can redirect it with
 /// `WARP_STATION_IPC_DIR`, so a probe's net thread never publishes into the
@@ -131,6 +159,24 @@ async fn handle_conn(
             Ok(()) => Ok(json!({})),
             Err(_) => Err("app is shutting down".to_string()),
         }
+    } else if cmd == OPEN_REPO {
+        match request
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            Some(path) => match events
+                .send(UiEvent::OpenRepoRequested {
+                    path: path.to_owned(),
+                })
+                .await
+            {
+                Ok(()) => Ok(json!({})),
+                Err(_) => Err("app is shutting down".to_string()),
+            },
+            None => Err("open_repo needs a path".to_string()),
+        }
     } else {
         Err(format!("unknown command: {cmd}"))
     };
@@ -158,11 +204,17 @@ async fn read_line(reader: &mut AsyncBufReader<OwnedReadHalf>) -> Option<String>
 /// caller then exits without starting a second app. A stale endpoint (dead
 /// port) reads false and the launch proceeds normally.
 pub fn try_forward() -> bool {
-    try_forward_in(&dir())
+    let repo = repo_arg();
+    try_forward_in_repo(&dir(), repo.as_deref())
 }
 
 /// Test seam for [`try_forward`]: the endpoint files live in `dir`.
 pub fn try_forward_in(dir: &Path) -> bool {
+    try_forward_in_repo(dir, None)
+}
+
+/// The same handoff, optionally asking the live window for one repository.
+fn try_forward_in_repo(dir: &Path, repo: Option<&str>) -> bool {
     let Some((port, token)) = door::read_endpoint_in(dir) else {
         return false;
     };
@@ -187,7 +239,11 @@ pub fn try_forward_in(dir: &Path) -> bool {
     if welcome.get("ok").and_then(Value::as_bool) != Some(true) {
         return false;
     }
-    if !write_line(&mut writer, &json!({"id": 1, "cmd": FOCUS})) {
+    let request = match repo {
+        Some(path) => json!({"id": 1, "cmd": OPEN_REPO, "path": path}),
+        None => json!({"id": 1, "cmd": FOCUS}),
+    };
+    if !write_line(&mut writer, &request) {
         return false;
     }
     read_frame(&mut reader).and_then(|frame| frame.get("ok").and_then(Value::as_bool)) == Some(true)
@@ -233,6 +289,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_launch_forwards_open_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, receiver) = async_channel::unbounded::<UiEvent>();
+        let door = start_in(dir.path().to_path_buf(), events).await.unwrap();
+        let endpoint = dir.path().to_path_buf();
+        let forwarded = tokio::task::spawn_blocking(move || {
+            try_forward_in_repo(&endpoint, Some("/tmp/some-repository"))
+        })
+        .await
+        .unwrap();
+        assert!(forwarded, "the live door answers the open_repo forward");
+        match receiver.recv().await {
+            Ok(UiEvent::OpenRepoRequested { path }) => {
+                assert_eq!(path, "/tmp/some-repository");
+            }
+            _ => panic!("expected an open_repo request"),
+        }
+        unpublish(&door);
+    }
+
+    #[tokio::test]
     async fn a_wrong_token_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (events, _receiver) = async_channel::unbounded::<UiEvent>();
@@ -244,5 +321,23 @@ mod tests {
             .await
             .unwrap();
         assert!(!forwarded);
+    }
+}
+
+#[cfg(test)]
+mod repo_arg_tests {
+    use super::*;
+
+    #[test]
+    fn the_repo_argument_reads_both_spellings() {
+        let split = vec![
+            std::ffi::OsString::from("--repo"),
+            std::ffi::OsString::from("/tmp/one"),
+        ];
+        assert_eq!(repo_arg_in(split).as_deref(), Some("/tmp/one"));
+        let joined = vec![std::ffi::OsString::from("--repo=/tmp/two")];
+        assert_eq!(repo_arg_in(joined).as_deref(), Some("/tmp/two"));
+        let none = vec![std::ffi::OsString::from("--version")];
+        assert_eq!(repo_arg_in(none), None);
     }
 }

@@ -1076,6 +1076,11 @@ pub enum UiEvent {
     /// A second launch asked the running instance to come forward (the
     /// single-instance door); the window takes it as an activation request.
     FocusRequested,
+    /// A second launch asked the running instance to open one repository: the
+    /// path is selected when it is in the list, never added silently.
+    OpenRepoRequested {
+        path: String,
+    },
 }
 
 /// Which `Store::on_*_event` handler owns an event.
@@ -1157,6 +1162,7 @@ impl UiEvent {
             UiEvent::TemplateLoaded { .. }
             | UiEvent::CodeSearchSettled { .. }
             | UiEvent::FocusRequested
+            | UiEvent::OpenRepoRequested { .. }
             | UiEvent::ClipboardHotkey { .. } => UiEventGroup::Misc,
             UiEvent::WarpAvailability { .. }
             | UiEvent::WarpStatus { .. }
