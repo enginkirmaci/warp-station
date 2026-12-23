@@ -344,6 +344,7 @@ fn an_explicit_refresh_while_a_pass_is_in_flight_rechecks_after_it(cx: &mut Test
                 folder: ALPHA.into(),
                 snapshot: None,
                 branches: Vec::new(),
+                base_branch: None,
                 recent: Vec::new(),
                 stashes: Vec::new(),
             },

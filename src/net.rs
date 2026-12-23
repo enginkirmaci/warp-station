@@ -743,6 +743,9 @@ pub enum UiEvent {
         folder: String,
         snapshot: Option<warp_station_core::model::GitChangeSnapshot>,
         branches: Vec<warp_station_core::model::GitBranchRef>,
+        /// The branch HEAD was created from, when its reflog records it: the
+        /// New pull request form starts its base there.
+        base_branch: Option<String>,
         recent: Vec<warp_station_core::model::GitCommitInfo>,
         /// The repository's stash entries, newest first: the `refs/stash`
         /// reflog rides the same in-process read, so a stash verb's settle
@@ -1274,7 +1277,7 @@ async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>) {
 /// take it from. The status walk is shared with the row's status probe, so a
 /// selection or refresh pays one full worktree scan, not two.
 async fn workspace_loaded(folder: PathBuf) -> Vec<UiEvent> {
-    let (probe, snapshot, branches, recent, stashes) = tokio::task::spawn_blocking({
+    let (probe, snapshot, branches, base_branch, recent, stashes) = tokio::task::spawn_blocking({
         let folder = folder.clone();
         move || {
             let fetch_seed = repo_store::read_last_fetch_seed(&folder);
@@ -1291,13 +1294,14 @@ async fn workspace_loaded(folder: PathBuf) -> Vec<UiEvent> {
                 probe,
                 snapshot,
                 warp_station_core::git::read::branches(&folder).unwrap_or_default(),
+                warp_station_core::git::read::base_branch(&folder),
                 warp_station_core::git::read::recent_commits(&folder).unwrap_or_default(),
                 warp_station_core::git::read::stash_entries(&folder),
             )
         }
     })
     .await
-    .unwrap_or((None, None, Vec::new(), Vec::new(), Vec::new()));
+    .unwrap_or((None, None, Vec::new(), None, Vec::new(), Vec::new()));
     // The row must settle even when the repository cannot be probed (an
     // unborn HEAD, a deleted folder, a failed status walk): the old full
     // pass always reported a zeroed probe, and the selection/refresh paths
@@ -1314,6 +1318,7 @@ async fn workspace_loaded(folder: PathBuf) -> Vec<UiEvent> {
             folder: folder.to_string_lossy().to_string(),
             snapshot,
             branches,
+            base_branch,
             recent,
             stashes,
         },
@@ -3946,6 +3951,42 @@ mod tests {
             assert_eq!(delay, std::time::Duration::from_secs(expected));
             delay = warp_reconnect_delay(delay);
         }
+    }
+
+    /// The workspace read that drives the Changes tab also tells the store
+    /// which branch the checked-out branch was created from, so the New pull
+    /// request form can start its base there.
+    #[tokio::test]
+    async fn the_workspace_load_carries_the_heads_created_from_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "base"]);
+        run(&["branch", "-m", "main"]);
+        run(&["branch", "develop"]);
+        run(&["switch", "-q", "-c", "feature/dev", "develop"]);
+
+        let events = workspace_loaded(dir.path().to_path_buf()).await;
+        let base = events.into_iter().find_map(|event| match event {
+            UiEvent::ChangesLoaded { base_branch, .. } => Some(base_branch),
+            _ => None,
+        });
+        assert_eq!(
+            base,
+            Some(Some("develop".to_string())),
+            "the workspace read names the branch the head was created from"
+        );
     }
 
     /// async_channel's receiver has no try_iter; drain what is queued.

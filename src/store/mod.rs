@@ -334,6 +334,9 @@ pub struct Store {
     /// it on.
     merge_after: Option<String>,
     pub branches: Vec<warp_station_core::model::GitBranchRef>,
+    /// The branch the checked-out branch was created from, from git's reflog
+    /// during the workspace load. The New pull request form opens on it.
+    pub base_branch: Option<String>,
     pub recent_commits: Vec<warp_station_core::model::GitCommitInfo>,
     pub unpushed: Option<std::collections::HashSet<String>>,
     /// Running git work by folder: [`GitAction::label`]. One job per repository;
@@ -764,6 +767,7 @@ impl Store {
             merge_editor_open: false,
             merge_after: None,
             branches: Vec::new(),
+            base_branch: None,
             recent_commits: Vec::new(),
             unpushed: None,
             git_jobs: std::collections::HashMap::new(),
@@ -1482,6 +1486,7 @@ impl Store {
                 folder,
                 snapshot,
                 branches,
+                base_branch,
                 recent,
                 stashes,
             } => {
@@ -1490,6 +1495,7 @@ impl Store {
                     self.set_changes(snapshot);
                     self.changes_loaded_for = Some(folder);
                     self.branches = branches;
+                    self.base_branch = base_branch;
                     if !recent.is_empty() {
                         self.recent_commits = recent;
                     }
@@ -7378,13 +7384,18 @@ impl Store {
     }
 
     /// Opens the form with the branches it would most likely want: the checked
-    /// out branch as the source, the repository's default branch as the base.
+    /// out branch as the source, the branch it was created from as the base,
+    /// falling back to the repository's default branch.
     pub fn open_new_pull(&mut self, cx: &mut Context<Self>) {
         let head = self
             .selected_entry()
             .and_then(|repo| repo.git_branch_name.clone())
             .unwrap_or_default();
-        let base = self.default_branch();
+        let base = self
+            .base_branch
+            .clone()
+            .filter(|base| !base.trim().is_empty() && base != &head)
+            .unwrap_or_else(|| self.default_branch());
         let folder = self.selected_repo.clone();
         let source = match folder.as_deref() {
             Some(folder) if self.github_create_available(folder) => {
@@ -7464,8 +7475,9 @@ impl Store {
         cx.notify();
     }
 
-    /// The base the form starts on: what GitHub calls the default branch, then
-    /// the usual two names if the details have not landed.
+    /// The base the form falls back to when the checked-out branch's reflog
+    /// names no parent: what GitHub calls the default branch, then the usual
+    /// two names if the details have not landed.
     fn default_branch(&self) -> String {
         if let Some(branch) = self
             .github_details
@@ -8131,6 +8143,7 @@ impl Store {
         self.web_history_commit = None;
         self.web_history_file = None;
         self.branches.clear();
+        self.base_branch = None;
         self.recent_commits.clear();
         self.set_history(Vec::new());
         self.history_loaded = false;

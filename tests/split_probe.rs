@@ -2489,6 +2489,52 @@ fn the_new_pull_request_form_opens_in_the_pane(cx: &mut TestAppContext) {
     );
 }
 
+/// A branch cut from `develop` opens its pull request against `develop`, not
+/// against the repository's default branch.
+#[gpui::test]
+fn the_new_pull_form_starts_on_the_branch_the_head_was_created_from(cx: &mut TestAppContext) {
+    use warp_station_core::model::{GitBranchKind, GitBranchRef};
+
+    let (store, _net_rx) = scratch_store(cx, "new-pull-base", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 1, 0, cx);
+    let cx = open_window(&store, cx);
+    let branches: Vec<GitBranchRef> = ["main", "develop", "release", "feature/dev"]
+        .into_iter()
+        .map(|name| GitBranchRef {
+            name: name.into(),
+            kind: GitBranchKind::Local,
+        })
+        .collect();
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.repos[0].git_branch_name = Some("feature/dev".into());
+        s.on_net_event(
+            UiEvent::ChangesLoaded {
+                folder: "/probe/alpha".into(),
+                snapshot: None,
+                branches,
+                base_branch: Some("develop".into()),
+                recent: Vec::new(),
+                stashes: Vec::new(),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    click(cx, "detail-tab-pulls");
+    click(cx, "list-new");
+
+    let pair = cx.read_entity(&store, |s, _| {
+        s.new_pull
+            .as_ref()
+            .map(|form| (form.head.clone(), form.base.clone()))
+    });
+    assert_eq!(
+        pair,
+        Some(("feature/dev".into(), "develop".into())),
+        "the form compares the head against the branch it was created from"
+    );
+}
+
 /// The New pull request verb needs no snapshot URL: the form is written in the
 /// pane, so `gh` alone makes it reachable.
 #[gpui::test]
@@ -5273,6 +5319,7 @@ fn the_refresh_button_spins_until_its_reads_settle(cx: &mut TestAppContext) {
                 folder: "/probe/alpha".into(),
                 snapshot: None,
                 branches: Vec::new(),
+                base_branch: None,
                 recent: Vec::new(),
                 stashes: Vec::new(),
             },

@@ -436,6 +436,107 @@ pub fn branches(folder: &Path) -> Option<Vec<GitBranchRef>> {
     .flatten()
 }
 
+/// The branch the checked-out branch was created from, when git's reflog still
+/// records it: the local branch named in `branch: Created from <parent>`, or
+/// for a plain `git checkout -b <name>` the branch HEAD moved from in the
+/// matching `checkout: moving from <parent> to <name>` entry. A remote-tracking
+/// parent (`origin/develop`) is reported as its branch name (`develop`), since
+/// that is what a pull request compares against. `None` on a detached HEAD,
+/// an unborn branch, a repository without reflogs, a parent that no longer
+/// exists, or a branch created from a commit/tag rather than a branch.
+pub fn base_branch(folder: &Path) -> Option<String> {
+    with_repo(folder, |repo| {
+        let head = repo.head().ok()?;
+        if !head.is_branch() {
+            return None;
+        }
+        let head_name = head.shorthand().ok()?.to_string();
+        let reflog = repo.reflog(&format!("refs/heads/{head_name}")).ok()?;
+        // reflog index 0 is the newest entry; the creation entry is the oldest
+        let created = reflog.iter().last()?;
+        let message = created.message().ok().flatten()?.trim().to_string();
+        let parent = message
+            .strip_prefix("branch: Created from ")?
+            .trim()
+            .to_string();
+        let parent = if parent == "HEAD" {
+            checkout_source(repo, &head_name, created.committer().when().seconds())?
+        } else {
+            parent
+        };
+        let base = branch_from_source(repo, &parent)?;
+        (base != head_name).then_some(base)
+    })
+    .flatten()
+}
+
+/// The branch HEAD moved from in the checkout that created `head_name`, read
+/// from HEAD's reflog. The creation entry is the oldest matching one at or
+/// after the branch's own creation time, so a later checkout of the same
+/// branch cannot claim it.
+fn checkout_source(repo: &Repository, head_name: &str, created_seconds: i64) -> Option<String> {
+    let reflog = repo.reflog("HEAD").ok()?;
+    let suffix = format!(" to {head_name}");
+    for entry in reflog.iter().rev() {
+        let Ok(Some(message)) = entry.message() else {
+            continue;
+        };
+        let Some(parent) = message
+            .trim()
+            .strip_prefix("checkout: moving from ")
+            .and_then(|rest| rest.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        if entry.committer().when().seconds() >= created_seconds {
+            return Some(parent.to_string());
+        }
+    }
+    None
+}
+
+/// A branch creation source resolved to a base branch name: an exact local
+/// branch wins, a remote-tracking ref maps to the branch name after its remote,
+/// and anything else (a commit, tag or vanished branch) has no base.
+fn branch_from_source(repo: &Repository, source: &str) -> Option<String> {
+    let source = source.trim();
+    if source.is_empty() || source == "HEAD" {
+        return None;
+    }
+    if let Some(local) = source.strip_prefix("refs/heads/") {
+        return local_branch_exists(repo, local).then(|| local.to_string());
+    }
+    if local_branch_exists(repo, source) {
+        return Some(source.to_string());
+    }
+    let remotes = repo.remotes().ok()?;
+    let mut names: Vec<String> = remotes
+        .iter()
+        .filter_map(|remote| remote.ok().flatten().map(str::to_string))
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for remote in names {
+        let Some(branch) = source
+            .strip_prefix(&remote)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|branch| !branch.is_empty())
+        else {
+            continue;
+        };
+        if repo
+            .find_reference(&format!("refs/remotes/{source}"))
+            .is_ok()
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
+fn local_branch_exists(repo: &Repository, name: &str) -> bool {
+    repo.find_reference(&format!("refs/heads/{name}")).is_ok()
+}
+
 /// Upper bound on the commits one compare lists; a branch longer than this is
 /// a rebase waiting to happen, not a preview.
 const MAX_COMPARE_COMMITS: usize = 200;
@@ -3132,5 +3233,160 @@ mod pull_upstream_tests {
         set_config(&dir, "branch.main.merge", "refs/tags/v1");
         assert_eq!(pull_upstream(&dir), None, "a tag is not a branch ref");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod base_branch_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ws-base-branch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-c")
+            .arg("user.name=t")
+            .arg("-c")
+            .arg("user.email=t@example.com")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A repository with one commit on `main` and branches `develop` and
+    /// `release` at the same commit.
+    fn repo(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        let repo = git2::Repository::init(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+        run(&dir, &["branch", "-m", "main"]);
+        let commit = repo.find_commit(oid).unwrap();
+        repo.branch("develop", &commit, false).unwrap();
+        repo.branch("release", &commit, false).unwrap();
+        dir
+    }
+
+    /// `git checkout -b <name> <parent>` records the named parent directly.
+    #[test]
+    fn a_branch_created_from_a_named_branch_uses_it_as_base() {
+        let dir = repo("named");
+        run(&dir, &["checkout", "-q", "-b", "feature/dev", "develop"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("develop"));
+
+        run(&dir, &["checkout", "-q", "-b", "feature/rel", "release"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("release"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `git switch -c <name>` records `Created from HEAD`; HEAD's reflog names
+    /// the branch it moved from.
+    #[test]
+    fn a_branch_created_from_head_uses_the_previous_branch() {
+        let dir = repo("head");
+        run(&dir, &["checkout", "-q", "develop"]);
+        run(&dir, &["switch", "-q", "-c", "feature/head"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("develop"));
+
+        // switching back and forth later must not replace the creation parent
+        run(&dir, &["checkout", "-q", "release"]);
+        run(&dir, &["checkout", "-q", "feature/head"]);
+        run(&dir, &["checkout", "-q", "main"]);
+        run(&dir, &["checkout", "-q", "feature/head"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("develop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A branch started from a remote-tracking ref compares against the branch
+    /// on the remote, not its `origin/`-prefixed name.
+    #[test]
+    fn a_remote_tracking_parent_maps_to_the_branch_name() {
+        let dir = repo("remote");
+        let repo = git2::Repository::open(&dir).unwrap();
+        repo.remote("origin", "https://example.com/example.git")
+            .unwrap();
+        let oid = head_oid(&dir).expect("head");
+        repo.reference("refs/remotes/origin/develop", oid, false, "test")
+            .unwrap();
+        run(
+            &dir,
+            &["checkout", "-q", "-b", "feature/remote", "origin/develop"],
+        );
+        assert_eq!(base_branch(&dir).as_deref(), Some("develop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A setup branch created without a reflog (`git branch <name> <parent>`
+    /// followed by a checkout) still records its named parent.
+    #[test]
+    fn a_branch_created_in_place_keeps_its_parent() {
+        let dir = repo("in-place");
+        run(&dir, &["branch", "feature/inplace", "release"]);
+        run(&dir, &["checkout", "-q", "feature/inplace"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("release"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit/tag start point, a vanished parent, a detached HEAD, a missing
+    /// reflog and a directory that is not a repository all yield no base.
+    #[test]
+    fn no_branch_parent_yields_no_base() {
+        let dir = repo("missing");
+        let oid = head_oid(&dir).expect("head");
+        run(
+            &dir,
+            &["checkout", "-q", "-b", "feature/commit", &oid.to_string()],
+        );
+        assert_eq!(base_branch(&dir), None, "a commit is not a branch");
+
+        run(&dir, &["checkout", "-q", "-b", "feature/orphan", "develop"]);
+        assert_eq!(base_branch(&dir).as_deref(), Some("develop"));
+        run(&dir, &["branch", "-D", "develop"]);
+        assert_eq!(base_branch(&dir), None, "the parent no longer exists");
+
+        run(&dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            base_branch(&dir),
+            None,
+            "detached HEAD has no branch parent"
+        );
+
+        run(
+            &dir,
+            &[
+                "-c",
+                "core.logAllRefUpdates=false",
+                "checkout",
+                "-q",
+                "-b",
+                "feature/nolog",
+            ],
+        );
+        assert_eq!(
+            base_branch(&dir),
+            None,
+            "no reflog means no recorded parent"
+        );
+
+        let empty = scratch("empty");
+        assert_eq!(base_branch(&empty), None, "not a repository");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

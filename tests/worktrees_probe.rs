@@ -860,6 +860,7 @@ fn refresh_asks_for_worktrees_with_another_tab_showing(cx: &mut gpui::TestAppCon
                 folder: "/probe/repo".into(),
                 snapshot: None,
                 branches: Vec::new(),
+                base_branch: None,
                 recent: Vec::new(),
                 stashes: Vec::new(),
             },
