@@ -728,6 +728,14 @@ fn stash_files_follow_the_shared_tree_switch(cx: &mut TestAppContext) {
     draw(cx);
     let _ = drain_net(&net_rx);
     assert!(cx.debug_bounds("stash-folder-src").is_some());
+    let toggle = cx
+        .debug_bounds("files-tree-toggle")
+        .expect("the stash Files head carries the tree toggle");
+    let diff = cx.debug_bounds("stash-diff").expect("the stash diff draws");
+    assert!(
+        toggle.origin.y < diff.origin.y,
+        "the tree toggle sits in the stash Files head, not the diff header"
+    );
 
     store.update(cx, |store, _| store.set_tree_view(false));
     draw(cx);

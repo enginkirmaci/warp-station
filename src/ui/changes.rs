@@ -3142,6 +3142,10 @@ impl Render for ChangesView {
             let file_focused = self.file_focus.is_focused(window);
             let file_count = groups.0.len() + groups.1.len();
             let file_column = self.store.read(cx).pane_width(Pane::ChangesFiles);
+            let show_tooltips = self
+                .store
+                .read(cx)
+                .settings_with(|settings| settings.general.show_tooltips);
             let merge_section =
                 merge_stopped.then(|| self.render_merge_changes(&merge_rows, window, cx));
             let mut files = div()
@@ -3185,7 +3189,7 @@ impl Render for ChangesView {
                             file_focused,
                             "files-head-focused",
                             "files-head-idle",
-                            None,
+                            Some(self.render_tree_toggle(show_tooltips, cx)),
                         ))
                         .child(file_list),
                 );
@@ -3952,9 +3956,6 @@ impl ChangesView {
                 diff_controls::land_scroll(&self.diff_scroll, direction);
             }
         }
-        // The file rail's tree/flat switch sits with the diff's view toggles:
-        // both sides of the pane's controls live in the diff header now.
-        let tree_toggle = self.render_tree_toggle(show_tooltips, cx);
         let wrap_view = cx.entity();
         let layout_view = wrap_view.clone();
         let expand_view = wrap_view.clone();
@@ -4169,7 +4170,6 @@ impl ChangesView {
                                     ));
                                 crate::ui::with_tooltip(button, show_tooltips, "Find in diff")
                             })
-                            .child(tree_toggle)
                             .child(diff_controls::wrap_toggle(
                                 "diff",
                                 self.diff_wrap,
@@ -4259,8 +4259,9 @@ impl ChangesView {
             .into_any_element()
     }
 
-    /// The diff header's tree/flat switch: one app-wide setting, so every
-    /// file list follows the same choice.
+    /// The Files header's tree/flat switch: one app-wide setting, so every
+    /// file list follows the same choice. The control sits with the list it
+    /// changes, never in a diff header.
     fn render_tree_toggle(&self, show_tooltips: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tree = self.tree_view;
         let button = div()
@@ -4957,7 +4958,10 @@ impl ChangesView {
             .items_center()
             .gap_2()
             .h(px(LIST_HEAD_H))
-            .px_4()
+            // the row verbs sit 8 px off the column edge; the head's trailing
+            // switch (and the History rail's) lines up with them
+            .pl_4()
+            .pr_2()
             .border_b_1()
             .border_color(if focused {
                 theme::accent()
@@ -6290,6 +6294,10 @@ impl ChangesView {
             self.pane_nav.register(&self.commit_rail_focus);
         }
         let rail_focused = self.commit_rail_focus.is_focused(window);
+        let show_tooltips = self
+            .store
+            .read(cx)
+            .settings_with(|settings| settings.general.show_tooltips);
         let rail_items = self.commit_rail_items(&details);
         let rail_files = details.clone();
         let rows = uniform_list(
@@ -6348,7 +6356,7 @@ impl ChangesView {
                 rail_focused,
                 "commit-files-head-focused",
                 "commit-files-head-idle",
-                None,
+                Some(self.render_tree_toggle(show_tooltips, cx)),
             ))
             .child(rows)
             .child(resize::handle(Pane::CommitRail));
@@ -8088,10 +8096,16 @@ impl ChangesView {
             .into_any_element();
             let band_h =
                 (STASH_FILES_HEAD_H + items_len as f32 * COMMIT_RAIL_ROW_H).min(STASH_FILES_MAX_H);
+            let show_tooltips = self
+                .store
+                .read(cx)
+                .settings_with(|settings| settings.general.show_tooltips);
+            let tree_toggle = self.render_tree_toggle(show_tooltips, cx);
             let files_head = div()
                 .flex_shrink_0()
                 .h(px(STASH_FILES_HEAD_H))
-                .px(px(14.))
+                .pl(px(14.))
+                .pr_2()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -8102,8 +8116,9 @@ impl ChangesView {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_faint())
                 .child("Files")
+                .child(details.files.len().to_string())
                 .child(div().flex_1())
-                .child(details.files.len().to_string());
+                .child(tree_toggle);
             Some(
                 div()
                     .flex_shrink_0()

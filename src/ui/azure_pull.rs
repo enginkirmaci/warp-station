@@ -1334,6 +1334,22 @@ impl AzurePullView {
         if !self.diff_expanded {
             self.pane_nav.register(&self.files_focus);
         }
+        // the rail's own head carries the tree/flat switch: the control sits
+        // with the list it changes, not in the diff header
+        let tree_toggle = diff_features::tree_toggle(
+            self.tree_view,
+            self.store.clone(),
+            {
+                let this = this.clone();
+                move |next, cx| {
+                    this.update(cx, |view, cx| {
+                        view.tree_view = next;
+                        cx.notify();
+                    });
+                }
+            },
+            show_tooltips,
+        );
         let mut rail = div()
             .flex()
             .flex_col()
@@ -1359,7 +1375,8 @@ impl AzurePullView {
                     .items_center()
                     .gap_2()
                     .h(px(34.))
-                    .px(px(16.))
+                    .pl(px(16.))
+                    .pr_2()
                     .border_b_1()
                     .border_color(if focused {
                         gpui::Hsla::from(theme::accent())
@@ -1379,7 +1396,8 @@ impl AzurePullView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_muted())
                             .child(format!("{}", files.len())),
-                    ),
+                    )
+                    .child(div().ml_auto().child(tree_toggle)),
             );
         let mut rows = div()
             .id("azure-pull-files")
@@ -1567,20 +1585,6 @@ impl AzurePullView {
             },
             show_tooltips,
         );
-        let tree_toggle = diff_features::tree_toggle(
-            self.tree_view,
-            self.store.clone(),
-            {
-                let this = this.clone();
-                move |next, cx| {
-                    this.update(cx, |view, cx| {
-                        view.tree_view = next;
-                        cx.notify();
-                    });
-                }
-            },
-            show_tooltips,
-        );
         let copy_path = diff_features::copy_path_button(&file.path, self.store.clone());
         let open_editor = self
             .store
@@ -1678,7 +1682,6 @@ impl AzurePullView {
                             .child(copy_path)
                             .children(open_editor)
                             .child(find_button)
-                            .child(tree_toggle)
                             .child(controls)
                             .child(view_toggle)
                             .child(expand_toggle),

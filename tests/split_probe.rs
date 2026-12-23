@@ -1841,6 +1841,15 @@ fn repositories_heading_and_add_sit_over_the_list_beside_the_repo_tabs(cx: &mut 
     assert!(add.origin.x > list.origin.x + list.size.width / 2.);
     assert!(clone.origin.x > add.origin.x);
     assert!(add.origin.y < list.origin.y, "Add repo sits above the list");
+    let refresh = cx.debug_bounds("refresh-button").expect("Refresh");
+    let refresh_right = refresh.origin.x + refresh.size.width;
+    let lead_right = clone.origin.x + clone.size.width;
+    let drift = f32::from(refresh_right - lead_right).abs();
+    assert!(
+        drift <= 1.5,
+        "the list head's Refresh lines up with the lead bar's right edge \
+         (off by {drift}px)"
+    );
 
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);

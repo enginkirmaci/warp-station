@@ -209,9 +209,13 @@ fn expanding_the_changes_diff_keeps_the_live_find(cx: &mut TestAppContext) {
     let toggle = vcx
         .debug_bounds("files-tree-toggle")
         .expect("the tree toggle draws");
+    let files_head = vcx
+        .debug_bounds("files-head-focused")
+        .or_else(|| vcx.debug_bounds("files-head-idle"))
+        .expect("the Files head draws");
     assert!(
-        toggle.origin.x >= pane.origin.x,
-        "the file-tree toggle lives in the diff header, not the file-list header"
+        toggle.origin.x >= files_head.origin.x && toggle.origin.x < pane.origin.x,
+        "the file-tree toggle lives in the Files head, not the diff header"
     );
     find_term(vcx, "needle");
     assert!(drawn(vcx, "changes-list"), "the file column is up");
@@ -223,6 +227,10 @@ fn expanding_the_changes_diff_keeps_the_live_find(cx: &mut TestAppContext) {
 
     click(vcx, "diff-expand-toggle");
     assert!(!drawn(vcx, "changes-list"), "the file column steps aside");
+    assert!(
+        vcx.debug_bounds("files-tree-toggle").is_none(),
+        "the tree switch hides with the file column"
+    );
     assert!(drawn(vcx, "diff-text"), "the diff keeps its rows");
     let expanded_width = vcx
         .debug_bounds("changes-diff")

@@ -508,10 +508,10 @@ fn expanding_a_pull_diff_hides_its_siblings_and_restores_them(cx: &mut TestAppCo
         .expect("the diff head draws");
     let tree_toggle = vcx
         .debug_bounds("files-tree-toggle")
-        .expect("the tree toggle draws");
+        .expect("the Files head carries the tree toggle");
     assert!(
-        tree_toggle.origin.x >= diff_head.origin.x,
-        "the tree toggle lives in the diff header"
+        tree_toggle.origin.x < diff_head.origin.x,
+        "the tree toggle lives in the Files head, not the diff header"
     );
     assert!(vcx.debug_bounds("diff-copy-path").is_some());
     assert!(
@@ -525,7 +525,7 @@ fn expanding_a_pull_diff_hides_its_siblings_and_restores_them(cx: &mut TestAppCo
     assert_ne!(
         vcx.read_entity(&store, |store, _| store.settings().files.tree_view),
         tree_before,
-        "the diff head's tree toggle persists the app-wide choice"
+        "the Files head's tree toggle persists the app-wide choice"
     );
     click(vcx, "files-tree-toggle");
     click(vcx, "diff-copy-path");

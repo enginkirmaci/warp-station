@@ -409,6 +409,13 @@ fn history_and_drill_down_draw(cx: &mut TestAppContext) {
         f32::from(body.size.height)
     );
     if let Some(rail) = cx.debug_bounds("commit-files") {
+        let toggle = cx
+            .debug_bounds("files-tree-toggle")
+            .expect("the commit Files head carries the tree toggle");
+        assert!(
+            toggle.origin.y < rail.origin.y && toggle.origin.x < rail.origin.x + rail.size.width,
+            "the tree toggle sits in the commit Files head, not the diff header"
+        );
         let file_row = cx
             .debug_bounds("commit-file-0")
             .expect("the commit rail's first row draws");
@@ -1578,7 +1585,30 @@ fn the_tree_toggle_restores_the_flat_list(cx: &mut TestAppContext) {
         cx.debug_bounds("u-folder-src/ui").is_some(),
         "the tree is the default"
     );
-    assert!(cx.debug_bounds("files-tree-toggle").is_some());
+    let files_head = cx
+        .debug_bounds("files-head-focused")
+        .or_else(|| cx.debug_bounds("files-head-idle"))
+        .expect("the Files head draws");
+    let toggle = cx
+        .debug_bounds("files-tree-toggle")
+        .expect("the Files head carries the tree toggle");
+    let diff_pane = cx
+        .debug_bounds("changes-diff")
+        .expect("the diff pane draws");
+    assert!(
+        toggle.origin.x >= files_head.origin.x && toggle.origin.x < diff_pane.origin.x,
+        "the tree toggle lives in the Files head, not the diff header"
+    );
+    let row = cx
+        .debug_bounds("u-src/ui/a.rs")
+        .expect("the unstaged file row draws");
+    let toggle_right = toggle.origin.x + toggle.size.width;
+    let row_right = row.origin.x + row.size.width;
+    let inset = f32::from(row_right - toggle_right);
+    assert!(
+        (inset - 8.0).abs() <= 1.0,
+        "the tree toggle keeps the row actions' 8px right gutter (got {inset})"
+    );
 
     click(cx, "files-tree-toggle");
     assert!(

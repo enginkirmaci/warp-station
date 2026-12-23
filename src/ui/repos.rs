@@ -1139,6 +1139,7 @@ impl ReposPage {
                 "Add repo",
                 "Add repo",
                 "icons/icon-plus.svg",
+                "icons/icon-plus.svg",
                 false,
                 cx.listener(|this, _, window, cx| {
                     let depth = this
@@ -1154,6 +1155,7 @@ impl ReposPage {
                 "clone-button",
                 "Clone",
                 "Cloning",
+                "icons/icon-cloud-download.svg",
                 "icons/icon-cloud-download.svg",
                 cloning,
                 cx.listener(|this, _, window, cx| {
@@ -1555,6 +1557,9 @@ impl ReposPage {
                 if scanning { "Refreshing" } else { "Refresh" },
                 "Refreshing",
                 "icons/icon-refresh.svg",
+                // the titlebar's Refreshing chip turns the same plain arc: the
+                // refresh glyph's arrowheads belong to the idle button only
+                "icons/icon-spinner.svg",
                 scanning,
                 move |_, _, cx| {
                     store_refresh.update(cx, |s, cx| {
@@ -1764,7 +1769,10 @@ impl ReposPage {
             .flex()
             .flex_col()
             .gap_2p5()
-            .px_4()
+            // the right gutter matches the lead bar above, so the Refresh
+            // action lines up under the lead's buttons
+            .pl_4()
+            .pr_2()
             .pt_3p5()
             .pb_2()
             .border_b_1()
@@ -2015,6 +2023,7 @@ fn icon_action(
     label: &'static str,
     busy_label: &'static str,
     icon_path: &'static str,
+    busy_icon: &'static str,
     busy: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
@@ -2047,7 +2056,7 @@ fn icon_action(
                 .text_color(theme::text_dim())
                 .child(status_spinner(
                     SharedString::from(format!("{id}-spin")),
-                    icon_path,
+                    busy_icon,
                     px(theme::icon_medium()),
                     theme::BEHIND,
                 ))

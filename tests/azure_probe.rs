@@ -1113,10 +1113,10 @@ fn the_azure_files_tab_asks_for_the_diff_it_shows(cx: &mut TestAppContext) {
         .expect("the diff head draws");
     let tree_toggle = cx
         .debug_bounds("files-tree-toggle")
-        .expect("the tree toggle draws");
+        .expect("the Files head carries the tree toggle");
     assert!(
-        tree_toggle.origin.x >= diff_head.origin.x,
-        "the tree toggle lives in the diff header"
+        tree_toggle.origin.x < diff_head.origin.x,
+        "the tree toggle lives in the Files head, not the diff header"
     );
     assert!(cx.debug_bounds("diff-copy-path").is_some());
     assert!(
@@ -1130,7 +1130,7 @@ fn the_azure_files_tab_asks_for_the_diff_it_shows(cx: &mut TestAppContext) {
     assert_ne!(
         cx.read_entity(&store, |store, _| store.settings().files.tree_view),
         tree_before,
-        "the diff head's tree toggle persists the app-wide choice"
+        "the Files head's tree toggle persists the app-wide choice"
     );
     click(cx, "files-tree-toggle");
     click(cx, "diff-copy-path");
