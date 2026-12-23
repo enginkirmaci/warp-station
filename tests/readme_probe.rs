@@ -3,7 +3,7 @@
 
 use gpui::TestAppContext;
 use gpui::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station::ui::window::MainWindow;
 use warp_station_core::repo_store::RepoEntry;
@@ -181,6 +181,41 @@ fn the_readme_menu_prints_the_copy_key(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("menu-key-Ctrl C").is_some(),
         "the read-only editor's Copy row prints the window's Ctrl C"
+    );
+}
+
+/// A relative image in the README resolves against the repository root: the
+/// engine needs that folder as its image base or it falls back to showing the
+/// source line instead of the picture.
+#[gpui::test]
+fn a_readme_relative_image_loads_from_the_repository_root(cx: &mut TestAppContext) {
+    let folder = scratch_repo(
+        "image",
+        Some("# Alpha\n\n![screenshot](docs/screenshots/station.png)\n"),
+    );
+    let repo = Path::new(&folder);
+    std::fs::create_dir_all(repo.join("docs/screenshots")).expect("scratch images folder");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/screenshots/station.png"),
+        repo.join("docs/screenshots/station.png"),
+    )
+    .expect("copy the screenshot into the scratch repo");
+    let store = scratch_store(cx, "image", vec![entry("alpha", &folder)]);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    // the asset arrives on a later frame; the loaded image grows the document
+    draw(cx);
+    draw(cx);
+
+    let pane = cx
+        .debug_bounds("readme-pane")
+        .expect("the README pane renders");
+    // the source line alone keeps the pane near its heading's height; the
+    // picture is far taller than that at the card's width
+    assert!(
+        pane.size.height > gpui::px(200.),
+        "the README image takes its row: {:?}",
+        pane.size
     );
 }
 

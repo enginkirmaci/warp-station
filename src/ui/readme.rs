@@ -9,6 +9,7 @@ use crate::ui::A11y;
 use crate::ui::icon;
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px, relative};
+use std::path::PathBuf;
 use warpui_kit_core::shell;
 use warpui_kit_markdown::LiveEditorState;
 
@@ -148,6 +149,12 @@ impl Render for ReadmeView {
                 self.editor = None;
                 self.fed_text = None;
             }
+        }
+
+        // the README's relative image paths resolve against its repository
+        // root; a selection change re-points the editor before it draws
+        if let Some(editor) = &self.editor {
+            md::set_base_dir(editor, folder.as_deref().map(PathBuf::from), cx);
         }
 
         let actions = div()

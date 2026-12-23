@@ -43,6 +43,17 @@ pub fn feed<C: gpui::AppContext>(
     editor.update(cx, |state, cx| state.set_value(text, window, cx));
 }
 
+/// The folder relative image paths resolve against — a repository README
+/// against its repository root. Without one the engine shows the markdown
+/// source for every relative image; absolute paths still load.
+pub fn set_base_dir<C: gpui::AppContext>(
+    editor: &Entity<LiveEditorState>,
+    base: Option<std::path::PathBuf>,
+    cx: &mut C,
+) {
+    editor.update(cx, |state, cx| state.set_base_dir(base, cx));
+}
+
 /// The laid-out editor: sized to its content (the surrounding pane scrolls;
 /// the editor never becomes an inner scroll area).
 pub fn render_read_only(editor: &Entity<LiveEditorState>, cx: &gpui::App) -> AnyElement {
