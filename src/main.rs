@@ -176,12 +176,18 @@ fn main() {
                     // `show: false` only reaches the Windows window: asking
                     // the compositor to minimize the new window is the one
                     // path both platforms honour. Wayland can only minimize a
-                    // mapped toplevel, so the first frame asks again; a
-                    // Windows or X11 window is already up at creation.
+                    // mapped toplevel, so the first frame asks again. A
+                    // Windows or X11 window is already up at creation: a retry
+                    // queued there cannot run while the window is minimized,
+                    // then fires on the first taskbar restore and collapses
+                    // the window again.
                     if start_minimized
                         && let Err(err) = cx.update_window(window_handle, |_, window, _| {
                             window.minimize_window();
-                            window.on_next_frame(|window, _| window.minimize_window());
+                            #[cfg(target_os = "linux")]
+                            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                                window.on_next_frame(|window, _| window.minimize_window());
+                            }
                         })
                     {
                         tracing::warn!("start minimized: {err}");
