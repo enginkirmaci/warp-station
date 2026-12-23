@@ -175,19 +175,15 @@ fn main() {
                     // This gpui rev has no minimized `WindowBounds`, and
                     // `show: false` only reaches the Windows window: asking
                     // the compositor to minimize the new window is the one
-                    // path both platforms honour. Wayland can only minimize a
-                    // mapped toplevel, so the first frame asks again. A
-                    // Windows or X11 window is already up at creation: a retry
-                    // queued there cannot run while the window is minimized,
-                    // then fires on the first taskbar restore and collapses
-                    // the window again.
+                    // path both platforms honour. Do it on the first frame,
+                    // after the window is mapped, and only once: minimizing
+                    // immediately and retrying on the next frame leaves that
+                    // retry pending while the window is minimized, so it
+                    // fires on the first taskbar restore and collapses the
+                    // window again.
                     if start_minimized
                         && let Err(err) = cx.update_window(window_handle, |_, window, _| {
-                            window.minimize_window();
-                            #[cfg(target_os = "linux")]
-                            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                                window.on_next_frame(|window, _| window.minimize_window());
-                            }
+                            window.on_next_frame(|window, _| window.minimize_window());
                         })
                     {
                         tracing::warn!("start minimized: {err}");
