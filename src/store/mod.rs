@@ -8523,15 +8523,18 @@ impl Store {
             return;
         }
         // so does last run's selected row; one the scan no longer finds falls
-        // back to the first row below
+        // back to the first row below. A sibling can hand us the repository
+        // through a different path spelling (for example a symlinked parent),
+        // so resolve aliases before deciding the pending selection is gone.
         if let Some(folder) = self.pending_selection.clone() {
-            if self
-                .repos
-                .iter()
-                .any(|repo| repo.folder_path.to_string_lossy() == folder.as_str())
-            {
+            let matched = self.repos.iter().find_map(|repo| {
+                let candidate = repo.folder_path.to_string_lossy();
+                warp_station_core::paths::same_resolved_folder(&candidate, &folder)
+                    .then(|| candidate.into_owned())
+            });
+            if let Some(found) = matched {
                 self.pending_selection = None;
-                self.select_repo(&folder, cx);
+                self.select_repo(&found, cx);
                 return;
             }
             if !self.scanning && !self.repos.is_empty() {

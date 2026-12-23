@@ -80,6 +80,20 @@ pub fn same_folder_text(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether two folder spellings name the same folder on disk, including
+/// aliases through a symlink or a different canonical prefix. The text compare
+/// stays the fast path; only a mismatch canonicalizes both (an external door
+/// may hand us `/mnt/...` while the scan list holds `/home/.../Developments`).
+pub fn same_resolved_folder(a: &str, b: &str) -> bool {
+    if same_folder_text(a, b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +142,36 @@ mod tests {
             AppPaths::app_dir().join("cache").join("flow.json")
         );
         assert_eq!(AppPaths::pomodoro_dir(), root.join("pomodoro"));
+    }
+}
+
+#[cfg(test)]
+mod resolved_folder_tests {
+    use super::*;
+
+    #[test]
+    fn same_resolved_folder_follows_a_symlinked_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-station-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let real = dir.join("real");
+        let link = dir.join("alias");
+        std::fs::create_dir_all(real.join("repo")).expect("real repo");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let left = real.join("repo");
+        let right = link.join("repo");
+        if right.exists() {
+            assert!(same_resolved_folder(
+                &left.to_string_lossy(),
+                &right.to_string_lossy()
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
