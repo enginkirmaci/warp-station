@@ -519,6 +519,8 @@ fn the_palette_knows_loaded_objects_and_their_verbs(cx: &mut TestAppContext) {
                     dirty: 0,
                     ahead: 0,
                     behind: 0,
+                    created: None,
+                    missing: false,
                 }]),
             },
             cx,

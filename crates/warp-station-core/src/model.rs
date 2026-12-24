@@ -3,6 +3,7 @@
 //! the mutable copies the UI renders.
 
 use chrono::{DateTime, Local};
+use std::time::SystemTime;
 
 /// One working-tree change. `status_code` is the porcelain status ("M", "A",
 /// "?"…); for staged+unstaged combinations the two XY characters are kept
@@ -370,6 +371,13 @@ pub struct WorktreeRow {
     /// repository row uses.
     pub ahead: u32,
     pub behind: u32,
+    /// The checkout folder's birth time, the only creation stamp git does not
+    /// record. `None` when the folder is gone or the filesystem keeps no
+    /// birth time.
+    pub created: Option<SystemTime>,
+    /// Git considers the checkout gone (prunable): the folder it names is no
+    /// longer on disk.
+    pub missing: bool,
 }
 
 /// Outcome of one sync command: success, the actionable stderr line on

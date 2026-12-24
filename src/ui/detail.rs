@@ -199,6 +199,12 @@ pub fn render(
             WorkspaceTab::Changes => Some(repo.git_modified_count),
             WorkspaceTab::PullRequests => Some(repo.pull_total()),
             WorkspaceTab::Issues => Some(repo.issue_total()),
+            // the listing carries paths and labels even while the tab is
+            // hidden, so the strip can count the linked checkouts without
+            // opening the tab
+            WorkspaceTab::Worktrees => store
+                .worktree_load(&folder)
+                .map(|load| load.rows.len() as u32),
             _ => None,
         };
         let target = entities.clone();
@@ -214,7 +220,9 @@ pub fn render(
                     }
                 })
                 .children(count.filter(|count| *count > 0).map(|count| {
+                    let count_selector = format!("{selector}-count");
                     div()
+                        .debug_selector(move || count_selector.clone())
                         .text_size(px(theme::font_meta()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_muted())

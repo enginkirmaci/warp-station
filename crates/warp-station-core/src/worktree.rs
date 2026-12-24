@@ -6,6 +6,16 @@
 use crate::git::read;
 use crate::model::WorktreeRow;
 use std::path::Path;
+use std::time::SystemTime;
+
+/// The checkout folder's birth time. Git keeps none, so the folder's own
+/// creation stamp is the only source; a folder that is gone or a filesystem
+/// that reports no birth time gives `None` and the row simply omits the date.
+fn created_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.created().ok())
+}
 
 fn entries(folder: &Path) -> Result<Vec<warpui_kit_worktree::Worktree>, String> {
     warpui_kit_worktree::list(folder)
@@ -29,6 +39,8 @@ pub fn rows(folder: &Path) -> Result<Vec<WorktreeRow>, String> {
                 dirty: probe.as_ref().map_or(0, |probe| probe.modified_count),
                 ahead: probe.as_ref().map_or(0, |probe| probe.ahead_count),
                 behind: probe.as_ref().map_or(0, |probe| probe.behind_count),
+                created: created_at(&entry.path),
+                missing: entry.prunable,
             }
         })
         .collect())
@@ -46,6 +58,8 @@ pub fn listing(folder: &Path) -> Result<Vec<WorktreeRow>, String> {
             dirty: 0,
             ahead: 0,
             behind: 0,
+            created: created_at(&entry.path),
+            missing: entry.prunable,
         })
         .collect())
 }

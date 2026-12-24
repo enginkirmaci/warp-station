@@ -9686,6 +9686,8 @@ mod tests {
                     dirty: 0,
                     ahead: 0,
                     behind: 0,
+                    created: None,
+                    missing: false,
                 }],
                 loading: true,
                 ..WorktreeLoad::default()

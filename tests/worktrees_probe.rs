@@ -6,7 +6,7 @@ use gpui::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use warp_station::net::{NetCommand, UiEvent, spawn_net_thread};
 use warp_station::store::{Store, WorkspaceTab};
 use warp_station_core::repo_store::RepoEntry;
@@ -120,6 +120,16 @@ fn the_listing_reads_a_real_worktree() {
         "the row names the checkout's own folder"
     );
     assert_eq!(rows[0].dirty, 0, "a fresh worktree is clean");
+    assert!(!rows[0].missing, "a live checkout is not missing");
+    if std::fs::metadata(&worktree)
+        .and_then(|meta| meta.created())
+        .is_ok()
+    {
+        assert!(
+            rows[0].created.is_some(),
+            "a filesystem with birth time gives the row its creation stamp"
+        );
+    }
 
     // a change in that checkout shows up on its own row
     std::fs::write(worktree.join("readme.md"), "probe\nedited\n").expect("edit");
@@ -134,6 +144,26 @@ fn the_listing_reads_a_real_worktree() {
     })
     .expect("the listing succeeds");
     assert_eq!(rows[0].dirty, 1);
+
+    // a checkout whose folder went away is still listed, but git marks it
+    // prunable and there is no folder left to carry a birth time
+    std::fs::remove_dir_all(&worktree).expect("remove the checkout folder");
+    cmd_tx
+        .send_blocking(NetCommand::Worktrees {
+            folder: root.clone(),
+        })
+        .expect("send");
+    let rows = wait_for(&evt_rx, "the prunable listing", |event| match event {
+        UiEvent::WorktreesLoaded { result, .. } => Some(result),
+        _ => None,
+    })
+    .expect("the listing succeeds");
+    assert_eq!(rows.len(), 1, "the entry survives its folder");
+    assert!(rows[0].missing, "git marks the entry prunable");
+    assert!(
+        rows[0].created.is_none(),
+        "a gone folder has no birth time to show"
+    );
 }
 
 /// A stand-in warp-agent door: the family handshake, one answer, and a log of
@@ -327,6 +357,8 @@ fn the_worktrees_tab_draws_its_rows(cx: &mut gpui::TestAppContext) {
                         dirty: 2,
                         ahead: 1,
                         behind: 0,
+                        created: None,
+                        missing: false,
                     },
                     warp_station_core::model::WorktreeRow {
                         path: "/probe/repo/.worktrees/agent-two".into(),
@@ -334,6 +366,8 @@ fn the_worktrees_tab_draws_its_rows(cx: &mut gpui::TestAppContext) {
                         dirty: 0,
                         ahead: 0,
                         behind: 2,
+                        created: None,
+                        missing: false,
                     },
                 ]),
             },
@@ -351,6 +385,10 @@ fn the_worktrees_tab_draws_its_rows(cx: &mut gpui::TestAppContext) {
         cx.debug_bounds("detail-tab-worktrees").is_some(),
         "the strip carries the Worktrees tab"
     );
+    assert!(
+        cx.debug_bounds("detail-tab-worktrees-count").is_some(),
+        "a tab with linked checkouts names how many it holds"
+    );
     let page = cx
         .debug_bounds("worktrees-page")
         .expect("the tab's page draws");
@@ -360,6 +398,56 @@ fn the_worktrees_tab_draws_its_rows(cx: &mut gpui::TestAppContext) {
     assert!(
         row.origin.y >= page.origin.y,
         "the row sits inside the page: page {page:?}, row {row:?}"
+    );
+}
+
+/// The strip's count does not wait for the Worktrees tab to open: the cheap
+/// hidden-tab listing already names the linked checkouts, so the number is up
+/// while the tab is still closed.
+#[gpui_kit::gpui::test]
+fn the_worktrees_count_shows_while_the_tab_is_hidden(cx: &mut gpui::TestAppContext) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        store.replace_repos(vec![entry("repo", "/probe/repo")]);
+        store.select_repo("/probe/repo", cx);
+        store
+    });
+    store.update(cx, |store, cx| {
+        store.on_net_event(
+            UiEvent::WorktreesListed {
+                folder: "/probe/repo".into(),
+                result: Ok(vec![warp_station_core::model::WorktreeRow {
+                    path: "/probe/repo/.worktrees/agent-one".into(),
+                    branch: "agent/one".into(),
+                    dirty: 0,
+                    ahead: 0,
+                    behind: 0,
+                    created: None,
+                    missing: false,
+                }]),
+            },
+            cx,
+        );
+    });
+    assert_ne!(
+        store.read_with(cx, |store, _| store.active_detail_tab()),
+        WorkspaceTab::Worktrees,
+        "the probe leaves the tab closed"
+    );
+
+    let (_window, cx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("detail-tab-worktrees-count").is_some(),
+        "the closed tab still counts its linked checkouts"
     );
 }
 
@@ -418,6 +506,10 @@ fn an_empty_worktree_listing_shows_the_tab_and_its_empty_state(cx: &mut gpui::Te
     assert!(
         cx.debug_bounds("detail-tab-worktrees").is_some(),
         "the strip carries the Worktrees tab at zero rows"
+    );
+    assert!(
+        cx.debug_bounds("detail-tab-worktrees-count").is_none(),
+        "an empty listing shows no count beside the tab"
     );
     assert!(
         cx.debug_bounds("worktrees-page").is_some(),
@@ -532,6 +624,8 @@ fn a_reload_keeps_a_drawn_worktrees_tab(cx: &mut gpui::TestAppContext) {
                     dirty: 2,
                     ahead: 1,
                     behind: 0,
+                    created: None,
+                    missing: false,
                 }]),
             },
             cx,
@@ -1076,6 +1170,8 @@ fn a_refused_removal_draws_its_force_confirm(cx: &mut gpui::TestAppContext) {
                     dirty: 1,
                     ahead: 0,
                     behind: 0,
+                    created: None,
+                    missing: false,
                 }]),
             },
             cx,
@@ -1134,6 +1230,8 @@ fn a_worktree_row_opens_its_verbs_on_right_click(cx: &mut gpui::TestAppContext) 
                     dirty: 0,
                     ahead: 0,
                     behind: 0,
+                    created: None,
+                    missing: false,
                 }]),
             },
             cx,
@@ -1212,4 +1310,170 @@ fn a_worktree_row_opens_its_verbs_on_right_click(cx: &mut gpui::TestAppContext) 
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
     assert!(cx.debug_bounds("worktree-row-menu").is_none());
+}
+
+/// The list carries the creation date where the checkout folder has one, and a
+/// missing checkout dims to its Remove verb: Chat here and Open folder are not
+/// drawn for a folder that is gone.
+#[gpui_kit::gpui::test]
+fn the_list_shows_created_dates_and_hides_verbs_for_a_missing_checkout(
+    cx: &mut gpui::TestAppContext,
+) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        store.replace_repos(vec![entry("repo", "/probe/repo")]);
+        store.select_repo("/probe/repo", cx);
+        store
+    });
+    let created = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(vec![
+                    warp_station_core::model::WorktreeRow {
+                        path: "/probe/repo/.worktrees/agent-one".into(),
+                        branch: "agent/one".into(),
+                        dirty: 1,
+                        ahead: 2,
+                        behind: 0,
+                        created: Some(created),
+                        missing: false,
+                    },
+                    warp_station_core::model::WorktreeRow {
+                        path: "/probe/repo/.worktrees/agent-two".into(),
+                        branch: "agent/two".into(),
+                        dirty: 0,
+                        ahead: 0,
+                        behind: 0,
+                        created: None,
+                        missing: true,
+                    },
+                ]),
+            },
+            cx,
+        );
+    });
+
+    let (_window, cx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("worktree-list").is_some(),
+        "the rows share one list surface"
+    );
+    assert!(
+        cx.debug_bounds("worktree-created:/probe/repo/.worktrees/agent-one")
+            .is_some(),
+        "a checkout with a birth time shows its creation date"
+    );
+    assert!(
+        cx.debug_bounds("worktree-created:/probe/repo/.worktrees/agent-two")
+            .is_none(),
+        "a missing checkout has no date to show"
+    );
+    assert!(
+        cx.debug_bounds("worktree-missing:/probe/repo/.worktrees/agent-two")
+            .is_some(),
+        "a prunable checkout wears the missing chip"
+    );
+    assert!(
+        cx.debug_bounds("worktree-missing:/probe/repo/.worktrees/agent-one")
+            .is_none(),
+        "a live checkout is not missing"
+    );
+
+    for selector in [
+        "worktree-chat:/probe/repo/.worktrees/agent-one",
+        "worktree-folder:/probe/repo/.worktrees/agent-one",
+        "worktree-remove:/probe/repo/.worktrees/agent-one",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} renders");
+    }
+    for selector in [
+        "worktree-chat:/probe/repo/.worktrees/agent-two",
+        "worktree-folder:/probe/repo/.worktrees/agent-two",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is hidden for a missing checkout"
+        );
+    }
+    assert!(
+        cx.debug_bounds("worktree-remove:/probe/repo/.worktrees/agent-two")
+            .is_some(),
+        "Remove stays for a missing checkout"
+    );
+}
+
+/// The row card follows the same table as the row: a missing checkout's
+/// right-click card carries Remove alone.
+#[gpui_kit::gpui::test]
+fn a_missing_worktree_row_keeps_only_remove_in_its_menu(cx: &mut gpui::TestAppContext) {
+    scratch_home();
+    cx.update(gpui_kit::init);
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        store.group_by_root = false;
+        store.replace_repos(vec![entry("repo", "/probe/repo")]);
+        store.select_repo("/probe/repo", cx);
+        store
+    });
+    store.update(cx, |store, cx| {
+        store.open_detail_tab(WorkspaceTab::Worktrees, cx);
+        store.on_net_event(
+            UiEvent::WorktreesLoaded {
+                folder: "/probe/repo".into(),
+                result: Ok(vec![warp_station_core::model::WorktreeRow {
+                    path: "/probe/repo/.worktrees/agent-two".into(),
+                    branch: "agent/two".into(),
+                    dirty: 0,
+                    ahead: 0,
+                    behind: 0,
+                    created: None,
+                    missing: true,
+                }]),
+            },
+            cx,
+        );
+    });
+
+    let (_window, cx) = cx.add_window_view(|window, cx| {
+        warp_station::ui::window::MainWindow::new(store.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let row = cx.debug_bounds("worktree-row").expect("the row draws");
+    let at = row.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("worktree-row-menu").is_some(),
+        "the row card opens"
+    );
+    assert!(
+        cx.debug_bounds("worktree-menu-remove").is_some(),
+        "Remove is the one verb left"
+    );
+    assert!(
+        cx.debug_bounds("worktree-menu-chat").is_none(),
+        "Chat here is hidden for a missing checkout"
+    );
+    assert!(
+        cx.debug_bounds("worktree-menu-folder").is_none(),
+        "Open folder is hidden for a missing checkout"
+    );
 }

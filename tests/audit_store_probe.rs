@@ -606,6 +606,8 @@ fn a_forced_worktree_read_waits_for_the_in_flight_full_read(cx: &mut TestAppCont
         dirty: 0,
         ahead: 0,
         behind: 0,
+        created: None,
+        missing: false,
     };
     cx.update_entity(&store, |store, cx| {
         store.on_net_event(
@@ -635,6 +637,8 @@ fn a_forced_worktree_read_waits_for_the_in_flight_full_read(cx: &mut TestAppCont
         dirty: 1,
         ahead: 1,
         behind: 0,
+        created: None,
+        missing: false,
     };
     cx.update_entity(&store, |store, cx| {
         store.on_net_event(
@@ -682,6 +686,8 @@ fn a_forced_hidden_listing_rechecks_after_the_in_flight_listing(cx: &mut TestApp
         dirty: 0,
         ahead: 0,
         behind: 0,
+        created: None,
+        missing: false,
     };
     cx.update_entity(&store, |store, cx| {
         store.on_net_event(
@@ -711,6 +717,8 @@ fn a_forced_hidden_listing_rechecks_after_the_in_flight_listing(cx: &mut TestApp
         dirty: 0,
         ahead: 0,
         behind: 0,
+        created: None,
+        missing: false,
     };
     cx.update_entity(&store, |store, cx| {
         store.on_net_event(
@@ -765,6 +773,8 @@ fn a_worktree_removal_rechecks_the_read_in_flight(cx: &mut TestAppContext) {
         dirty: 0,
         ahead: 0,
         behind: 0,
+        created: None,
+        missing: false,
     };
     cx.update_entity(&store, |store, cx| {
         store.on_net_event(
