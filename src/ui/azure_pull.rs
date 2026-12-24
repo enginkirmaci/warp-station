@@ -900,7 +900,7 @@ impl AzurePullView {
                     })
                 })
                 .child(icon(
-                    "icons/icon-open-in-new.svg",
+                    "icons/icon-azure-devops.svg",
                     px(theme::icon_small()),
                     theme::text_dim(),
                 )),

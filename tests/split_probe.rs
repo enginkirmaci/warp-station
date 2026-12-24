@@ -2219,6 +2219,53 @@ fn a_pull_request_opens_beside_the_list(cx: &mut TestAppContext) {
     }
 }
 
+/// A draft's Ready for review is a split too: the chevron continues the
+/// action's edges and opens the menu that carries the rest of the verbs.
+#[gpui::test]
+fn a_draft_ready_for_review_split_is_one_control(cx: &mut TestAppContext) {
+    let (store, _net_rx) =
+        scratch_store(cx, "pull-draft-split", vec![entry("alpha", "/probe/alpha")]);
+    seed_github(&store, "/probe/alpha", 1, 0, cx);
+    let cx = open_window(&store, cx);
+    draw(cx);
+    click(cx, "detail-tab-pulls");
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        let mut pull = ready_pull(0);
+        pull.is_draft = true;
+        std::sync::Arc::make_mut(s.open_pull.as_mut().unwrap()).pull = Some(pull);
+        cx.notify();
+    });
+    draw(cx);
+
+    let action = cx
+        .debug_bounds("pull-ready")
+        .expect("Ready for review draws");
+    let chevron = cx
+        .debug_bounds("pull-primary-menu")
+        .expect("the chevron draws");
+    assert_eq!(action.top(), chevron.top(), "one top edge: {action:?}");
+    assert_eq!(
+        action.bottom(),
+        chevron.bottom(),
+        "one bottom edge: {action:?}"
+    );
+    assert_eq!(
+        action.right(),
+        chevron.left(),
+        "the chevron continues the action: {action:?}"
+    );
+    assert!(
+        cx.debug_bounds("pull-approve").is_none(),
+        "a draft has no Approve split"
+    );
+
+    click(cx, "pull-primary-menu");
+    assert!(
+        cx.debug_bounds("pull-menu-ready").is_some(),
+        "the menu carries Ready for review"
+    );
+}
+
 /// Below 900 px of pane the list and the pull request take turns: a row opens
 /// the detail with Back, and Back and Escape both return to the list.
 #[gpui::test]

@@ -122,7 +122,10 @@ impl RunVerb {
             Self::OpenExternal => {
                 ActionSpec::new("run-menu-open-external", format!("Open on {platform}"))
                     .effect(format!("Open {title} on {platform} in the browser"))
-                    .icon("icons/icon-open-in-new.svg")
+                    .icon(match run.source {
+                        ActivitySource::GitHub => "icons/icon-github.svg",
+                        ActivitySource::Azure => "icons/icon-azure-devops.svg",
+                    })
             }
             Self::CopyLink => ActionSpec::new("run-menu-copy-link", "Copy link")
                 .effect(format!("Copy the link to {title}"))
@@ -1055,7 +1058,7 @@ impl AzureView {
             title_row = title_row.child(crate::ui::primary_button_icon(
                 "run-open",
                 "Open run",
-                "icons/icon-open-in-new.svg",
+                "icons/icon-azure-devops.svg",
                 true,
                 move |_, _, _| {
                     let _ = warp_station_core::terminal::open_url(&url);

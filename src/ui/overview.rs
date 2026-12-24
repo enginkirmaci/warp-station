@@ -522,7 +522,8 @@ impl RepoVerb {
             Self::CopyFolderPath | Self::CopyGitHubUrl | Self::CopyAzureUrl => {
                 "icons/icon-copy.svg"
             }
-            Self::OpenGitHub | Self::OpenAzure => "icons/icon-open-in-new.svg",
+            Self::OpenGitHub => "icons/icon-github.svg",
+            Self::OpenAzure => "icons/icon-azure-devops.svg",
             Self::Favorite(_) => "icons/icon-star.svg",
             Self::Archive(_) => "icons/icon-package.svg",
             Self::OpenInTab => "icons/icon-tab-plus.svg",

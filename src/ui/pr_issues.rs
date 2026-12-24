@@ -286,7 +286,7 @@ impl ActivityVerb {
                     item.source == ActivitySource::Azure && item.kind == ActivityKind::Issue;
                 let (icon, effect) = if work_item {
                     (
-                        "icons/icon-open-in-new.svg",
+                        "icons/icon-azure-devops.svg",
                         format!("Open {reference} on {platform} in the browser"),
                     )
                 } else {
@@ -305,7 +305,10 @@ impl ActivityVerb {
             Self::OpenExternal => {
                 ActionSpec::new("activity-menu-open-external", format!("Open on {platform}"))
                     .effect(format!("Open {reference} on {platform} in the browser"))
-                    .icon("icons/icon-open-in-new.svg")
+                    .icon(match item.source {
+                        ActivitySource::GitHub => "icons/icon-github.svg",
+                        ActivitySource::Azure => "icons/icon-azure-devops.svg",
+                    })
             }
             Self::CopyLink => ActionSpec::new("activity-menu-copy-link", "Copy link")
                 .effect(format!("Copy the link to {reference}"))

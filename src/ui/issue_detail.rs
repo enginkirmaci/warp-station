@@ -107,7 +107,7 @@ impl Render for IssueDetailView {
             .child(crate::ui::primary_button_icon(
                 "issue-open",
                 "Open on GitHub",
-                "icons/icon-open-in-new.svg",
+                "icons/icon-github.svg",
                 true,
                 {
                     let url = url.clone();

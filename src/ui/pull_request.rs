@@ -3060,12 +3060,19 @@ fn head_actions(
         } else if pull.is_draft {
             let this_click = this.clone();
             let store_click = store.clone();
-            crate::ui::primary_button("pull-ready", "Ready for review", !busy, move |_, _, cx| {
-                store_click.update(cx, |store, cx| {
-                    store.act_on_pull(PullAction::Ready, cx);
-                });
-                this_click.update(cx, |_, cx| cx.notify());
-            })
+            // the chevron beside it is the control's other half, so this one
+            // keeps its right corners square
+            crate::ui::primary_button_split(
+                "pull-ready",
+                "Ready for review",
+                !busy,
+                move |_, _, cx| {
+                    store_click.update(cx, |store, cx| {
+                        store.act_on_pull(PullAction::Ready, cx);
+                    });
+                    this_click.update(cx, |_, cx| cx.notify());
+                },
+            )
         } else {
             let store_click = store.clone();
             let armed = merge_armed;
@@ -3193,7 +3200,7 @@ fn head_actions(
                 })
             })
             .child(icon(
-                "icons/icon-open-in-new.svg",
+                "icons/icon-github.svg",
                 px(theme::icon_small()),
                 theme::text_dim(),
             )),
