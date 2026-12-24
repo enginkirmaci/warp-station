@@ -1214,8 +1214,8 @@ fn an_archived_row_has_no_star_to_press(cx: &mut TestAppContext) {
     assert!(!cx.read_entity(&store, |s, _| s.repos[1].is_favorite()));
 }
 
-/// "clean" means nothing at all is waiting: a repo with only a PR open or
-/// commits to pull used to read as clean, because the row never showed them.
+/// Every count that waits is printed, and nothing waits silently: the row has
+/// no clean chip, so an open PR is the one thing it says.
 #[gpui::test]
 fn a_row_shows_all_that_waits_on_it(cx: &mut TestAppContext) {
     let quiet = |name: &str, path: &str| {
@@ -1236,13 +1236,14 @@ fn a_row_shows_all_that_waits_on_it(cx: &mut TestAppContext) {
     let cx = open_window(&store, cx);
 
     assert!(cx.debug_bounds("repo-behind-0").is_some());
-    assert!(cx.debug_bounds("repo-clean-0").is_none());
     assert!(cx.debug_bounds("repo-prs-1").is_some());
-    assert!(
-        cx.debug_bounds("repo-clean-1").is_some(),
-        "an open PR leaves the working tree clean"
-    );
-    assert!(cx.debug_bounds("repo-clean-2").is_some());
+    for ix in 0..3 {
+        let clean = format!("repo-clean-{ix}");
+        assert!(
+            cx.debug_bounds(Box::leak(clean.into_boxed_str())).is_none(),
+            "row {ix} prints no clean chip"
+        );
+    }
 }
 
 #[gpui::test]
@@ -1258,7 +1259,7 @@ fn the_github_switch_takes_its_counts_off_the_row(cx: &mut TestAppContext) {
     let cx = open_window(&store, cx);
 
     assert!(cx.debug_bounds("repo-prs-0").is_none());
-    assert!(cx.debug_bounds("repo-clean-0").is_some());
+    assert!(cx.debug_bounds("repo-clean-0").is_none());
 }
 
 /// The Azure pass's counts land on the entry and sum with GitHub's: one row,

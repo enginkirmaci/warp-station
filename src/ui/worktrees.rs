@@ -530,7 +530,7 @@ impl WorktreesView {
                 move || format!("worktree-missing:{path}")
             };
             chips = chips.child(
-                self.chip(SharedString::from("missing"), theme::WARN, None)
+                self.chip(SharedString::from("missing"), theme::WARN)
                     .debug_selector(selector),
             );
         } else {
@@ -538,28 +538,16 @@ impl WorktreesView {
                 chips = chips.child(self.chip(
                     SharedString::from(format!("{} changed", row.dirty)),
                     theme::CHANGES,
-                    None,
                 ));
             }
             if row.ahead > 0 {
-                chips = chips.child(self.chip(
-                    SharedString::from(format!("{}↑", row.ahead)),
-                    theme::AHEAD,
-                    None,
-                ));
+                chips = chips
+                    .child(self.chip(SharedString::from(format!("{}↑", row.ahead)), theme::AHEAD));
             }
             if row.behind > 0 {
                 chips = chips.child(self.chip(
                     SharedString::from(format!("{}↓", row.behind)),
                     theme::BEHIND,
-                    None,
-                ));
-            }
-            if row.dirty == 0 && row.ahead == 0 && row.behind == 0 {
-                chips = chips.child(self.chip(
-                    SharedString::from("clean"),
-                    theme::SUCCESS_BRIGHT,
-                    Some("icons/icon-check.svg"),
                 ));
             }
         }
@@ -796,13 +784,8 @@ impl WorktreesView {
             .into_any_element()
     }
 
-    fn chip(
-        &self,
-        label: SharedString,
-        color: gpui::Rgba,
-        icon_path: Option<&'static str>,
-    ) -> gpui::Div {
-        let mut chip = div()
+    fn chip(&self, label: SharedString, color: gpui::Rgba) -> gpui::Div {
+        div()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -812,11 +795,8 @@ impl WorktreesView {
             .rounded_full()
             .bg(theme::chip())
             .text_size(px(theme::font_meta()))
-            .text_color(color);
-        if let Some(path) = icon_path {
-            chip = chip.child(icon(path, px(theme::icon_tiny()), color));
-        }
-        chip.child(label)
+            .text_color(color)
+            .child(label)
     }
 }
 

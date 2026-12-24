@@ -1879,7 +1879,8 @@ fn activity_failures_keep_counts_and_the_eager_kick_retries(cx: &mut TestAppCont
     );
 }
 
-/// A row with no status yet says so; "clean" is a claim only a probe earns.
+/// A row with no status yet says so; a quiet row prints no tick after the
+/// probe settles, because the clean chip is gone and zero counts simply leave.
 #[gpui::test]
 fn an_unprobed_row_says_checking_instead_of_clean(cx: &mut TestAppContext) {
     use warp_station::net::UiEvent;
@@ -1930,8 +1931,8 @@ fn an_unprobed_row_says_checking_instead_of_clean(cx: &mut TestAppContext) {
     cx.update(|window, cx| drop(window.draw(cx)));
 
     assert!(
-        cx.debug_bounds("repo-clean-0").is_some(),
-        "the probe's settle earns the clean state"
+        cx.debug_bounds("repo-clean-0").is_none(),
+        "the settled row prints no clean chip"
     );
     assert!(cx.debug_bounds("repo-checking-0").is_none());
 }

@@ -348,9 +348,9 @@ fn row_action(
         .into_any_element()
 }
 
-/// The row's context line: branch, then what is waiting, each in its own hue.
-/// Zero counts leave, so a healthy repo reads as branch and clean. `row_ix`
-/// names the parts for the probes on a list row.
+/// The row's context line: branch, then only what is waiting, each in its own
+/// hue. Zero counts leave, so a quiet repo reads as its branch alone; there is
+/// no clean chip. `row_ix` names the parts for the probes on a list row.
 pub fn stats(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>) -> gpui::Div {
     stats_line(repo, github, azure, row_ix)
 }
@@ -393,7 +393,7 @@ fn stats_line(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>
     };
     if !repo.git_status_loaded {
         // the cache starts a repo without a status (a fresh add, or a first
-        // run): say what is happening instead of claiming "clean"
+        // run): say what is happening instead of reading as quiet
         meta = meta.child(
             div()
                 .when_some(row_ix, |d, ix| {
@@ -417,23 +417,6 @@ fn stats_line(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>
             Some("change"),
             theme::CHANGES,
         ));
-    } else if repo.git_to_pull_count == 0 {
-        meta = meta.child(
-            div()
-                .when_some(row_ix, |d, ix| {
-                    d.debug_selector(move || format!("repo-clean-{ix}"))
-                })
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_color(theme::text_muted())
-                .child(icon(
-                    "icons/icon-check.svg",
-                    px(theme::icon_tiny()),
-                    theme::SUCCESS_BRIGHT,
-                ))
-                .child("clean"),
-        );
     }
     if issues > 0 {
         meta = meta.child(counted(
