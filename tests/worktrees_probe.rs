@@ -115,6 +115,11 @@ fn the_listing_reads_a_real_worktree() {
     assert_eq!(rows.len(), 1, "the repository's own checkout is not a row");
     assert_eq!(rows[0].branch, "agent/one");
     assert_eq!(
+        warp_station_core::git::read::probe(&root).map(|probe| probe.worktree_count),
+        Some(1),
+        "the status probe counts the linked worktrees, main excluded"
+    );
+    assert_eq!(
         rows[0].path,
         worktree.to_string_lossy().to_string(),
         "the row names the checkout's own folder"
@@ -163,6 +168,11 @@ fn the_listing_reads_a_real_worktree() {
     assert!(
         rows[0].created.is_none(),
         "a gone folder has no birth time to show"
+    );
+    assert_eq!(
+        warp_station_core::git::read::probe(&root).map(|probe| probe.worktree_count),
+        Some(1),
+        "a prunable entry is still a linked worktree in the status probe"
     );
 }
 
@@ -799,6 +809,7 @@ fn entry(name: &str, path: &str) -> RepoEntry {
         git_has_remote: true,
         git_branch_published: true,
         git_status_loaded: true,
+        git_worktree_count: 0,
         github_pr_count: 0,
         github_issue_count: 0,
         azure_pull_count: 0,

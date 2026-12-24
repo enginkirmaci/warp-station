@@ -49,6 +49,7 @@ fn entry(name: &str, path: &str, tags: &[&str]) -> RepoEntry {
         git_has_remote: true,
         git_branch_published: true,
         git_status_loaded: true,
+        git_worktree_count: 0,
         github_pr_count: 0,
         github_issue_count: 0,
         azure_pull_count: 0,
@@ -1935,6 +1936,39 @@ fn an_unprobed_row_says_checking_instead_of_clean(cx: &mut TestAppContext) {
         "the settled row prints no clean chip"
     );
     assert!(cx.debug_bounds("repo-checking-0").is_none());
+}
+
+/// A row with linked worktrees prints their count beside its git counts; a
+/// repo without any prints none.
+#[gpui::test]
+fn a_row_with_worktrees_shows_their_count(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    scratch_home();
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::new(cx, net_tx);
+        let mut linked = entry("alpha", "/probe/alpha", &[]);
+        linked.git_worktree_count = 2;
+        let plain = entry("beta", "/probe/beta", &[]);
+        store.replace_repos(vec![linked, plain]);
+        store
+    });
+
+    let store_handle = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(store_handle, window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("repo-worktrees-0").is_some(),
+        "the row names how many linked worktrees it has"
+    );
+    assert!(
+        cx.debug_bounds("repo-worktrees-1").is_none(),
+        "a repo without worktrees prints no count"
+    );
 }
 
 /// Opens a fake `gh` executable so the pass kickers resolve deterministically

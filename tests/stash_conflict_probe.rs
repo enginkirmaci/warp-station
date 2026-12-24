@@ -67,6 +67,7 @@ fn repo_entry(name: &str, path: &str) -> RepoEntry {
         git_has_remote: true,
         git_branch_published: true,
         git_status_loaded: true,
+        git_worktree_count: 0,
         github_pr_count: 0,
         github_issue_count: 0,
         azure_pull_count: 0,

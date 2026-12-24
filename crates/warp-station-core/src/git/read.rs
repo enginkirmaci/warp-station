@@ -97,6 +97,8 @@ pub struct Probe {
     /// state: a conflicting stash apply leaves state Clean with an unmerged
     /// index, and the Conflicts rail must still see it without loading files.
     pub conflicts: bool,
+    /// Linked worktrees on this repository, its own checkout excluded.
+    pub worktree_count: u32,
 }
 
 pub fn probe(folder: &Path) -> Option<Probe> {
@@ -169,6 +171,12 @@ fn probe_from_statuses(repo: &Repository, statuses: &git2::Statuses<'_>) -> Opti
         .find_remote("origin")
         .ok()
         .and_then(|remote| remote.url().ok().and_then(github_web_url_from_remote));
+    // libgit2 lists the linked worktrees from the common git dir; the main
+    // checkout is not an entry there, so the count matches the Worktrees tab
+    let worktree_count = repo
+        .worktrees()
+        .map(|worktrees| worktrees.len() as u32)
+        .unwrap_or(0);
 
     Some(Probe {
         branch_name: Some(branch_name),
@@ -184,6 +192,7 @@ fn probe_from_statuses(repo: &Repository, statuses: &git2::Statuses<'_>) -> Opti
         // Abort ends it, so the Merge page has to stay reachable
         merge: MergeOperation::of_state(repo.state()),
         conflicts,
+        worktree_count,
     })
 }
 

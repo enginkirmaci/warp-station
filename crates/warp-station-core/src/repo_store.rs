@@ -35,6 +35,8 @@ pub struct CachedRepo {
     pub git_has_remote: bool,
     pub git_branch_published: bool,
     pub git_status_loaded: bool,
+    /// Linked worktrees of this repository, its own checkout excluded.
+    pub git_worktree_count: u32,
     /// The GitHub page the probe derived from `remote.origin.url`, so the
     /// first frame after a launch already has the link the probe would fill.
     pub github_web_url: Option<String>,
@@ -75,6 +77,8 @@ pub struct RepoEntry {
     pub git_has_remote: bool,
     pub git_branch_published: bool,
     pub git_status_loaded: bool,
+    /// Linked worktrees of this repository, its own checkout excluded.
+    pub git_worktree_count: u32,
     /// Transient, like the rest of the git status: the origin remote's GitHub
     /// page, filled by the status probe (not a user setting).
     pub github_web_url: Option<String>,
@@ -142,6 +146,7 @@ fn cache_from_entry(repo: &RepoEntry) -> CachedRepo {
         git_has_remote: repo.git_has_remote,
         git_branch_published: repo.git_branch_published,
         git_status_loaded: repo.git_status_loaded,
+        git_worktree_count: repo.git_worktree_count,
         github_web_url: repo.github_web_url.clone(),
         github_pr_count: repo.github_pr_count,
         github_issue_count: repo.github_issue_count,
@@ -175,6 +180,7 @@ pub fn entry_from_cache(cached: &CachedRepo) -> RepoEntry {
         git_has_remote: cached.git_has_remote,
         git_branch_published: cached.git_branch_published,
         git_status_loaded: cached.git_status_loaded,
+        git_worktree_count: cached.git_worktree_count,
         github_web_url: cached.github_web_url.clone(),
         github_pr_count: cached.github_pr_count,
         github_issue_count: cached.github_issue_count,
@@ -216,6 +222,7 @@ pub fn merge_scan(
             git_has_remote: false,
             git_branch_published: false,
             git_status_loaded: false,
+            git_worktree_count: 0,
             github_web_url: None,
             github_pr_count: 0,
             github_issue_count: 0,
@@ -233,6 +240,7 @@ pub fn merge_scan(
             entry.git_has_remote = prev.git_has_remote;
             entry.git_branch_published = prev.git_branch_published;
             entry.git_status_loaded = prev.git_status_loaded;
+            entry.git_worktree_count = prev.git_worktree_count;
             entry.github_web_url = prev.github_web_url.clone();
             entry.github_pr_count = prev.github_pr_count;
             entry.github_issue_count = prev.github_issue_count;
@@ -264,6 +272,7 @@ pub struct StatusProbe {
     pub modified_count: u32,
     pub ahead_count: u32,
     pub behind_count: u32,
+    pub worktree_count: u32,
     pub last_commit_at: Option<chrono::DateTime<chrono::Local>>,
     pub last_fetch_at: Option<chrono::DateTime<chrono::Local>>,
     pub has_remote: bool,
@@ -289,6 +298,7 @@ pub fn apply_status_probe(entry: &mut RepoEntry, probe: &StatusProbe) {
     entry.git_has_remote = probe.has_remote;
     entry.git_branch_published = probe.branch_on_remote;
     entry.github_web_url = probe.github_web_url.clone();
+    entry.git_worktree_count = probe.worktree_count;
     if let Some(fetch_at) = probe.last_fetch_at
         && entry
             .git_last_fetch_at
@@ -332,6 +342,7 @@ mod tests {
             git_has_remote: true,
             git_branch_published: false,
             git_status_loaded: true,
+            git_worktree_count: 3,
             github_pr_count: 2,
             github_issue_count: 3,
             azure_pull_count: 4,
@@ -381,6 +392,14 @@ mod tests {
         assert_eq!(merged[0].azure_pull_count, 4);
         assert_eq!(merged[0].azure_work_item_count, 5);
         assert_eq!(merged[0].pull_total(), 6);
+        assert_eq!(
+            merged[0].git_worktree_count, 3,
+            "a rescan keeps the last count"
+        );
+        assert_eq!(
+            merged[1].git_worktree_count, 0,
+            "a fresh row starts at zero"
+        );
     }
 
     #[test]
@@ -399,6 +418,7 @@ mod tests {
             git_has_remote: false,
             git_branch_published: false,
             git_status_loaded: false,
+            git_worktree_count: 0,
             github_pr_count: 0,
             github_issue_count: 0,
             azure_pull_count: 0,

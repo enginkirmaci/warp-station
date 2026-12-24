@@ -91,6 +91,7 @@ fn entry(name: &str, path: &str) -> RepoEntry {
         git_has_remote: false,
         git_branch_published: false,
         git_status_loaded: true,
+        git_worktree_count: 0,
         github_web_url: None,
         github_pr_count: 0,
         github_issue_count: 0,

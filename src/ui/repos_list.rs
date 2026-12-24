@@ -462,6 +462,20 @@ fn stats_line(repo: &RepoEntry, github: bool, azure: bool, row_ix: Option<usize>
             theme::AHEAD,
         ));
     }
+    if repo.git_worktree_count > 0 {
+        meta = meta.child(
+            div()
+                .when_some(row_ix, |d, ix| {
+                    d.debug_selector(move || format!("repo-worktrees-{ix}"))
+                })
+                .child(counted(
+                    "icons/icon-worktree.svg",
+                    repo.git_worktree_count,
+                    None,
+                    theme::BRANCH,
+                )),
+        );
+    }
     meta
 }
 

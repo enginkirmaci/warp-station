@@ -3674,6 +3674,7 @@ fn status_probe_from(
             modified_count: p.modified_count,
             ahead_count: p.ahead_count,
             behind_count: p.behind_count,
+            worktree_count: p.worktree_count,
             last_commit_at: p.last_commit_at,
             last_fetch_at: fetch_seed,
             has_remote: p.has_remote,
