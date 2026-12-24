@@ -7,7 +7,7 @@
 use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::A11y;
-use crate::ui::detail::{DetailProps, DetailViews};
+use crate::ui::detail::{DetailProps, DetailViews, HeadControls};
 use crate::ui::dialogs::{AddRepoDialog, CloneDialog, Dialog};
 use crate::ui::icon;
 use crate::ui::overview::HeadTriggers;
@@ -901,6 +901,15 @@ impl Render for ReposPage {
                 .children(sort_menu)
                 .children(tag_menu)
         });
+        // the head's branch shelf draws the picker, the git verbs and the
+        // branch row menu from the Changes view, whose state they use; build
+        // them here, before the store read below, because the picker's popup
+        // and the row menu need the view updated
+        let head = self.views.changes.update(cx, |view, cx| HeadControls {
+            branch_picker: view.branch_picker_element(window, cx),
+            git_verbs: view.git_verbs_element(cx),
+            branch_menu: view.render_branch_menu(cx),
+        });
         let detail_body = {
             let store = self.store.read(cx);
             crate::ui::detail::render(
@@ -913,6 +922,7 @@ impl Render for ReposPage {
                     repo_menu: self.repo_menu.as_ref(),
                     launch_menu_open: self.launch_menu_open,
                     triggers: &self.head_triggers,
+                    head,
                 },
                 window,
                 cx,

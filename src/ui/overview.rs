@@ -1,8 +1,8 @@
 //! The Overview tab and the detail head above every tab: the repository's
-//! identity with copyable name and branch, its one primary launch and the repo
-//! menu up top, then what needs a person, where to open it, its status and what
-//! GitHub says about it, as cards in two columns that stack when the pane gets
-//! narrow.
+//! identity with its copyable name, its one primary launch and the repo menu up
+//! top (the branch shelf under it belongs to `detail`), then what needs a
+//! person, where to open it, its status and what GitHub says about it, as cards
+//! in two columns that stack when the pane gets narrow.
 
 use crate::net::GitAction;
 use crate::store::{Store, WorkspaceTab};
@@ -135,9 +135,11 @@ fn head_icon(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
     warpui_kit_core::controls::icon_button(id, label).debug_selector(move || id.into())
 }
 
-/// The head's top row: star, copyable name, copyable branch, then the verbs.
-/// The open tab owns the one filled action, so Open in VS Code only fills on
-/// Overview. Refresh is not repeated here; the list head owns it.
+/// The head's identity row: star, copyable name, then the launch and repo menu.
+/// The branch selector and git verbs live in the detail head's branch shelf,
+/// which owns the row under this one. The open tab owns the one filled action,
+/// so Open in VS Code only fills on Overview. Refresh is not repeated here; the
+/// list head owns it.
 pub(crate) fn header(
     repo: &RepoEntry,
     launchers: &[Launcher],
@@ -153,7 +155,6 @@ pub(crate) fn header(
     let star_folder = folder.to_string();
     let title_target = entities.clone();
     let title_name = repo.name.clone();
-    let branch = repo.git_branch_name.clone();
     div()
         .flex()
         .items_center()
@@ -251,64 +252,6 @@ pub(crate) fn header(
                     .group_hover("insp-title-copy", |d| d.opacity(1.)),
                 ),
         )
-        .child({
-            let target = entities.clone();
-            let copy_name = branch.clone();
-            div()
-                .id("insp-branch-copy")
-                .debug_selector(|| "insp-branch-copy".into())
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .bg(theme::well())
-                .flex_shrink_0()
-                .group("insp-branch-copy")
-                .when_some(branch, |chip, name| {
-                    chip.a11y_button(format!("Copy branch name {name}"))
-                        .tooltip(crate::ui::tooltip_text("Copy branch name"))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::raised()))
-                        .on_click(move |_, _, cx| {
-                            if let Some(name) = copy_name.clone() {
-                                copy_with_toast(name, "Branch name copied", &target, cx);
-                            }
-                        })
-                })
-                .child(icon(
-                    "icons/icon-source-branch.svg",
-                    px(theme::icon_tiny()),
-                    theme::BRANCH,
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .font_family(theme::code_font())
-                        .text_size(px(theme::font_mono_meta()))
-                        .text_color(theme::text_dim())
-                        .child(SharedString::from(
-                            repo.git_branch_name
-                                .clone()
-                                .unwrap_or_else(|| "detached".into()),
-                        )),
-                )
-                .when(repo.git_branch_name.is_some(), |chip| {
-                    chip.child(
-                        icon(
-                            "icons/icon-copy.svg",
-                            px(theme::icon_tiny()),
-                            theme::text_muted(),
-                        )
-                        .opacity(0.)
-                        .group_hover("insp-branch-copy", |d| d.opacity(1.)),
-                    )
-                })
-        })
         .child(div().flex_1().min_w_0())
         .children(
             launchers
@@ -346,6 +289,40 @@ pub(crate) fn header(
                 ),
         )
         .into_any_element()
+}
+
+/// The copy affordance beside the head's branch selector: one quiet glyph on
+/// the shelf; a click copies the branch name with the toast the old branch chip
+/// used. A repo without a branch has nothing to copy, so the slot is omitted
+/// and the picker alone names the state.
+pub(crate) fn branch_copy_button(repo: &RepoEntry, entities: &Entity<Store>) -> Option<AnyElement> {
+    let name = repo.git_branch_name.clone()?;
+    let target = entities.clone();
+    let copy = name.clone();
+    Some(
+        div()
+            .id("insp-branch-copy")
+            .debug_selector(|| "insp-branch-copy".into())
+            .a11y_button(format!("Copy branch name {name}"))
+            .tooltip(crate::ui::tooltip_text("Copy branch name"))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .size(px(28.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|d| d.bg(theme::raised()))
+            .on_click(move |_, _, cx| {
+                copy_with_toast(copy.clone(), "Branch name copied", &target, cx);
+            })
+            .child(icon(
+                "icons/icon-copy.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+            .into_any_element(),
+    )
 }
 
 /// The primary's split half: every other launcher.
@@ -662,14 +639,16 @@ pub(crate) fn repo_azure_url(store: &Store, repo: &RepoEntry) -> Option<String> 
     ))
 }
 
-/// One host's link group: the open verb, a hairline and the copy icon. The
-/// copy icon and hairline sit in the layout at all times and appear only while
-/// the group is hovered; the group's hover area covers them, so moving the
-/// pointer from the label to the icon never hides it. Every state keeps the
-/// row from shifting.
+/// One host's link group: the host mark is the link itself, at the far right of
+/// the shelf; the accessible name and tooltip keep the sentence ("Open on
+/// GitHub"). The copy icon and its hairline sit to the mark's left in the layout
+/// at all times and appear only while the group is hovered; the group's hover
+/// area covers them, so moving the pointer between mark and copy never hides it.
+/// Every state keeps the row from shifting.
 fn remote_link(host: RemoteHost, entities: &Entity<Store>, folder: &str) -> AnyElement {
-    let (open_id, copy_id, label, copy_label, group) = match host {
+    let (open_icon, open_id, copy_id, label, copy_label, group) = match host {
         RemoteHost::GitHub => (
+            "icons/icon-github.svg",
             "detail-open-github",
             "detail-copy-github",
             "Open on GitHub",
@@ -677,6 +656,7 @@ fn remote_link(host: RemoteHost, entities: &Entity<Store>, folder: &str) -> AnyE
             "detail-github-link",
         ),
         RemoteHost::AzureDevOps => (
+            "icons/icon-azure-devops.svg",
             "detail-open-azure",
             "detail-copy-azure",
             "Open on Azure DevOps",
@@ -693,41 +673,6 @@ fn remote_link(host: RemoteHost, entities: &Entity<Store>, folder: &str) -> AnyE
         .items_center()
         .gap(px(2.))
         .group(group)
-        .child(
-            div()
-                .id(open_id)
-                .debug_selector(move || open_id.into())
-                .a11y_button(label)
-                .tooltip(crate::ui::tooltip_text(label))
-                .cursor_pointer()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .text_size(px(theme::font_meta()))
-                .text_color(theme::text_muted())
-                .hover(|d| d.bg(theme::raised()).text_color(theme::text()))
-                .on_click(move |_, _, cx| {
-                    crate::ui::web_links::open(&open_target, &open_folder, host, cx);
-                })
-                .child(icon(
-                    "icons/icon-open-in-new.svg",
-                    px(theme::icon_tiny()),
-                    theme::text_muted(),
-                ))
-                .child(label),
-        )
-        .child(
-            div()
-                .w(px(1.))
-                .h(px(12.))
-                .bg(theme::hairline())
-                .opacity(0.)
-                .group_hover(group, |d| d.opacity(1.)),
-        )
         .child(
             div()
                 .id(copy_id)
@@ -753,13 +698,44 @@ fn remote_link(host: RemoteHost, entities: &Entity<Store>, folder: &str) -> AnyE
                     theme::text_muted(),
                 )),
         )
+        .child(
+            div()
+                .w(px(1.))
+                .h(px(12.))
+                .bg(theme::hairline())
+                .opacity(0.)
+                .group_hover(group, |d| d.opacity(1.)),
+        )
+        .child(
+            div()
+                .id(open_id)
+                .debug_selector(move || open_id.into())
+                .a11y_button(label)
+                .tooltip(crate::ui::tooltip_text(label))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .size(px(28.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|d| d.bg(theme::raised()))
+                .on_click(move |_, _, cx| {
+                    crate::ui::web_links::open(&open_target, &open_folder, host, cx);
+                })
+                .child(icon(
+                    open_icon,
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                )),
+        )
         .into_any_element()
 }
 
-/// The enabled remote links at the right end of the detail head's summary
-/// line. GitHub needs the integration on and the repo's web URL; Azure DevOps
-/// needs its integration on and an Azure remote. The URLs passed here only
-/// decide whether a host has a link; the click resolves the page itself.
+/// The enabled host marks at the right end of the detail head's branch shelf.
+/// GitHub needs the integration on and the repo's web URL; Azure DevOps needs
+/// its integration on and an Azure remote. The URLs passed here only decide
+/// whether a host has a link; the click resolves the page itself.
 pub(crate) fn remote_links(
     github: bool,
     azure: bool,

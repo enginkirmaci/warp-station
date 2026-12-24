@@ -1,8 +1,9 @@
 //! The Changes and History tabs: the selected repo's commit workspace. Changes
-//! is the git toolbar (branch, Fetch, Pull, Push, Sync, Stash) over the file
-//! list and commit box on the left and the selected file's diff on the right.
-//! The Stash sheet sits above that body: a rail of parked entries, the selected
-//! entry's files and diff, and the New stash composer. History is the
+//! is the file list and commit box on the left and the selected file's diff on
+//! the right; the branch selector and git verbs live in the detail head above,
+//! and this view hands that head their elements. The Stash sheet sits above
+//! that body: a rail of parked entries, the selected entry's files and diff,
+//! and the New stash composer. History is the
 //! day-grouped commits on the left and the selected commit's head band over a
 //! file rail and that file's diff on the right. The heavy data lives on the
 //! store; this view owns only ephemeral state (the selected file, fetched
@@ -442,15 +443,24 @@ const ROW_ACTIONS_W: f32 = 50.;
 /// can size the whole tree from one measured item.
 const FILE_ROW_H: f32 = 34.;
 const COMMIT_RAIL_ROW_H: f32 = 34.;
-/// The git toolbar's height.
-const TOOLBAR_H: f32 = 52.;
 /// The file and commit lists' head height: the same band the work list uses.
 const LIST_HEAD_H: f32 = 34.;
-/// The branch selector's width.
+/// The branch selector's width in the detail head.
 const BRANCH_W: f32 = 260.;
+/// The selector's width when the pane is stacked beside the list: the shelf
+/// keeps its labels.
+const BRANCH_W_COMPACT: f32 = 160.;
+/// Below this pane width the branch selector narrows to `BRANCH_W_COMPACT`.
+const BRANCH_COMPACT_BELOW: f32 = 900.;
+/// Below this pane width the git verbs drop their words, keeping the icon, the
+/// count, the tooltip and the accessible name.
+const VERB_COMPACT_BELOW: f32 = 760.;
+/// The head picker's popup top, from the picker's own top edge: the trigger is
+/// 34 high, so the panel keeps a small gap under it as the old toolbar did.
+const HEAD_PICKER_POPUP_TOP: f32 = 40.;
 /// How far the shared picker's rail popup insets itself inside the slot the
-/// host mounts it in; the Changes toolbar pays those pixels back so the panel
-/// spans the branch selector exactly.
+/// host mounts it in; the head's picker slot pays those pixels back so the
+/// panel spans the branch selector exactly.
 const PICKER_PANEL_INSET: f32 = 8.;
 /// The commit box's height: the message over its row of verbs. It carries the
 /// primary commit verb (Commit & Push while there is something to push), its
@@ -883,8 +893,9 @@ impl ChangesView {
             window,
             cx,
         );
-        // the picker's open popup is appended by the toolbar, so picker-internal changes (filter typing, arming,
-        // dismissal) must repaint this view too
+        // the picker's open popup is appended by the detail head, so
+        // picker-internal changes (filter typing, arming, dismissal) must
+        // repaint this view too
         cx.observe(&branch_picker, |_, _, cx| cx.notify()).detach();
         let commit_message =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Describe your changes…"));
@@ -1151,10 +1162,14 @@ impl ChangesView {
         self.stash_newest_before_push = None;
     }
 
-    /// Opens the Stash sheet over the Changes body. The toolbar button and
+    /// Opens the Stash sheet over the Changes body. The head's Stash verb and
     /// the palette command both land here; opening is read-only, so it is
     /// allowed while a git job is running.
     pub fn open_stash_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the view may not have drawn for this repository yet (the press came
+        // from another tab): settle its per-repo state first, so the next
+        // draw does not reset the sheet away with the old repository
+        self.sync_repo_reset(window, cx);
         // already up: the command only hands the keys back, never resets the
         // person's selection or composer
         if self.stash_sheet.is_some() {
@@ -3066,33 +3081,8 @@ impl Render for ChangesView {
                 .into_any_element();
         }
 
-        let toolbar = self.render_toolbar(busy, cx);
-        let popup = self
-            .branch_picker
-            .update(cx, |picker, cx| picker.overlay_popup(window, cx));
-        // the branch popup hangs off the toolbar's own bottom edge: the
-        // toolbar no longer shifts the panel away from its trigger, and the
-        // slot gives back the picker's own 8px inset so the panel is exactly
-        // as wide as the selector
-        let toolbar_and_popup =
-            div()
-                .relative()
-                .flex_shrink_0()
-                .child(toolbar)
-                .children(popup.map(|popup| {
-                    gpui::deferred(
-                        div()
-                            .absolute()
-                            .top(px(TOOLBAR_H))
-                            .left(px(0.))
-                            .w(px(BRANCH_W + 2. * PICKER_PANEL_INSET))
-                            .child(popup),
-                    )
-                }));
         // the branch above caches the groups every frame; a missing cache can
         // only mean there is nothing to list, which is the clean state's job.
-        // The toolbar (and with it the Stash entry) is already up: a fresh
-        // workspace has no snapshot yet, but the sheet is still reachable.
         let Some(file_groups) = self.groups_cache.as_ref().map(|(_, files)| files.clone()) else {
             return div()
                 .relative()
@@ -3100,7 +3090,6 @@ impl Render for ChangesView {
                 .flex()
                 .flex_col()
                 .min_h_0()
-                .child(toolbar_and_popup)
                 .child(clean_state(&self.store, cx))
                 .children(self.render_stash_sheet(window, cx))
                 .into_any_element();
@@ -3228,11 +3217,9 @@ impl Render for ChangesView {
             .flex()
             .flex_col()
             .min_h_0()
-            .child(toolbar_and_popup)
             .child(body)
             // the row menus paint last: they are the tab's topmost layer
             // while they are up
-            .children(self.render_branch_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.render_commit_options(cx))
             // the sheet is above every row menu and owns the scrim
@@ -7064,28 +7051,83 @@ impl ChangesView {
         card.into_any_element()
     }
 
-    /// The git toolbar over the columns: the branch selector, then the sync
-    /// verbs. Pull and Push carry what they would move; a branch with no
-    /// upstream publishes instead of pushing.
-    fn render_toolbar(&mut self, busy: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let stash_count = self.store.read(cx).stashes.len();
+    /// The detail head's branch selector: the shared picker, sized to the pane,
+    /// with its popup mounted under it. The head owns the row around it.
+    pub(crate) fn branch_picker_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let compact = self.store.read(cx).pane_width < BRANCH_COMPACT_BELOW;
+        let width = if compact { BRANCH_W_COMPACT } else { BRANCH_W };
+        let popup = self
+            .branch_picker
+            .update(cx, |picker, cx| picker.overlay_popup(window, cx));
+        div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(width))
+            .child(self.branch_picker.clone())
+            .children(popup.map(|popup| {
+                gpui::deferred(
+                    div()
+                        .absolute()
+                        .top(px(HEAD_PICKER_POPUP_TOP))
+                        .left(px(-PICKER_PANEL_INSET))
+                        // the panel keeps the form's full width when the
+                        // selector itself narrows on a stacked pane
+                        .w(px(BRANCH_W + 2. * PICKER_PANEL_INSET))
+                        .child(popup),
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// The detail head's git verbs in the shelf's order: only what can act now
+    /// is drawn; the running and just-landed verb stay so their state is never
+    /// yanked away. Stash is an entry point and always present; the pushed
+    /// branch's PR shortcut follows it when the branch has one.
+    pub(crate) fn git_verbs_element(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (
+            branch,
+            has_remote,
+            published,
+            to_push,
+            to_pull,
+            job,
+            finished,
+            stash_count,
+            pull_shortcut,
+            pane_width,
+            show_tooltips,
+        ) = {
+            let store = self.store.read(cx);
+            let entry = store.selected_entry();
+            (
+                entry.and_then(|e| e.git_branch_name.clone()),
+                entry.is_some_and(|e| e.git_has_remote),
+                entry.is_some_and(|e| e.git_branch_published),
+                entry.map_or(0, |e| e.git_to_push_count),
+                entry.map_or(0, |e| e.git_to_pull_count),
+                store.running_job(),
+                store.finished_job(),
+                store.stashes.len(),
+                store.pull_shortcut(),
+                store.pane_width,
+                store.settings_with(|settings| settings.general.show_tooltips),
+            )
+        };
+        let busy = self.store.read(cx).git_busy();
+        let show_words = pane_width >= VERB_COMPACT_BELOW;
         let this = cx.entity();
-        let store = self.store.read(cx);
-        let entry = store.selected_entry();
-        let branch = entry.and_then(|e| e.git_branch_name.clone());
-        let has_remote = entry.is_some_and(|e| e.git_has_remote);
-        let published = entry.is_some_and(|e| e.git_branch_published);
-        let to_push = entry.map_or(0, |e| e.git_to_push_count);
-        let to_pull = entry.map_or(0, |e| e.git_to_pull_count);
-        let job = store.running_job();
-        let finished = store.finished_job();
+        let store = self.store.clone();
 
         let action = |icon_path: &'static str,
                       label: &'static str,
                       enabled: bool,
                       badge: Option<(u32, gpui::Rgba)>,
                       git: GitAction| {
-            let store = self.store.clone();
+            let store = store.clone();
             let running = job == Some(git.label());
             let landed = finished == Some(git.label());
             let word = if running {
@@ -7095,7 +7137,7 @@ impl ChangesView {
             } else {
                 label
             };
-            toolbar_verb_button(
+            head_verb_button(
                 icon_path,
                 label,
                 word,
@@ -7104,6 +7146,7 @@ impl ChangesView {
                 badge,
                 running,
                 landed,
+                show_words,
                 move |_, _, cx| {
                     cx.stop_propagation();
                     store.update(cx, |s, cx| s.run_git(git.clone(), cx));
@@ -7120,15 +7163,10 @@ impl ChangesView {
             |label: &str, relevant: bool| relevant || job == Some(label) || finished == Some(label);
         let mut bar = div()
             .flex_shrink_0()
-            .h(px(TOOLBAR_H))
-            .px_2()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme::hairline())
-            .child(div().w(px(BRANCH_W)).child(self.branch_picker.clone()));
+            .gap(px(2.));
         if visible("fetch", has_remote) {
             bar = bar.child(action(
                 "icons/icon-cloud-download.svg",
@@ -7197,7 +7235,7 @@ impl ChangesView {
         } else {
             format!("Stash — {stash_count} parked. View and create stashes.")
         };
-        bar = bar.child(toolbar_verb_button(
+        bar = bar.child(head_verb_button(
             "icons/icon-package.svg",
             "Stash",
             "Stash",
@@ -7206,8 +7244,17 @@ impl ChangesView {
             (stash_count > 0).then_some((stash_count as u32, theme::CHANGES)),
             false,
             false,
+            show_words,
             move |_, window, cx| {
                 cx.stop_propagation();
+                // the sheet is a mode of the Changes body: selecting that tab
+                // first, as the palette's Stash entry does, gives it a body to
+                // sit over whatever tab the press came from
+                store.update(cx, |s, cx| {
+                    if s.active_detail_tab() != crate::store::WorkspaceTab::Changes {
+                        s.select_detail_tab(crate::store::WorkspaceTab::Changes, cx);
+                    }
+                });
                 this.update(cx, |view, cx| view.open_stash_sheet(window, cx));
             },
         ));
@@ -7215,12 +7262,11 @@ impl ChangesView {
         // already has this head. It is state, so it survives a restart and a
         // repo switch; the Workflow setting only decides whether it also opens
         // by itself.
-        if let Some(shortcut) = store.pull_shortcut() {
-            // the toolbar is tight on a stacked pane: the verb keeps its icon
+        if let Some(shortcut) = pull_shortcut {
+            // the shelf is tight on a stacked pane: the verb keeps its icon
             // and shortens its word, the full sentence stays the tooltip
-            let compact = store.pane_width < 900.;
-            let show_tooltips = store.settings_with(|settings| settings.general.show_tooltips);
-            bar = bar.child(div().flex_1()).child(pull_shortcut_button(
+            let compact = pane_width < 900.;
+            bar = bar.child(pull_shortcut_button(
                 shortcut,
                 self.store.clone(),
                 compact,
@@ -8380,8 +8426,12 @@ impl ChangesView {
 
     /// The branch row's context menu: check the row out, copy its name, delete
     /// it. It opens at the pointer, closes on any press outside, on Escape, and
-    /// after an action.
-    fn render_branch_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// after an action. The detail head mounts it at the pane root so it can
+    /// open over the branch selector from any tab.
+    pub(crate) fn render_branch_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let menu = self.branch_ui.borrow().menu.clone()?;
         let (current, busy) = {
             let store = self.store.read(cx);
@@ -8747,14 +8797,17 @@ fn history_row_element(
         .into_any_element()
 }
 
-/// One toolbar button's chrome: icon, word and optional count badge, with the
-/// running/landed states. The caller supplies the click, so the Stash entry
-/// (which opens a sheet, not a git verb) looks like the sync verbs around it.
+/// One head verb's chrome: icon, word and optional count badge, with the
+/// running/landed states. The quiet form keeps the row calm: no border or
+/// fill until hover, and the word drops on a stacked pane while the count,
+/// tooltip and accessible name stay. The caller supplies the click, so the
+/// Stash entry (which opens a sheet, not a git verb) looks like the sync verbs
+/// around it.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the toolbar's shared chrome passes its icon, label, word, tooltip, badge, motion state and click explicitly"
+    reason = "the head verbs' shared chrome passes its icon, label, word, tooltip, badge, motion state, compact word and click explicitly"
 )]
-fn toolbar_verb_button(
+fn head_verb_button(
     icon_path: &'static str,
     label: &'static str,
     word: &'static str,
@@ -8763,6 +8816,7 @@ fn toolbar_verb_button(
     badge: Option<(u32, gpui::Rgba)>,
     running: bool,
     landed: bool,
+    show_word: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
     let aria = aria.into();
@@ -8775,15 +8829,12 @@ fn toolbar_verb_button(
         .tooltip(crate::ui::tooltip_text(tooltip))
         .flex_shrink_0()
         .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
-        .px_3()
+        .px(px(10.))
         .rounded(px(6.))
-        .border_1()
-        .border_color(theme::line_strong())
-        .bg(theme::panel())
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_1p5()
         .text_size(px(theme::font_control()))
         .font_weight(FontWeight::MEDIUM)
         .when(enabled, |d| {
@@ -8815,7 +8866,7 @@ fn toolbar_verb_button(
         } else {
             icon(icon_path, px(theme::icon_small()), theme::text_dim()).into_any_element()
         })
-        .child(word)
+        .when(show_word, |row| row.child(word))
         .when_some(badge.filter(|_| enabled), |row, (count, color)| {
             let selector = format!("rail-badge-{label}");
             row.child(
@@ -8929,7 +8980,7 @@ fn stash_drop_button(
         .into_any_element()
 }
 
-/// The git toolbar's PR verb. Create opens the writing form (GitHub) or the
+/// The head shelf's PR verb. Create opens the writing form (GitHub) or the
 /// platform's create page (Azure); View opens the pull request the branch
 /// already has.
 fn pull_shortcut_button(

@@ -1664,18 +1664,25 @@ fn the_header_and_details_copy_on_click(cx: &mut TestAppContext) {
 
     let star = cx.debug_bounds("insp-star").expect("the star");
     let title = cx.debug_bounds("insp-title-copy").expect("the title");
-    let branch = cx
+    let branch_selector = cx
+        .debug_bounds("branch-button")
+        .expect("the branch selector");
+    let branch_copy = cx
         .debug_bounds("insp-branch-copy")
-        .expect("the branch chip");
+        .expect("the branch copy");
     let primary = cx.debug_bounds("insp-primary").expect("the primary launch");
     assert!(star.origin.x < title.origin.x);
     assert!(
-        title.origin.x + title.size.width <= branch.origin.x,
-        "the branch chip sits beside the title"
+        branch_selector.origin.y >= title.bottom(),
+        "the branch selector sits on the shelf below the identity row"
     );
     assert!(
-        branch.origin.x + branch.size.width < primary.origin.x,
-        "the primary launch stays at the right"
+        branch_copy.origin.x >= branch_selector.right(),
+        "the copy glyph sits beside the selector"
+    );
+    assert!(
+        primary.origin.x >= title.right(),
+        "the primary launch stays at the right of the identity row"
     );
 
     click(cx, "insp-title-copy");

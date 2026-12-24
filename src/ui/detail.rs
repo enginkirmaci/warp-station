@@ -1,6 +1,7 @@
 //! The detail pane: the one place a repository opens. A head with its identity
-//! and verbs, a tab strip, and the open tab under it. What used to be a rail and
-//! a bottom sheet are tabs here, so nothing ever floats over the list.
+//! row, the branch shelf (selector, git verbs, PR shortcut and remote links),
+//! a tab strip, and the open tab under it. What used to be a rail and a bottom
+//! sheet are tabs here, so nothing ever floats over the list.
 
 use crate::store::{Store, WorkspaceTab};
 use crate::theme;
@@ -119,13 +120,26 @@ impl DetailViews {
     }
 }
 
-/// The page's state the pane draws: the inline tag editor and the head's menus.
+/// The elements the Changes view contributes to the head's branch shelf: the
+/// picker with its popup, the git verbs and PR shortcut, and the branch row's
+/// context menu. Built by `ReposPage`, because the picker's state lives in
+/// `ChangesView` while the row belongs to the head.
+pub struct HeadControls {
+    pub branch_picker: AnyElement,
+    pub git_verbs: AnyElement,
+    pub branch_menu: Option<AnyElement>,
+}
+
+/// The page's state the pane draws: the inline tag editor, the head's menus and
+/// the elements the branch shelf mounts.
 pub struct DetailProps<'a> {
     pub tag_draft: Option<&'a Entity<InputState>>,
     pub repo_menu: Option<&'a RepoMenu>,
     pub launch_menu_open: bool,
     /// The head's menu triggers, captured at prepaint.
     pub triggers: &'a HeadTriggers,
+    /// The branch shelf's parts from the Changes view.
+    pub head: HeadControls,
 }
 
 pub fn render(
@@ -153,20 +167,32 @@ pub fn render(
         )
     });
     let active = store.active_detail_tab();
+    let DetailProps {
+        tag_draft,
+        repo_menu,
+        launch_menu_open,
+        triggers,
+        head:
+            HeadControls {
+                branch_picker,
+                git_verbs,
+                branch_menu,
+            },
+    } = props;
     let head_state = HeadState {
         filled: matches!(active, WorkspaceTab::Overview),
-        launch_menu_open: props.launch_menu_open,
+        launch_menu_open,
         star_press: store
             .star_pressed
             .as_ref()
             .filter(|(pressed, _)| *pressed == folder)
             .map(|(_, presses)| *presses),
-        triggers: props.triggers.clone(),
+        triggers: triggers.clone(),
     };
 
     // a narrow pane wraps the strip instead of pushing its last tabs past the
     // window edge, where they would stop being clickable
-    let mut strip = div().flex().flex_row().flex_wrap().mt_3().ml(px(-12.));
+    let mut strip = div().flex().flex_row().flex_wrap().mt_2().ml(px(-12.));
     let changes_for_tabs = views.changes.clone();
     for tab in store.detail_tabs() {
         let count = match tab {
@@ -197,17 +223,28 @@ pub fn render(
         );
     }
 
-    let sub = div()
-        .mt_1()
+    // the branch shelf: the selector, its copy affordance, the sync verbs and
+    // the PR shortcut, then the remote links at the right end. It stays on
+    // every tab, so the branch's verbs never depend on the open tab's body.
+    let shelf = div()
+        .mt_2()
         .flex()
+        .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(14.))
-        .child(crate::ui::repos_list::stats_without_branch(
-            repo,
-            enable_github,
-            enable_azure,
-        ))
+        .gap(px(8.))
+        .min_h(px(36.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .flex_shrink_0()
+                .child(branch_picker)
+                .children(overview::branch_copy_button(repo, entities)),
+        )
+        .child(git_verbs)
+        .child(div().flex_1())
         .children(overview::remote_links(
             enable_github && overview::repo_web_url(store, repo).is_some(),
             enable_azure && overview::repo_azure_url(store, repo).is_some(),
@@ -230,7 +267,7 @@ pub fn render(
             page,
             &folder,
         ))
-        .child(sub)
+        .child(shelf)
         .child(strip)
         .when(store.git_jobs.contains_key(&folder), |head| {
             head.child(status_progress_line("detail-progress", theme::accent()))
@@ -249,15 +286,9 @@ pub fn render(
         } else {
             match views.panel(active) {
                 Some(panel) => panel,
-                None => overview::render(
-                    store,
-                    entities,
-                    page,
-                    props.tag_draft,
-                    &views.readme,
-                    window,
-                    cx,
-                ),
+                None => {
+                    overview::render(store, entities, page, tag_draft, &views.readme, window, cx)
+                }
             }
         });
     // keyed on what is shown, so a redraw never replays it
@@ -268,18 +299,19 @@ pub fn render(
     pane.children(crate::ui::flow_strip::render(entities, cx))
         .child(head)
         .child(motion::enter(view, body))
+        // the branch row's context menu rides the pane, so it opens over the
+        // selector from any tab
+        .children(branch_menu)
         // last, so they paint over the tabs they hang above
         .when(head_state.launch_menu_open, |pane| {
             pane.child(overview::launch_menu(
-                &launchers,
-                &folder,
-                entities,
-                page,
-                props.triggers,
+                &launchers, &folder, entities, page, triggers,
             ))
         })
-        .children(props.repo_menu.map(|menu| {
-            overview::popup_menu(repo, menu, store, entities, page, &folder, props.triggers)
-        }))
+        .children(
+            repo_menu.map(|menu| {
+                overview::popup_menu(repo, menu, store, entities, page, &folder, triggers)
+            }),
+        )
         .into_any_element()
 }
