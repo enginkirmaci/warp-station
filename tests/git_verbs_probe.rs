@@ -1,5 +1,5 @@
 //! The Changes tab's commit-shaped verbs: Amend (armed) and Commit & Push
-//! (only while the branch is ahead). Each one is asserted by the
+//! (while the commit gives the push something to move). Each one is asserted by the
 //! `NetCommand::Git` it sends, because the git call itself is the net thread's
 //! contract (and the core crate tests it against a real repository). The
 //! stash sheet's own probes live in `stash_sheet_probe`.
@@ -84,6 +84,21 @@ fn open<'a>(
     async_channel::Receiver<NetCommand>,
     &'a mut gpui::VisualTestContext,
 ) {
+    open_with(cx, name, ahead, Some(staged()))
+}
+
+/// The same window with an explicit change snapshot, so a probe can open on
+/// unstaged-only or no changes at all.
+fn open_with<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    ahead: u32,
+    changes: Option<GitChangeSnapshot>,
+) -> (
+    gpui::Entity<Store>,
+    async_channel::Receiver<NetCommand>,
+    &'a mut gpui::VisualTestContext,
+) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
@@ -97,7 +112,7 @@ fn open<'a>(
         store.select_repo("/probe/alpha", cx);
         store.open_detail_tab(WorkspaceTab::Changes, cx);
         store.changes_loaded_for = Some("/probe/alpha".into());
-        store.set_changes(Some(staged()));
+        store.set_changes(changes);
         store.recent_commits = vec![GitCommitInfo {
             hash: "abc1234def".into(),
             subject: "the tip".into(),
@@ -161,14 +176,47 @@ fn amend_arms_before_it_rewrites(cx: &mut TestAppContext) {
     );
 }
 
-/// Commit & Push only exists while the branch is ahead: with nothing to push it
-/// would be a second Commit button wearing a different label.
+/// Commit & Push exists whenever the commit gives the push something to move:
+/// unpushed commits or staged changes on a published branch. A branch with no
+/// upstream has no push verb; Publish owns that move.
 #[gpui::test]
-fn commit_and_push_needs_commits_to_push(cx: &mut TestAppContext) {
-    let (_store, _net_rx, cx) = open(cx, "cap-none", 0);
+fn commit_and_push_needs_something_to_push(cx: &mut TestAppContext) {
+    let (store, net_rx, cx) = open_with(cx, "cap-staged", 0, Some(staged()));
+    let push = cx
+        .debug_bounds("commit-and-push")
+        .expect("staged changes give the push verb something to move");
+    let commit = cx
+        .debug_bounds("commit-button")
+        .expect("the plain commit stays beside it");
+    assert!(
+        push.left() < commit.left(),
+        "Commit & Push leads the row while staged changes will be pushed"
+    );
+
+    cx.update_entity(&store, |s, _| {
+        s.repos[0].git_branch_published = false;
+    });
+    draw(cx);
     assert!(
         cx.debug_bounds("commit-and-push").is_none(),
-        "a branch level with its remote offers no push verb"
+        "a branch with no upstream offers no push verb"
+    );
+
+    cx.update_entity(&store, |s, _| {
+        s.repos[0].git_branch_published = true;
+    });
+    draw(cx);
+    click(cx, "commit-message");
+    cx.simulate_input("ship it");
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-enter");
+    draw(cx);
+    assert!(
+        matches!(
+            drain(&net_rx).as_slice(),
+            [GitAction::CommitAndPush(message)] if message == "ship it"
+        ),
+        "Ctrl+Enter runs Commit & Push on staged-only changes too"
     );
 
     let (_store, net_rx, cx) = open(cx, "cap-ahead", 2);

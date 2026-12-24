@@ -453,7 +453,7 @@ const BRANCH_W: f32 = 260.;
 /// spans the branch selector exactly.
 const PICKER_PANEL_INSET: f32 = 8.;
 /// The commit box's height: the message over its row of verbs. It carries the
-/// primary commit verb (Commit & Push while the branch is ahead), its
+/// primary commit verb (Commit & Push while there is something to push), its
 /// outlined fallback, the overflow and the generation chips, so the row is
 /// wider than it used to be and the well above it keeps its room.
 const COMMIT_BOX_H: f32 = 210.;
@@ -6645,11 +6645,24 @@ impl ChangesView {
             .read(cx)
             .selected_entry()
             .map_or(0, |entry| entry.git_to_push_count);
-        // Commit & Push is the default action while the branch is ahead: it
-        // takes the filled primary slot and plain Commit steps back to an
-        // outlined secondary. With nothing to push, Commit is the only verb
-        // and keeps the primary slot.
-        let show_commit_and_push = ahead > 0 && !wand_active && !wand_queued_here;
+        let staged = self
+            .store
+            .read(cx)
+            .changes()
+            .is_some_and(|snapshot| !snapshot.staged_files.is_empty());
+        let published = self
+            .store
+            .read(cx)
+            .selected_entry()
+            .is_some_and(|entry| entry.git_branch_published);
+        // Commit & Push is the default action while the commit gives the push
+        // something to move: commits already ahead or staged changes the new
+        // commit will add. It takes the filled primary slot and plain Commit
+        // steps back to an outlined secondary. A branch without a published
+        // upstream is not offered a push that would only fail; Publish owns
+        // that move. With nothing to push, Commit keeps the primary slot.
+        let show_commit_and_push =
+            published && (ahead > 0 || staged) && !wand_active && !wand_queued_here;
 
         let mut card = div()
             .w_full()
@@ -6743,14 +6756,16 @@ impl ChangesView {
         let has_head = self.store.read(cx).head_commit_message().is_some();
 
         // Commit & Push: the two steps a person takes after every real change,
-        // behind one press. It only draws while the branch is ahead, so the
-        // button never invites a push that would move nothing, and it shares
-        // the commit button's gate — no message, no commit, no push. While it
-        // draws it is the row's one filled primary and sits before Commit.
+        // behind one press. It draws while the branch has a published upstream
+        // and the commit gives the push something to move — commits already
+        // ahead or staged changes. It shares the commit button's gate — no
+        // message, no commit, no push. While it draws it is the row's one
+        // filled primary and sits before Commit.
         if show_commit_and_push {
             let store = self.store.clone();
             let message = self.commit_message.clone();
             let can_send = !busy && !message_empty;
+            let pushing = ahead + u32::from(staged);
             let color = if can_send {
                 theme::on_accent()
             } else {
@@ -6762,7 +6777,7 @@ impl ChangesView {
                     .debug_selector(|| "commit-and-push".into())
                     .a11y_button("Commit and push")
                     .tooltip(crate::ui::tooltip_text(format!(
-                        "Commit, then push {ahead} commit(s)"
+                        "Commit, then push {pushing} commit(s)"
                     )))
                     .flex_1()
                     .min_w_0()
