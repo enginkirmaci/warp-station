@@ -80,3 +80,21 @@ fn the_titlebar_uses_the_shared_family_row() {
         "the title bar uses shell::family_links instead of a local sibling row"
     );
 }
+
+/// Overview's controls sit beside kit `icon_button`s, which take
+/// `shell::control_height()` (the scaled height). A raw `CONTROL_HEIGHT`
+/// stays 34 px while the icon buttons grow with the text scale, leaving the
+/// launch split button shorter than the repo menu beside it.
+#[test]
+fn the_overview_controls_take_the_scaled_control_height() {
+    let overview = include_str!("../src/ui/overview.rs");
+    let offenders: Vec<&str> = code_lines(overview)
+        .filter(|line| line.contains("shell::CONTROL_HEIGHT"))
+        .map(str::trim)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these controls hardcode the unscaled CONTROL_HEIGHT; use shell::control_height():\n{}",
+        offenders.join("\n")
+    );
+}

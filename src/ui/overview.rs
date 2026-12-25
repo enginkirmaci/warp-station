@@ -359,7 +359,9 @@ fn launch_toggle(filled: bool, page: &Entity<ReposPage>, triggers: &HeadTriggers
                 .flex_shrink_0()
                 .ml(px(-10.))
                 .w(px(30.))
-                .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                // The scaled control height: the repo menu and every kit
+                // `icon_button` beside it draw at `shell::control_height()`.
+                .h(shell::control_height())
                 .rounded_r(px(6.))
                 .border_1()
                 .border_l_0()
@@ -1375,7 +1377,9 @@ fn primary_action(
         .a11y_button(launcher.label)
         .cursor_pointer()
         .flex_shrink_0()
-        .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+        // Same scaled control height as the split half and the repo menu:
+        // a raw `CONTROL_HEIGHT` left this 34 px beside their 38 at 1.125×.
+        .h(shell::control_height())
         .px_3()
         .rounded_l(px(6.))
         .border_1()
@@ -1420,7 +1424,7 @@ fn open_in_section(launchers: &[Launcher], folder: &str, entities: &Entity<Store
                 .cursor_pointer()
                 .flex_1()
                 .min_w(px(150.))
-                .h(px(warpui_kit_core::shell::CONTROL_HEIGHT))
+                .h(shell::control_height())
                 .px_2p5()
                 .rounded(px(6.))
                 .border_1()

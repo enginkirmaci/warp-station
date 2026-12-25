@@ -1673,6 +1673,17 @@ fn the_header_and_details_copy_on_click(cx: &mut TestAppContext) {
         .debug_bounds("insp-branch-copy")
         .expect("the branch copy");
     let primary = cx.debug_bounds("insp-primary").expect("the primary launch");
+    let more = cx.debug_bounds("insp-more").expect("the repo menu");
+    assert_eq!(
+        primary.size.height, more.size.height,
+        "the primary launch and the repo menu share one control height"
+    );
+    if let Some(split) = cx.debug_bounds("insp-launch-menu") {
+        assert_eq!(
+            split.size.height, primary.size.height,
+            "the split half matches the primary and the repo menu"
+        );
+    }
     assert!(star.origin.x < title.origin.x);
     assert!(
         branch_selector.origin.y >= title.bottom(),
