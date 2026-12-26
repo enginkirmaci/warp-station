@@ -462,7 +462,7 @@ pub fn base_branch(folder: &Path) -> Option<String> {
         let head_name = head.shorthand().ok()?.to_string();
         let reflog = repo.reflog(&format!("refs/heads/{head_name}")).ok()?;
         // reflog index 0 is the newest entry; the creation entry is the oldest
-        let created = reflog.iter().last()?;
+        let created = reflog.iter().next_back()?;
         let message = created.message().ok().flatten()?.trim().to_string();
         let parent = message
             .strip_prefix("branch: Created from ")?
