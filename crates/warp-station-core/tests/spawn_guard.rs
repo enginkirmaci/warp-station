@@ -22,6 +22,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("git/cli.rs", include_str!("../src/git/cli.rs")),
     ("git/read.rs", include_str!("../src/git/read.rs")),
     ("hotkey.rs", include_str!("../src/hotkey.rs")),
+    (
+        "plugin/process.rs",
+        include_str!("../src/plugin/process.rs"),
+    ),
     ("pomodoro.rs", include_str!("../src/pomodoro.rs")),
     ("process.rs", include_str!("../src/process.rs")),
     ("snapit.rs", include_str!("../src/snapit.rs")),

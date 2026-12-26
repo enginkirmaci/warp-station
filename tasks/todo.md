@@ -296,17 +296,17 @@ carries forward V1's paused process task; installation is now owned by the packa
 layer.
 
 **Acceptance criteria:**
-- [ ] Süreç yalnızca ilk `ui`/`invoke`/`open_window` isteğinde başlar; aynı plugin id'si için eşzamanlı ilk istekler tek spawn üretir, ardışık istekler aynı süreci kullanır; kayıt yükleme/aktivasyon kendiliğinden süreç başlatmaz.
-- [ ] Başlatma çalışma dizini paket klasörü, `WARP_STATION_PLUGIN_ID`/`_DIR`/`_DATA_DIR` ortamı ve Windows konsol gizlemeyle yapılır; veri klasörü başlatmadan önce oluşturulur.
-- [ ] NDJSON istek/yanıtları id eşleşmesi, tek uçuşta istek ve sınırlı süre uygular; bozuk JSON, yanlış id, hata yanıtı, süreç çıkışı ve zaman aşımı tipik `PluginError`'a dönüşür; panik yoktur.
-- [ ] Durdurma stdin'i kapatır, kısa beklemeden sonra gerekirse terminate/reap eder; otomatik yeniden başlatma döngüsü yoktur, geride yetim süreç kalmaz; test-özel fixture süreci ile test edilir.
+- [x] Süreç yalnızca ilk `ui`/`invoke`/`open_window` isteğinde başlar; aynı plugin id'si için eşzamanlı ilk istekler tek spawn üretir, ardışık istekler aynı süreci kullanır; kayıt yükleme/aktivasyon kendiliğinden süreç başlatmaz.
+- [x] Başlatma çalışma dizini paket klasörü, `WARP_STATION_PLUGIN_ID`/`_DIR`/`_DATA_DIR` ortamı ve Windows konsol gizlemeyle yapılır; veri klasörü başlatmadan önce oluşturulur.
+- [x] NDJSON istek/yanıtları id eşleşmesi, tek uçuşta istek ve sınırlı süre uygular; bozuk JSON, yanlış id, hata yanıtı, süreç çıkışı ve zaman aşımı tipik `PluginError`'a dönüşür; panik yoktur.
+- [x] Durdurma stdin'i kapatır, kısa beklemeden sonra gerekirse terminate/reap eder; otomatik yeniden başlatma döngüsü yoktur, geride yetim süreç kalmaz; test-özel fixture süreci ile test edilir.
 
 **Verification:**
-- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
-- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml --test plugin_process`
-- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] Manual check: fixture testinin bıraktığı PID/süreç kaydını incele; test sonrası çocuk süreç kalmadığını doğrula.
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml --test plugin_process`
+- [x] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
+- [x] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
+- [x] Manual check: fixture testinin bıraktığı PID/süreç kaydını incele; test sonrası çocuk süreç kalmadığını doğrula.
 
 **Dependencies:** Task 1.
 
@@ -314,8 +314,10 @@ layer.
 - `crates/warp-station-core/src/plugin/process.rs` (new)
 - `crates/warp-station-core/src/plugin/mod.rs`
 - `crates/warp-station-core/tests/plugin_process.rs` (new)
+- `crates/warp-station-core/tests/support/plugin_fixture.rs` (test-only fixture)
+- `crates/warp-station-core/tests/spawn_guard.rs` (`plugin/process.rs` spawn guard'ına eklendi)
 
-**Estimated scope:** Medium (3 files; high-risk core)
+**Estimated scope:** Medium (5 files; high-risk core)
 
 ## Task 11: Read Installer package state and drive plugin activation in Station
 

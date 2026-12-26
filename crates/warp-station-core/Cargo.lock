@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.186"
+version = "0.1.195"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1729,8 +1729,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.224"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
+version = "0.2.226"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "anyhow",
  "rand",
@@ -1745,8 +1745,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.224"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
+version = "0.2.225"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "anyhow",
 ]
