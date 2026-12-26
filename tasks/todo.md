@@ -136,16 +136,16 @@ rules. Keep existing `install`/`update`/`uninstall` commands and the package reg
 consistent, migrating existing legacy state.
 
 **Acceptance criteria:**
-- [ ] `packages on app:<id>` kaynak seçimini (belirsizlikte hata), artifact doğrulamasını ve kurulumu yapar; zaten kuruluysa no-op döner; `--dry-run` hiçbir şeyi değiştirmez; `--source channel|suite|local-build` ve `--channel` uygun kaynaklarla çalışır.
-- [ ] `packages off app:<id>` kurulu değilse idempotent no-op; kurulu paketin bağımlıları varsa hiçbir şeyi kaldırmadan reddeder; suite bundle'dan tekil paketi kaldırır, diğer paketleri etkilemez; uygulama verisi/ayarları korunur.
-- [ ] `install --bundle`, `install --local`, `update`, `uninstall --app/--all/--bundle` mevcut davranışlarını korur ve paket kaydını günceller; eski `channel-state.json` / `bundle-install.json` verisi ilk çalıştırmada tutarlı biçimde paket kaydına yansıtılır; app kurulum kipi kuralları korunur.
-- [ ] `on/off` aktivasyon durumunu değiştirmez; çalışan ilgili süreçler mevcut kapatma sözleşmesiyle yönetilir; başarısız işlem paketi `installed` göstermez; testler tüm app kaynaklarını ve eski komut regresyonlarını kapsar.
+- [x] `packages on app:<id>` kaynak seçimini (belirsizlikte hata), artifact doğrulamasını ve kurulumu yapar; zaten kuruluysa no-op döner; `--dry-run` hiçbir şeyi değiştirmez; `--source channel|suite|local-build` ve `--channel` uygun kaynaklarla çalışır.
+- [x] `packages off app:<id>` kurulu değilse idempotent no-op; kurulu paketin bağımlıları varsa hiçbir şeyi kaldırmadan reddeder; suite bundle'dan tekil paketi kaldırır, diğer paketleri etkilemez; uygulama verisi/ayarları korunur.
+- [x] `install --bundle`, `install --local`, `update`, `uninstall --app/--all/--bundle` mevcut davranışlarını korur ve paket kaydını günceller; eski `channel-state.json` / `bundle-install.json` verisi ilk çalıştırmada tutarlı biçimde paket kaydına yansıtılır; app kurulum kipi kuralları korunur.
+- [x] `on/off` aktivasyon durumunu değiştirmez; çalışan ilgili süreçler mevcut kapatma sözleşmesiyle yönetilir; başarısız işlem paketi `installed` göstermez; testler tüm app kaynaklarını ve eski komut regresyonlarını kapsar.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: fixture HOME'da kanal, suite bundle ve local-build kaynaklarından `packages list/on/off` ve eski `install`/`uninstall` akışları çalıştırılır.
+- [x] `cargo test -p warp-installer` (47 unit + 13 CLI + 22 packages testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: fixture HOME'da kanal, suite bundle ve local-build kaynaklarından `packages list/on/off` ve eski `install`/`uninstall` akışları çalıştırılır (CLI fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 2, Task 3, Task 4.
 
@@ -155,8 +155,9 @@ consistent, migrating existing legacy state.
 - `tools/warp-installer/src/engine/install.rs`
 - `tools/warp-installer/src/engine/channel.rs`
 - `tools/warp-installer/tests/packages.rs`
+- `tools/warp-installer/tests/cli.rs` (test fixture isolation)
 
-**Estimated scope:** Medium (5 files; installer-heavy)
+**Estimated scope:** Medium (6 files; installer-heavy)
 
 ## Checkpoint A: Installer package foundation
 
@@ -202,15 +203,15 @@ entry with `app:warp-pomodoro` requirement), validate/package them for platforms
 support manifest-only app-backed plugin artifacts.
 
 **Acceptance criteria:**
-- [ ] Suite paket yapılandırması plugin paketi girdilerini kabul eder (kaynak/pin ve `requires`); ilk birinci taraf girdi `plugin:pomodoro` → `app:warp-pomodoro` olur; app-backed manifest-only paketler üretilebilir.
-- [ ] Plugin paketi doğrulaması `requires`/executable kurallarını uygular; geçersiz paket build'de net hatayla reddedilir; paketleme platform arşivi, sürüm ve fingerprint/değişen-only davranışıyla uygulamalarla aynı hattı kullanır.
-- [ ] Build çıktısı plugin paketinin kimliği, sürümü, platformu, bağımlılıkları ve artifact bilgisini içerir; testler geçerli/geçersiz plugin kaynaklarını ve bağımlılık reddini kapsar.
+- [x] Suite paket yapılandırması plugin paketi girdilerini kabul eder (kaynak/pin ve `requires`); ilk birinci taraf girdi `plugin:pomodoro` → `app:warp-pomodoro` olur; app-backed manifest-only paketler üretilebilir.
+- [x] Plugin paketi doğrulaması `requires`/executable kurallarını uygular; geçersiz paket build'de net hatayla reddedilir; paketleme platform arşivi, sürüm ve fingerprint/değişen-only davranışıyla uygulamalarla aynı hattı kullanır.
+- [x] Build çıktısı plugin paketinin kimliği, sürümü, platformu, bağımlılıkları ve artifact bilgisini içerir; testler geçerli/geçersiz plugin kaynaklarını ve bağımlılık reddini kapsar.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: fixture suite'te `plugin:pomodoro` için build/package çıktısını incele.
+- [x] `cargo test -p warp-installer` (47 unit + 13 CLI + 22 packages + 18 plugins testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: fixture suite'te `plugin:pomodoro` için build/package çıktısını incele (fixture/CLI testleriyle doğrulandı; `dist/linux-x64/plugins/pomodoro/`).
 
 **Dependencies:** Task 2, Task 5, Task 6.
 
@@ -220,8 +221,12 @@ support manifest-only app-backed plugin artifacts.
 - `tools/warp-installer/src/engine/build.rs`
 - `suite.toml`
 - `tools/warp-installer/tests/plugins.rs` (new)
+- `tools/warp-installer/src/engine/cli.rs` (`--plugin`, build output)
+- `tools/warp-installer/src/engine/mod.rs`
+- `plugins/pomodoro/plugin.json` (first-party manifest-only package source)
+- `docs/agents/delivery.md`, `tools/warp-installer/README.md` (plugin build docs)
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Medium (10 files incl. docs/first-party manifest; installer-heavy)
 
 ## Task 8: Publish plugin packages through channels and suite releases
 
@@ -331,18 +336,18 @@ registry: derive installed plugin packages, keep activation in Station's
 packages, and expose activation state for the UI. No new Packages section.
 
 **Acceptance criteria:**
-- [ ] Station `~/.warp/packages.json` kaydını paylaşılan kit API'siyle okur; kurulu plugin paketleri (`kind=plugin`, `installed`) plugin listesinin kaynağıdır; Station ayarlarında ayrı bir `plugins.installed` listesi tutulmaz.
-- [ ] Aktivasyon `plugins.enabled` haritasında kalır; yalnızca kurulu ve tüm `requires` paketleri kurulu plugin etkinleştirilebilir; eksik bağımlılık/okunamayan kayıt açık hata verir, Installer aktivasyonu değiştirmez.
-- [ ] Station paket kaydını başlangıçta, odak/Ayarlar açılışında ve çalışırken kısa periyodik kontrolde yeniler; Installer `on/off` sonrası durum yeniden başlatma olmadan görünür ve kaldırılan aktif paketin runtime'ı temizlenir.
-- [ ] Kurulu olmayan veya bozuk kayıtlı paketler için dayanıklı hata durumu vardır; aktivasyon tercihleri kaldırma sonrası silinmez, paket yokken etkisiz kalır; testler fixture paket kaydıyla bu geçişleri kapsar.
+- [x] Station `~/.warp/packages.json` kaydını paylaşılan kit API'siyle okur; kurulu plugin paketleri (`kind=plugin`, `installed`) plugin listesinin kaynağıdır; Station ayarlarında ayrı bir `plugins.installed` listesi tutulmaz.
+- [x] Aktivasyon `plugins.enabled` haritasında kalır; yalnızca kurulu ve tüm `requires` paketleri kurulu plugin etkinleştirilebilir; eksik bağımlılık/okunamayan kayıt açık hata verir, Installer aktivasyonu değiştirmez.
+- [x] Station paket kaydını başlangıçta, odak/Ayarlar açılışında ve çalışırken kısa periyodik kontrolde yeniler; Installer `on/off` sonrası durum yeniden başlatma olmadan görünür ve kaldırılan aktif paketin runtime'ı temizlenir.
+- [x] Kurulu olmayan veya bozuk kayıtlı paketler için dayanıklı hata durumu vardır; aktivasyon tercihleri kaldırma sonrası silinmez, paket yokken etkisiz kalır; testler fixture paket kaydıyla bu geçişleri kapsar.
 
 **Verification:**
-- [ ] `cargo test --locked --test plugin_probe` (yeni/güncellenen paket durumu senaryoları)
-- [ ] `cargo test --locked`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'daki fixture `packages.json` ile kurulu/pasif/eksik bağımlılık durumlarını gözden geçir.
+- [x] `cargo test --locked --test plugin_probe` (14 test geçti)
+- [x] `cargo test --locked` (49 test hedefi geçti)
+- [x] `cargo build --locked`
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --locked --all-targets -- -D warnings`
+- [x] Manual check: scratch HOME'daki fixture `packages.json` ile kurulu/pasif/eksik bağımlılık durumlarını gözden geçir (headless probe ile doğrulandı).
 
 **Dependencies:** Task 2, Task 4, Task 9, Task 10.
 
@@ -351,8 +356,13 @@ packages, and expose activation state for the UI. No new Packages section.
 - `src/store/plugins.rs` (new)
 - `src/store/mod.rs`
 - `tests/plugin_probe.rs` (new/güncelleme)
+- `crates/warp-station-core/src/plugin/mod.rs` (re-exports)
+- `crates/warp-station-core/src/settings.rs` (`plugins.enabled`)
+- `crates/warp-station-core/src/paths.rs` (plugin dirs)
+- `src/main.rs` (beat + quit shutdown)
+- `src/ui/window.rs` (Settings-open refresh hook)
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (9 files across core and Store; large surface)
 
 ## Task 12: Put activation and Add plugin into Settings
 

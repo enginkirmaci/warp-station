@@ -3491,6 +3491,11 @@ impl MainWindow {
                 if section == Section::About && this.section != Section::About {
                     this.refresh_about(cx);
                 }
+                // Opening Settings re-reads the package registry at once, so
+                // Installer install/uninstall shows up before the next beat.
+                if section == Section::Settings && this.section != Section::Settings {
+                    this.store.update(cx, |store, cx| store.check_plugins(cx));
+                }
                 this.section = section;
                 cx.notify();
             }))

@@ -135,6 +135,9 @@ fn main() {
                             s.check_window_focus(cx);
                             s.check_auto_refresh(std::time::Instant::now(), cx);
                             s.check_activity_refresh(cx);
+                            // Installer install/uninstall shows up without a
+                            // restart; a removed active plugin's process stops.
+                            s.check_plugins(cx);
                             // the Pipelines pane's live follow: only while the
                             // tab is on screen, on the source's own cadence
                             s.check_run_follow(std::time::Instant::now(), cx);
@@ -193,9 +196,11 @@ fn main() {
             })
             .detach();
 
-            cx.on_window_closed(|cx, _window_id| {
+            let quit_store = store.clone();
+            cx.on_window_closed(move |cx, _window_id| {
                 // the notes window closing must not quit the app
                 if cx.windows().is_empty() {
+                    quit_store.update(cx, |store, _| store.shutdown_plugins());
                     cx.quit();
                 }
             })

@@ -3,6 +3,7 @@
 //! `cx.notify()`. The store never holds UI handles.
 
 pub mod panes;
+pub mod plugins;
 pub mod projection;
 
 pub use panes::Pane;
@@ -232,6 +233,7 @@ impl<K: Eq + std::hash::Hash, V> SharedCache<K, V> {
 pub struct Store {
     pub net: async_channel::Sender<NetCommand>,
     settings: Arc<SettingsService>,
+    plugins: plugins::PluginState,
     pub repos: Vec<RepoEntry>,
     /// Checked tag-filter chips (OR semantics: a repo matches when it has any).
     pub tag_filters: Vec<String>,
@@ -726,6 +728,7 @@ impl Store {
         let mut store = Self {
             net,
             settings,
+            plugins: plugins::PluginState::new(),
             repos: cached,
             tag_filters: Vec::new(),
             show_archived: app_settings.repos.show_archived.unwrap_or(false),
@@ -933,6 +936,10 @@ impl Store {
             store.detail_tab = store.home_tab;
         }
         store.reproject();
+        // Package-backed plugin state: the installed list comes from the shared
+        // registry, activation from settings. Reading it here never starts a
+        // process (a session starts lazily on its first request).
+        store.refresh_plugins();
         // Cache first for instant labels. The scan is a filesystem walk
         // (milliseconds) and goes out first. The first full GitHub/Azure
         // sweep is due now but waits for a focused window: the beat runs it
@@ -4682,6 +4689,9 @@ impl Store {
             // steady focus: leave the periodic clock running
             return;
         }
+        // Regaining focus re-reads Installer's package state, like the
+        // periodic beat does; a package installed/removed while away shows up.
+        self.check_plugins(cx);
         if previous == Some(false) && self.settings().repos.auto_refresh_on_focus {
             self.start_auto_refresh(cx);
         } else {

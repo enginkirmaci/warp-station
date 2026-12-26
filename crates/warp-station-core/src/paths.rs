@@ -53,6 +53,20 @@ impl AppPaths {
     pub fn flow_cache_file() -> PathBuf {
         Self::app_dir().join("cache").join("flow.json")
     }
+    /// Installed plugin packages, one folder per plugin id,
+    /// `~/.warp/station/plugins/<id>/`.
+    pub fn plugins_dir() -> PathBuf {
+        Self::app_dir().join("plugins")
+    }
+    /// The root holding each plugin's private data,
+    /// `~/.warp/station/plugin-data`.
+    pub fn plugin_data_root() -> PathBuf {
+        Self::app_dir().join("plugin-data")
+    }
+    /// One plugin's private data directory, `~/.warp/station/plugin-data/<id>/`.
+    pub fn plugin_data_dir(plugin_id: &str) -> PathBuf {
+        Self::plugin_data_root().join(plugin_id)
+    }
     /// The Pomodoro timer's own folder, `~/.warp/pomodoro`: warp-pomodoro owns
     /// its settings, history and live snapshot there, and publishes the door
     /// endpoint beside them while it runs (the Pomodoro section reads it).
@@ -127,6 +141,18 @@ mod tests {
         assert_eq!(
             AppPaths::ai_tag_cache_file(),
             AppPaths::app_dir().join("cache").join("ai_tags.json")
+        );
+        assert_eq!(
+            AppPaths::plugins_dir(),
+            root.join("station").join("plugins")
+        );
+        assert_eq!(
+            AppPaths::plugin_data_root(),
+            root.join("station").join("plugin-data")
+        );
+        assert_eq!(
+            AppPaths::plugin_data_dir("example"),
+            root.join("station").join("plugin-data").join("example")
         );
         assert_eq!(AppPaths::notes_dir(), home().join("notes"));
     }

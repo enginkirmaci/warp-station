@@ -7,6 +7,7 @@
 //! and UI rendering live in later layers.
 
 mod manifest;
+mod packages;
 mod process;
 mod ui;
 
@@ -14,6 +15,7 @@ pub use manifest::{
     MAX_PLUGIN_ID_LEN, PLUGIN_MANIFEST_FILE, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginManifest,
     RESERVED_PLUGIN_ID,
 };
+pub use packages::{PackageSnapshot, PluginActivation, PluginPackage, PluginRoots, RegistryState};
 pub use process::{PLUGIN_REQUEST_TIMEOUT, PLUGIN_STOP_GRACE, PluginLaunch, PluginSession};
 pub use ui::{PluginAction, PluginActionKind, PluginBlock, PluginListItem, PluginTone, PluginView};
 /// Canonical `kind:id` package id, re-exported for `PluginManifest::requires`.

@@ -32,6 +32,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub pomodoro: PomodoroSettings,
     #[serde(default)]
+    pub plugins: PluginsSettings,
+    #[serde(default)]
     pub general: GeneralSettings,
     #[serde(default)]
     pub changes: ChangesSettings,
@@ -481,6 +483,22 @@ impl Default for PomodoroSettings {
             enable_pomodoro: true,
         }
     }
+}
+
+/// Station's plugin activation map. Which plugins are *installed* comes from
+/// the shared package registry (`~/.warp/packages.json`), never from this
+/// file; this section only remembers the user's activation choices. Installer
+/// never writes it. A missing key means inactive for a third-party plugin;
+/// Task 15 carries the first-party Pomodoro fallback to `pomodoro.enable_pomodoro`
+/// and keeps that old field in the file. Unknown keys (including the retired
+/// V1 `installed` list) are preserved by the settings store's unknown-field
+/// carry-through.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case", default)]
+pub struct PluginsSettings {
+    /// Bare plugin id → activation. Explicit `true`/`false` entries survive
+    /// package removal and are re-applied when the package returns.
+    pub enabled: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -972,6 +990,62 @@ mod tests {
         assert!(!json.contains("\"executable\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(!back.pomodoro.enable_pomodoro);
+    }
+
+    #[test]
+    fn plugins_activation_map_round_trips_and_absent_means_empty() {
+        let absent: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(absent.plugins.enabled.is_empty());
+
+        let configured: AppSettings = serde_json::from_str(
+            r#"{"plugins":{"enabled":{"focus-timer":true,"pomodoro":false}}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured.plugins.enabled.get("focus-timer"), Some(&true));
+        assert_eq!(configured.plugins.enabled.get("pomodoro"), Some(&false));
+
+        let json = serde_json::to_string(&configured).unwrap();
+        assert!(
+            json.contains(r#""plugins":{"enabled":{"focus-timer":true,"pomodoro":false}}"#),
+            "{json}"
+        );
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.plugins, configured.plugins);
+    }
+
+    #[test]
+    fn plugins_activation_writes_keep_unknown_keys_and_the_old_pomodoro_flag() {
+        let path = scratch("plugins-section");
+        std::fs::write(
+            &path,
+            r#"{
+                "schema_version": 1,
+                "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7},
+                "plugins": {"installed": ["legacy-plugin"], "later_flag": true}
+            }"#,
+        )
+        .unwrap();
+        let service = SettingsService::at(path.clone());
+        assert!(!service.get().pomodoro.enable_pomodoro);
+        assert!(service.get().plugins.enabled.is_empty());
+
+        service
+            .update(|settings| {
+                settings.plugins.enabled.insert("example".into(), true);
+            })
+            .expect("save activation");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["plugins"]["enabled"]["example"], true);
+        assert_eq!(saved["plugins"]["later_flag"], true);
+        assert_eq!(
+            saved["plugins"]["installed"][0], "legacy-plugin",
+            "the retired V1 list is carried through, never consulted"
+        );
+        assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
+        assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+        assert_eq!(saved["schema_version"], 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
