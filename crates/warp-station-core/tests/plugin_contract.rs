@@ -151,7 +151,7 @@ fn plugin_manifest_requires_schema_version_one() {
 }
 
 #[test]
-fn plugin_manifest_rejects_invalid_and_reserved_ids() {
+fn plugin_manifest_rejects_invalid_ids() {
     let long = "a".repeat(41);
     for id in [
         "",
@@ -160,7 +160,6 @@ fn plugin_manifest_rejects_invalid_and_reserved_ids() {
         "-example",
         "example-",
         "example--plugin",
-        "pomodoro",
         long.as_str(),
     ] {
         let mut raw = valid_manifest("bin/example");
@@ -305,6 +304,35 @@ fn plugin_manifest_accepts_an_app_backed_manifest_without_an_executable() {
 }
 
 #[test]
+fn plugin_manifest_accepts_the_first_party_pomodoro_package_manifest() {
+    let raw = json!({
+        "schema_version": 1,
+        "id": "pomodoro",
+        "name": "Pomodoro",
+        "description": "Focus timer",
+        "version": "1.0.0",
+        "requires": ["app:warp-pomodoro"],
+        "window": true
+    });
+
+    let manifest = PluginManifest::parse(&raw.to_string()).expect("first-party pomodoro manifest");
+
+    assert_eq!(manifest.id, "pomodoro");
+    assert_eq!(manifest.name, "Pomodoro");
+    assert_eq!(manifest.description, "Focus timer");
+    assert_eq!(manifest.version, "1.0.0");
+    assert!(manifest.executable.is_empty());
+    assert_eq!(manifest.requires, vec![package_id("app:warp-pomodoro")]);
+    assert!(manifest.window);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("pomodoro");
+    write_package(&package, &raw);
+    let loaded = PluginManifest::from_package(&package).expect("first-party pomodoro package");
+    assert_eq!(loaded, manifest);
+}
+
+#[test]
 fn plugin_manifest_requires_executable_or_nonempty_requires() {
     let raw = manifest_without_executable();
     let err = PluginManifest::parse(&raw.to_string()).expect_err("missing executable and requires");
@@ -395,12 +423,7 @@ fn plugin_manifest_rejects_a_self_requirement() {
 }
 
 #[test]
-fn plugin_manifest_reserves_pomodoro_only_for_the_local_id() {
-    let mut reserved = app_backed_manifest(&["app:warp-pomodoro"]);
-    reserved["id"] = json!("pomodoro");
-    let err = PluginManifest::parse(&reserved.to_string()).expect_err("reserved local id");
-    assert!(err.to_string().contains("reserved"), "{err}");
-
+fn plugin_manifest_accepts_plugin_pomodoro_as_a_requirement() {
     let raw = app_backed_manifest(&["app:warp-pomodoro", "plugin:pomodoro"]);
     let manifest = PluginManifest::parse(&raw.to_string()).expect("plugin:pomodoro requirement");
     assert_eq!(
@@ -410,6 +433,41 @@ fn plugin_manifest_reserves_pomodoro_only_for_the_local_id() {
             package_id("plugin:pomodoro")
         ]
     );
+}
+
+#[test]
+fn plugin_manifest_rejects_pomodoro_for_local_install() {
+    let mut reserved = app_backed_manifest(&["app:warp-pomodoro"]);
+    reserved["id"] = json!("pomodoro");
+    let manifest =
+        PluginManifest::parse(&reserved.to_string()).expect("reserved id parses generally");
+
+    let err = manifest
+        .validate_local_install()
+        .expect_err("local install must reject the reserved id");
+    assert_eq!(
+        err.to_string(),
+        "plugin id 'pomodoro' is reserved for a built-in plugin"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("pomodoro");
+    write_package(&package, &reserved);
+    let loaded =
+        PluginManifest::from_package(&package).expect("first-party style package loads generally");
+    let err = loaded
+        .validate_local_install()
+        .expect_err("local install must reject a reserved package id");
+    assert_eq!(
+        err.to_string(),
+        "plugin id 'pomodoro' is reserved for a built-in plugin"
+    );
+
+    let raw = app_backed_manifest(&["app:warp-pomodoro"]);
+    let local = PluginManifest::parse(&raw.to_string()).expect("local manifest");
+    local
+        .validate_local_install()
+        .expect("non-reserved local manifest");
 }
 
 #[test]

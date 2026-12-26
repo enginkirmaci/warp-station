@@ -8,8 +8,13 @@
 //! app-backed: it declares at least one canonical package requirement and
 //! relies on Station's built-in adapter for its runtime code. Requirements use
 //! the shared `PackageId` grammar (`app:<slug>` or `plugin:<slug>`); the
-//! reserved `pomodoro` rule belongs to a local manifest's own id, so
-//! `plugin:pomodoro` is a valid requirement.
+//! reserved `pomodoro` id is still a valid `plugin:pomodoro` requirement.
+//!
+//! The general [`PluginManifest::parse`] and [`PluginManifest::from_package`]
+//! entry points accept the first-party `pomodoro` package id: that package is
+//! an app-backed manifest loaded like any other. Local third-party installation
+//! (Station's Add plugin flow) must call
+//! [`PluginManifest::validate_local_install`], which rejects the reserved id.
 
 use crate::plugin::PluginError;
 use serde::Deserialize;
@@ -21,7 +26,8 @@ use warpui_kit_platform::packages::{PackageId, PackageKind};
 pub const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
 /// The manifest schema version this build understands.
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
-/// The plugin id reserved for Station's built-in Pomodoro plugin.
+/// The first-party id reserved for Station's built-in Pomodoro package; local
+/// plugin installation must not use it.
 pub const RESERVED_PLUGIN_ID: &str = "pomodoro";
 /// Longest plugin id accepted, in ASCII bytes.
 pub const MAX_PLUGIN_ID_LEN: usize = 40;
@@ -73,7 +79,9 @@ impl PluginManifest {
     /// Parse and validate a manifest from JSON. This checks structure, ids,
     /// requirements, path shape and, when declared, the current platform's
     /// executable entry; use [`Self::from_package`] to also require a declared
-    /// executable file to exist on disk.
+    /// executable file to exist on disk. This is the general entry point used
+    /// by the first-party `pomodoro` package; local installation must also
+    /// call [`Self::validate_local_install`].
     pub fn parse(json: &str) -> Result<Self, PluginError> {
         let raw: RawManifest = serde_json::from_str(json)
             .map_err(|err| PluginError::new(format!("invalid plugin.json: {err}")))?;
@@ -133,7 +141,9 @@ impl PluginManifest {
     /// Read `plugin.json` from `package_dir`, validate it and, when the
     /// manifest declares an executable, require the current platform's
     /// executable to exist inside the package. App-backed manifests omit
-    /// `executable` and load without one.
+    /// `executable` and load without one. Like [`Self::parse`], this accepts
+    /// the first-party `pomodoro` package; local installation must also call
+    /// [`Self::validate_local_install`].
     pub fn from_package(package_dir: &Path) -> Result<Self, PluginError> {
         let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE);
         let json = std::fs::read_to_string(&manifest_path).map_err(|err| {
@@ -144,6 +154,20 @@ impl PluginManifest {
             manifest.executable_path(package_dir)?;
         }
         Ok(manifest)
+    }
+
+    /// Check that this manifest may be installed as a local third-party
+    /// plugin. Station's Add plugin flow reserves the first-party `pomodoro`
+    /// id and must call this before installing; the first-party Pomodoro
+    /// package itself uses the general [`Self::parse`] and
+    /// [`Self::from_package`] entry points instead.
+    pub fn validate_local_install(&self) -> Result<(), PluginError> {
+        if self.id == RESERVED_PLUGIN_ID {
+            return Err(PluginError::new(format!(
+                "plugin id '{RESERVED_PLUGIN_ID}' is reserved for a built-in plugin"
+            )));
+        }
+        Ok(())
     }
 
     /// Resolve the current platform's executable inside `package_dir`. The
@@ -254,11 +278,6 @@ fn validate_plugin_id(id: &str) -> Result<(), PluginError> {
     {
         return Err(PluginError::new(format!(
             "plugin id must be a lowercase slug (a-z, 0-9, single hyphens), at most {MAX_PLUGIN_ID_LEN} characters"
-        )));
-    }
-    if id == RESERVED_PLUGIN_ID {
-        return Err(PluginError::new(format!(
-            "plugin id '{RESERVED_PLUGIN_ID}' is reserved for a built-in plugin"
         )));
     }
     Ok(())

@@ -177,7 +177,7 @@ declares requirements. Standalone plugins keep the existing executable rules.
 - [x] Mevcut manifest/görünüm testleri yeni kurallara göre güncellenir; bilinmeyen alanlar ve diğer V1 kuralları korunur; core crate gpui'siz kalır.
 
 **Verification:**
-- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin` (`plugin_contract` 25 passed, `plugin_process` 14 passed; tam core suite de geçti)
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin` (`plugin_contract` 27 passed, `plugin_process` 18 passed; tam core suite 443 passed; first-party `pomodoro` genel giriş noktasından geçer, yerel ekleme `validate_local_install` ile reddedilir)
 - [x] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
 - [x] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
 - [x] Manual check: app-backed ve self-contained iki örnek manifestin kabul/ret mesajlarını gözden geçir.
