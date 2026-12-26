@@ -3,7 +3,7 @@
 Source spec: [SPEC-installer-packages.md](../SPEC-installer-packages.md) (delta)
 Base spec: [SPEC.md](../SPEC.md) — Station Plugin Desteği — V1
 Plan: [tasks/plan.md](plan.md)
-Durum: plan incelemesi bekliyor; Task 1 tamamlandı, Task 2 ve sonrası başlamadı.
+Durum: plan onaylandı; uygulama devam ediyor.
 
 ## Phase 0 — Completed V1 baseline
 
