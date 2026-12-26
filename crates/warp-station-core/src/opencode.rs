@@ -13,21 +13,16 @@ pub const RUN_CAP: Duration = Duration::from_secs(150);
 
 // ---- prompt templates (user file → seed-once → built-in) ----------------------
 
-/// Appended to every filled prompt: the run must answer from the given
-/// input, not explore the repository on its own. Never part of the stored
-/// template body — the files hold the raw template only.
-const NO_TOOLS_SUFFIX: &str = "\n\nThe input above is complete — do not use any tools; reply with the final answer text directly.";
-
-/// One user-editable prompt template: the overriding file under the
-/// assistant folder, the placeholders the builder fills in, and the built-in
-/// default body.
-pub struct PromptTemplate {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub file_name: &'static str,
-    pub placeholders: &'static [&'static str],
-    pub default: &'static str,
-}
+// The descriptor, no-tools guard, seed-once file IO, one-pass placeholder
+// filling and customized rule all come from the shared kit; Warp Station keeps
+// only its own template set and its assistant-folder wrappers below.
+pub use warpui_kit_platform::prompt_template::{NO_TOOLS_SUFFIX, PromptTemplate};
+use warpui_kit_platform::prompt_template::{
+    fill_placeholders as kit_fill_placeholders, is_customized as kit_is_customized,
+    load_template as kit_load_template, read_template as kit_read_template,
+    reset_template as kit_reset_template, template_by_id as kit_template_by_id,
+    template_path as kit_template_path, write_template as kit_write_template,
+};
 
 /// Every wand prompt template in Settings-listed order — the single source
 /// of truth the three prompt builders load from.
@@ -239,25 +234,25 @@ README: {readme}
 "#;
 
 fn template_by_id(id: &str) -> Option<&'static PromptTemplate> {
-    PROMPT_TEMPLATES.iter().find(|t| t.id == id)
+    kit_template_by_id(PROMPT_TEMPLATES, id)
 }
 
 /// The template's file under the assistant folder; None for unknown ids.
 pub fn template_path(id: &str) -> Option<std::path::PathBuf> {
-    template_by_id(id).map(|t| crate::paths::AppPaths::assistant_dir().join(t.file_name))
+    template_by_id(id).map(|t| kit_template_path(&crate::paths::AppPaths::assistant_dir(), t))
 }
 
 /// The stored raw template body; None for unknown ids or read failures.
 pub fn read_template(id: &str) -> Option<String> {
-    let path = template_path(id)?;
-    let content = std::fs::read_to_string(&path).ok()?;
+    let tpl = template_by_id(id)?;
+    let dir = crate::paths::AppPaths::assistant_dir();
+    let content = kit_read_template(&dir, tpl)?;
     // The superseded repo-tags default had no path/vocabulary slots: rewrite
     // it to the current default so the stored body matches what a fresh
     // install gets. A genuinely customized body is left alone.
     if id == "repo-tags"
         && content == OLD_REPO_TAGS_DEFAULT
-        && let Some(tpl) = template_by_id(id)
-        && std::fs::write(&path, tpl.default).is_ok()
+        && kit_write_template(&dir, tpl, tpl.default).is_ok()
     {
         return Some(tpl.default.to_string());
     }
@@ -267,26 +262,28 @@ pub fn read_template(id: &str) -> Option<String> {
 /// Writes the raw template body (no suffix, no placeholder filling). The
 /// assistant folder exists from seeding but is (re)created defensively.
 pub fn write_template(id: &str, content: &str) -> Result<(), String> {
-    let path = template_path(id).ok_or_else(|| format!("unknown template id: {id}"))?;
-    std::fs::create_dir_all(crate::paths::AppPaths::assistant_dir())
-        .and_then(|_| std::fs::write(&path, content))
-        .map_err(|err| format!("{err}"))
+    let tpl = template_by_id(id).ok_or_else(|| format!("unknown template id: {id}"))?;
+    kit_write_template(&crate::paths::AppPaths::assistant_dir(), tpl, content)
 }
 
 /// Restores the built-in default body.
 pub fn reset_template(id: &str) -> Result<(), String> {
-    let default = template_by_id(id)
-        .ok_or_else(|| format!("unknown template id: {id}"))?
-        .default;
-    write_template(id, default)
+    let tpl = template_by_id(id).ok_or_else(|| format!("unknown template id: {id}"))?;
+    kit_reset_template(&crate::paths::AppPaths::assistant_dir(), tpl)
 }
 
 /// True when the stored body differs from the built-in default; a missing
 /// file is not customized.
 pub fn is_customized(id: &str) -> bool {
-    template_by_id(id)
-        .zip(read_template(id))
-        .is_some_and(|(t, content)| content != t.default)
+    let Some(tpl) = template_by_id(id) else {
+        return false;
+    };
+    // read_template first: the superseded repo-tags default must migrate
+    // before the kit compares the stored body with the current default.
+    if read_template(id).is_none() {
+        return false;
+    }
+    kit_is_customized(&crate::paths::AppPaths::assistant_dir(), tpl)
 }
 
 /// The seed-once read behind the builders: the user file when present, else
@@ -295,44 +292,17 @@ fn load_template(id: &str) -> String {
     let Some(tpl) = template_by_id(id) else {
         return String::new();
     };
-    let path = crate::paths::AppPaths::assistant_dir().join(tpl.file_name);
     if let Some(text) = read_template(id) {
         return text;
     }
-    let _ = std::fs::create_dir_all(crate::paths::AppPaths::assistant_dir());
-    if std::fs::write(&path, tpl.default).is_ok() {
-        return tpl.default.to_string();
-    }
-    tpl.default.to_string()
+    kit_load_template(&crate::paths::AppPaths::assistant_dir(), tpl)
 }
 
 /// Fills the template in one pass. A value that itself contains another
 /// placeholder (a diff containing `{context}`, say) stays literal because
 /// inserted text is never rescanned.
 fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while !rest.is_empty() {
-        let next = values
-            .iter()
-            .filter_map(|(placeholder, value)| {
-                rest.find(placeholder)
-                    .map(|position| (position, *placeholder, *value))
-            })
-            .min_by_key(|(position, _, _)| *position);
-        match next {
-            Some((position, placeholder, value)) => {
-                out.push_str(&rest[..position]);
-                out.push_str(value);
-                rest = &rest[position + placeholder.len()..];
-            }
-            None => {
-                out.push_str(rest);
-                break;
-            }
-        }
-    }
-    out
+    kit_fill_placeholders(template, values)
 }
 
 /// The commit-message wand's filled prompt (Conventional Commits generator).

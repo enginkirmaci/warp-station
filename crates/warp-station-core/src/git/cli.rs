@@ -15,7 +15,7 @@ use std::time::Duration;
 /// Bound for a quick local git call that only touches metadata (branch
 /// create/delete, soft undo, stash drop). It keeps a wedged helper from
 /// stalling the UI for long.
-pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for local worktree/index writes whose cost scales with the checkout:
 /// stage/add (including `add -A` and folder adds), checkout, discard/clean,
 /// unstage/reset paths, commit/amend (hooks, gpg signing),
@@ -24,12 +24,12 @@ pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// than [`PROCESS_TIMEOUT`] while staying bounded; the runner stops them
 /// gracefully first (SIGTERM, grace, then tree kill), which gives git a
 /// chance to drop `.git/index.lock` cleanly.
-pub const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bound for network sync transfers (fetch/pull/push/publish): the transfer
 /// grows with the payload on the wire, so it keeps its own class, distinct
 /// from quick local metadata calls and long local writes. Still stopped
 /// gracefully first.
-pub const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct GitOutcome {
     pub ok: bool,
@@ -1751,12 +1751,12 @@ mod tests {
 
     /// The timeout classes stay ordered and pinned: quick metadata calls are
     /// short, sync transfers get their own bound, and long local writes get
-    /// enough room that a large index/worktree update is not killed at 10s.
+    /// enough room that a large index/worktree update is not killed early.
     #[test]
     fn timeout_classes_keep_long_local_writes_on_a_larger_bound() {
-        assert_eq!(PROCESS_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(SYNC_TIMEOUT, Duration::from_secs(60));
-        assert_eq!(LOCAL_WRITE_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(PROCESS_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(SYNC_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(LOCAL_WRITE_TIMEOUT, Duration::from_secs(600));
         assert!(PROCESS_TIMEOUT < SYNC_TIMEOUT);
         assert!(SYNC_TIMEOUT < LOCAL_WRITE_TIMEOUT);
     }

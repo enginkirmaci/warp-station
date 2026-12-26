@@ -22,12 +22,13 @@ use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::{A11y, resize};
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, Focusable, FontWeight, SharedString, Window, div, px, relative};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, TextareaState};
+use gpui::{App, Context, Entity, Focusable, FontWeight, SharedString, Window, div, px};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
 use std::cell::RefCell;
 use std::rc::Rc;
 use warp_station_core::paths;
 use warp_station_core::settings::AppSettings;
+use warpui_kit_core::prompt_template::{PromptTemplateAction, PromptTemplateManager};
 use warpui_kit_core::settings as kit_settings;
 use warpui_kit_markdown::{LIVE_LANGUAGE, live_highlighter_factory};
 use warpui_kit_picker::{
@@ -208,15 +209,15 @@ pub struct SettingsPage {
     warp_notes_enabled: bool,
     // Pomodoro (warp-pomodoro)
     pomodoro_enabled: bool,
-    // The template being edited inline (registry id); None = the rows list.
-    editing_template: Option<&'static str>,
-    /// True once the open editor's TemplateLoaded landed and seeded the buffer.
-    template_editor_seeded: bool,
-    /// The embedded markdown editor for the open template.
-    template_editor: Entity<EditorState>,
-    /// The row whose Reset is armed (a second click confirms; arming another
-    /// row disarms this one).
-    reset_armed: Option<&'static str>,
+    // The shared prompt-template manager: rows, badges and the embedded
+    // markdown editor.
+    template_manager: Entity<PromptTemplateManager>,
+    /// The last `store.template_loaded` tuple fed to the manager.
+    template_loaded_seen: Option<(String, String, bool)>,
+    /// The manager editor session the page last mirrored (registry id).
+    template_seed_session: Option<&'static str>,
+    /// True once the current editor session was fed its settled body.
+    template_seeded: bool,
     // Integrations
     enable_github: bool,
     github_executable: Entity<InputState>,
@@ -720,6 +721,66 @@ impl SettingsPage {
             *observe_caret.borrow_mut() = Some(editor.read(cx).selected_range());
         })
         .detach();
+        // The shared manager owns the rows/editor presentation; the app
+        // supplies the template set, the markdown editor and the action
+        // mapping. Read/Write/Reset go through the store's TemplateIo
+        // channel; Open seeds a missing file before handing it to the system.
+        let action_store = store.clone();
+        let template_manager = cx.new(|cx| {
+            PromptTemplateManager::new(
+                warp_station_core::opencode::PROMPT_TEMPLATES,
+                template_editor.clone(),
+                move |action, _window, cx| match action {
+                    PromptTemplateAction::Read(id) => {
+                        action_store.update(cx, |s, _| s.template_io(id, TemplateOp::Read));
+                    }
+                    PromptTemplateAction::Write { id, content } => {
+                        action_store
+                            .update(cx, |s, _| s.template_io(id, TemplateOp::Write(content)));
+                        let title = warp_station_core::opencode::PROMPT_TEMPLATES
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(|t| t.title)
+                            .unwrap_or(id);
+                        action_store.update(cx, |s, cx| {
+                            s.notify_success(format!("{title} template saved"));
+                            cx.notify();
+                        });
+                    }
+                    PromptTemplateAction::Reset(id) => {
+                        action_store.update(cx, |s, _| s.template_io(id, TemplateOp::Reset));
+                    }
+                    PromptTemplateAction::Open(id) => {
+                        // never hand the system editor a file that does not exist
+                        if let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES
+                            .iter()
+                            .find(|t| t.id == id)
+                            && warp_station_core::opencode::read_template(id).is_none()
+                        {
+                            let _ =
+                                warp_station_core::opencode::write_template(id, template.default);
+                        }
+                        if let Some(path) = warp_station_core::opencode::template_path(id) {
+                            let _ =
+                                warp_station_core::terminal::open_folder(&path.to_string_lossy());
+                        }
+                    }
+                },
+                cx,
+            )
+        });
+        // Seed the initial customized badges once, from disk, instead of
+        // reading every row's file on every render.
+        for template in warp_station_core::opencode::PROMPT_TEMPLATES {
+            let customized = warp_station_core::opencode::is_customized(template.id);
+            template_manager.update(cx, |manager, cx| {
+                manager.set_customized(template.id, customized, cx)
+            });
+        }
+        // the manager owns the editor session; mirror its changes into the
+        // page so a redraw feeds it the settled body
+        cx.observe(&template_manager, |_, _, cx| cx.notify())
+            .detach();
         // settled TemplateIo ops land on the store; the template rows and
         // the open editor redraw from them
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
@@ -814,10 +875,10 @@ impl SettingsPage {
             variant_picker,
             warp_notes_enabled: settings.warp_notes.enable_warp_notes,
             pomodoro_enabled: settings.pomodoro.enable_pomodoro,
-            editing_template: None,
-            template_editor_seeded: false,
-            template_editor,
-            reset_armed: None,
+            template_manager,
+            template_loaded_seen: None,
+            template_seed_session: None,
+            template_seeded: false,
             enable_github: repos.enable_github,
             github_executable: field(window, cx, &repos.github_executable),
             enable_azure: repos.enable_azure_devops,
@@ -1241,23 +1302,55 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    /// Mirrors the shared manager's editor session and feeds it the settled
+    /// template body from the store once per change. `set_loaded` only queues
+    /// the body; the manager's own render seeds the editor because
+    /// `EditorState::set_value` needs a `Window`.
+    fn sync_template_editor(&mut self, cx: &mut Context<Self>) {
+        let editing = self.template_manager.read(cx).editing();
+        if self.template_seed_session != editing {
+            self.template_seed_session = editing;
+            self.template_seeded = false;
+        }
+        let Some((id, content, customized)) = self.store.read(cx).template_loaded.clone() else {
+            return;
+        };
+        let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES
+            .iter()
+            .find(|t| t.id == id)
+        else {
+            return;
+        };
+        let same = self.template_loaded_seen.as_ref().is_some_and(
+            |(seen_id, seen_content, seen_customized)| {
+                *seen_id == id && *seen_content == content && *seen_customized == customized
+            },
+        );
+        let need_seed = editing == Some(template.id) && !self.template_seeded;
+        if same && !need_seed {
+            return;
+        }
+        let template_id = template.id;
+        self.template_loaded_seen = Some((id, content.clone(), customized));
+        self.template_manager.update(cx, |manager, cx| {
+            manager.set_loaded(template_id, content, customized, cx);
+        });
+        if need_seed {
+            self.template_seeded = true;
+        }
+    }
+}
+
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         // a repository added or removed while this page was open reaches the
         // Scan folders area here; the store observer can only ask for a redraw
         self.sync_scan_folders(window, cx);
-        // the settled TemplateLoaded seeds the open editor here (set_value
-        // needs a Window, which the store observer does not carry)
-        if self.editing_template.is_some()
-            && !self.template_editor_seeded
-            && let Some((id, content, _)) = self.store.read(cx).template_loaded.clone()
-            && self.editing_template == Some(id.as_str())
-        {
-            self.template_editor_seeded = true;
-            self.template_editor.update(cx, |state, cx| {
-                state.set_value(content.as_str(), window, cx)
-            });
-        }
+        // feed the shared manager the settled template state once per change;
+        // it seeds the open editor on its next render (set_value needs a
+        // Window, which the store observer does not carry)
+        self.sync_template_editor(cx);
         let just_saved = self
             .saved_note
             .map(|at| at.elapsed() < std::time::Duration::from_secs(2))
@@ -2088,7 +2181,7 @@ impl SettingsPage {
                 rows.topic("Prompt templates");
                 rows.filtered(FilteredRow::new(
                     "Prompt templates",
-                    self.templates_section(window, cx),
+                    self.templates_section(),
                 ));
             }
             Section::SuiteApps => {
@@ -2432,319 +2525,11 @@ impl SettingsPage {
 
     // ---- prompt templates -------------------------------------------------
 
-    /// The card's template manager: one row per registry entry, or the
-    /// embedded editor while a template is open for editing.
-    fn templates_section(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match self.editing_template {
-            // an id that no longer names a registry entry (a template renamed
-            // across a version) falls back to the manager instead of letting a
-            // render-path lookup take the window down
-            Some(id)
-                if warp_station_core::opencode::PROMPT_TEMPLATES
-                    .iter()
-                    .any(|t| t.id == id) =>
-            {
-                self.template_editor_view(id, window, cx)
-            }
-            None => self.template_rows(cx),
-            Some(_) => self.template_rows(cx),
-        }
+    /// The card's template manager: the shared kit renders the rows, badges
+    /// and the embedded editor from the state this page feeds it.
+    fn templates_section(&self) -> gpui::AnyElement {
+        self.template_manager.clone().into_any_element()
     }
-
-    /// One row per registry entry: title, the customized badge (stored body
-    /// differs from the built-in default), the placeholder chips, and the
-    /// Edit/Open/Reset actions.
-    fn template_rows(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut list = div().flex().flex_col().gap_2();
-        for template in warp_station_core::opencode::PROMPT_TEMPLATES {
-            let id = template.id;
-            // read from disk each draw so externally-edited bodies badge on
-            // the next render; every TemplateIo settle re-notifies the store
-            let customized = warp_station_core::opencode::is_customized(id);
-            let armed = self.reset_armed == Some(id);
-            let buttons = self.template_buttons(id, armed, cx);
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("template-row-{id}")))
-                    .debug_selector(move || format!("template-row-{id}"))
-                    .aria_label(template.title)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(theme::font_body()))
-                                    .text_color(theme::text())
-                                    .child(template.title),
-                            )
-                            .when(customized, |row| {
-                                row.child(
-                                    div()
-                                        .id(SharedString::from(format!("template-customized-{id}")))
-                                        .debug_selector(move || format!("template-customized-{id}"))
-                                        .rounded_full()
-                                        .bg(theme::tint(theme::accent()))
-                                        .text_color(theme::accent_ink())
-                                        .text_size(px(theme::font_meta()))
-                                        .px_1p5()
-                                        .child("customized"),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .child(buttons),
-                    )
-                    .child(placeholder_chips(template.placeholders)),
-            );
-        }
-        list.into_any_element()
-    }
-
-    /// Edit swaps the card into the embedded editor, Open hands the file to
-    /// the system editor, and Reset is two-click armed (arming another row
-    /// replaces the arm).
-    fn template_buttons(
-        &mut self,
-        id: &'static str,
-        armed: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let this = cx.entity();
-        let reset_store = self.store.clone();
-        div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .child(template_action_button(
-                format!("template-edit-{id}"),
-                "Edit",
-                false,
-                cx.listener(move |this, _, window, cx| {
-                    this.editing_template = Some(id);
-                    this.template_editor_seeded = false;
-                    this.reset_armed = None;
-                    // blank the buffer so the previously-edited template
-                    // never flashes while the Read round-trip is in flight
-                    this.template_editor
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                    this.store
-                        .update(cx, |s, _| s.template_io(id, TemplateOp::Read));
-                    cx.notify();
-                }),
-            ))
-            .child(template_action_button(
-                format!("template-open-{id}"),
-                "Open",
-                false,
-                move |_, _, _| {
-                    // never hand the system editor a file that does not exist
-                    if let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES
-                        .iter()
-                        .find(|t| t.id == id)
-                        && warp_station_core::opencode::read_template(id).is_none()
-                    {
-                        let _ = warp_station_core::opencode::write_template(id, template.default);
-                    }
-                    if let Some(path) = warp_station_core::opencode::template_path(id) {
-                        let _ = warp_station_core::terminal::open_folder(&path.to_string_lossy());
-                    }
-                },
-            ))
-            .child(template_action_button(
-                format!("template-reset-{id}"),
-                "Reset",
-                armed,
-                move |_, _, cx| {
-                    if armed {
-                        reset_store.update(cx, |s, _| s.template_io(id, TemplateOp::Reset));
-                        this.update(cx, |this, cx| {
-                            this.reset_armed = None;
-                            cx.notify();
-                        });
-                    } else {
-                        this.update(cx, |this, cx| {
-                            this.reset_armed = Some(id);
-                            cx.notify();
-                        });
-                    }
-                },
-            ))
-            .into_any_element()
-    }
-
-    /// The embedded editor for one template. The body arrives via the store
-    /// (TemplateLoaded) and render seeds the buffer, so the editor shows a
-    /// loading label until the event lands.
-    fn template_editor_view(
-        &mut self,
-        id: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        // Render paths hold no `unwrap`: `templates_section` already refuses an
-        // id no registry entry carries, so this is the second half of the
-        // guard rather than a panic waiting to happen.
-        let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES
-            .iter()
-            .find(|t| t.id == id)
-        else {
-            return div().into_any_element();
-        };
-        let title = template.title;
-        let editor = template_editor_box(&self.template_editor, title, window, cx);
-        div()
-            .id(SharedString::from(format!("template-editor-{id}")))
-            .debug_selector(move || format!("template-editor-{id}"))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(theme::font_body()))
-                            .text_color(theme::text())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::font_meta()))
-                            .text_color(theme::text_faint())
-                            .child(if self.template_editor_seeded {
-                                "re-read by every wand run"
-                            } else {
-                                "loading…"
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .child(template_action_button(
-                        format!("template-save-{id}"),
-                        "Save",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            let content = this.template_editor.read(cx).value().to_string();
-                            this.store
-                                .update(cx, |s, _| s.template_io(id, TemplateOp::Write(content)));
-                            this.store.update(cx, |s, cx| {
-                                s.notify_success(format!("{title} template saved"));
-                                cx.notify();
-                            });
-                            this.editing_template = None;
-                            this.template_editor_seeded = false;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(template_action_button(
-                        format!("template-cancel-{id}"),
-                        "Cancel",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            this.editing_template = None;
-                            this.template_editor_seeded = false;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(editor)
-            .child(placeholder_chips(template.placeholders))
-            .into_any_element()
-    }
-}
-
-/// The template body's editor, seated in the design's field box rather than a
-/// hand-drawn frame: `field::boxed` owns the recessed `well` fill, the
-/// `hairline` edge that turns `accent_ink` on focus, and the 6 px corners, and
-/// the editor goes inside it chrome-less at the body step. This is the area
-/// rule for a `Textarea`; an `EditorState` is the same multi-line engine under
-/// the code-editor mode, so it takes the same box and nothing else.
-fn template_editor_box(
-    state: &Entity<EditorState>,
-    title: &str,
-    window: &Window,
-    cx: &App,
-) -> gpui::AnyElement {
-    use gpui::Focusable as _;
-    let focus = state.read(cx).focus_handle(cx);
-    warpui_kit_core::field::boxed("template-editor-box", &focus, window, px(0.))
-        .h(px(320.))
-        .flex_col()
-        .pt(px(warpui_kit_core::shell::scaled(9.)))
-        .pb(px(warpui_kit_core::shell::scaled(9.)))
-        .px(px(warpui_kit_core::shell::scaled(6.)))
-        .child(
-            Editor::new(state)
-                .bordered(false)
-                .appearance(false)
-                .h_full()
-                .aria_label(format!("{title} template body"))
-                .font_family(SharedString::from(theme::ui_font()))
-                .text_size(px(theme::font_body()))
-                .line_height(relative(1.7)),
-        )
-        .into_any_element()
-}
-
-/// A small bordered row action; the armed state turns red with "Confirm".
-fn template_action_button(
-    id: String,
-    label: &str,
-    armed: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::AnyElement {
-    let text = if armed { "Confirm" } else { label };
-    let selector = id.clone();
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector)
-        .a11y_button(text)
-        .cursor_pointer()
-        .rounded_md()
-        .border_1()
-        .border_color(if armed {
-            theme::DANGER
-        } else {
-            theme::hairline()
-        })
-        .px_2()
-        .py_0p5()
-        .text_size(px(theme::font_meta()))
-        .text_color(if armed {
-            theme::DANGER
-        } else {
-            theme::text_dim()
-        })
-        .hover(|s| s.bg(theme::hover_bg()))
-        .on_click(on_click)
-        .child(text.to_string())
-        .into_any_element()
-}
-
-/// The template's fill-in placeholders as tiny mono chips.
-fn placeholder_chips(placeholders: &[&'static str]) -> impl IntoElement + use<> {
-    let mut row = div().flex().flex_row().flex_wrap().gap_1();
-    for placeholder in placeholders {
-        row = row.child(
-            div()
-                .rounded_md()
-                .bg(theme::chip())
-                .px_1p5()
-                .py_0p5()
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_muted())
-                .font_family(SharedString::from(theme::code_font()))
-                .child(placeholder.to_string()),
-        );
-    }
-    row
 }
 
 fn field_row(
