@@ -1,12 +1,13 @@
-# Task List: Station Plugin Desteği — V1
+# Task List: Installer-Managed Packages (Apps + Plugins)
 
-Source spec: [SPEC.md](../SPEC.md)
+Source spec: [SPEC-installer-packages.md](../SPEC-installer-packages.md) (delta)
+Base spec: [SPEC.md](../SPEC.md) — Station Plugin Desteği — V1
 Plan: [tasks/plan.md](plan.md)
-Durum: plan onaylandı; uygulama devam ediyor.
+Durum: plan incelemesi bekliyor; Task 1 tamamlandı, Task 2 ve sonrası başlamadı.
 
-## Phase 1 — Headless foundation and process runtime
+## Phase 0 — Completed V1 baseline
 
-## Task 1: Define the plugin manifest and declarative view contracts
+## Task 1: Define the plugin manifest and declarative view contracts (done)
 
 **Description:** Introduce the gpui-free `plugin` module in `warp-station-core` with
 typed `plugin.json` parsing/validation and the declarative view model. This is the
@@ -34,286 +35,529 @@ or draw UI.
 - `crates/warp-station-core/src/lib.rs` (`pub mod plugin;`)
 - `crates/warp-station-core/tests/plugin_contract.rs` (new, 15 sözleşme testi)
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Medium (5 files) — tamamlandı (`04d88dc`).
 
-## Task 2: Install local plugin packages and persist the plugin registry
+## Phase 1 — Package registry and Installer catalog
 
-**Description:** Add the headless registry around the Task 1 contract: copy a
-validated package into `~/.warp/station/plugins/<id>/`, record installed/enabled
-state in the new `plugins` settings section, remove third-party copies, and expose
-catalog plus enabled-state rules (including the first-party registration type). No
-process spawn and no UI in this task.
+## Task 2: Add the shared package registry in `warpui-kit-platform`
+
+**Description:** Define the canonical package identity/state contract shared by Warp
+Installer and Station: package kinds, sources, dependencies, installed/local-source
+records, and atomic access to `~/.warp/packages.json`. No Installer CLI or Station
+UI in this task.
 
 **Acceptance criteria:**
-- [ ] `AppSettings` yeni `plugins` bölümü: `installed` sıralı id listesi, `enabled` id→bool haritası; eksik bölüm güvenli varsayılanlarla okunur; mevcut ayar servisi bilinmeyen anahtarları koruyarak yazar.
-- [ ] Geçerli paket eklenince doğrulanır, geçici hedefe kopyalanır ve `plugins/<id>/` altına taşınır; `installed` sonuna eklenir, `enabled[id]=true` olur, kaynak klasör değişmez, süreç başlamaz.
-- [ ] Eksik/bozuk manifest, çakışan/ayrılmış id veya kopyalama hatası açık hatayla reddedilir; geride dosya/ayar değişikliği kalmaz. Kaldırma yalnızca üçüncü taraf için Station kopyasını ve kayıtları siler, kaynak ve `plugin-data/<id>/` korunur.
-- [ ] Katalog kurulu sırayı ve birinci taraf kayıtları (metadata, varsayılan etkinlik, eski ayar geri dönüş kancası) taşır; bozuk kurulu paket diğerlerini düşürmeden hata olarak raporlanır; `plugin-data`/paket yolları için yardımcılar hazırdır.
-- [ ] Birim testleri scratch kök ve `SettingsService::at` kullanır; core crate gpui'siz kalır.
+- [ ] Kanonik `PackageId` biçimi `kind:id`; `app` / `plugin` türleri; `channel`, `suite`, `local-build`, `local-plugin` kaynakları; geçersiz kimlik/kaynak reddi; serde round-trip.
+- [ ] Paket kaydı alanları: kimlik, tür, ad, sürüm, platform, kaynak ayrıntısı, `installed`, dosyalar, çalıştırılabilir/install yolu, `requires`, yeniden kurulabilir yerel kaynak bilgisi; **aktivasyon alanı yok**.
+- [ ] `~/.warp/packages.json` `schema_version: 1`; eksik dosya boş kayıt; atomik/kilitli yazma; bozuk veya yeni sürüm dosya açık hata; bilinmeyen alanları güvenli okuma; yerel kaynak kaydı paket kapalıyken de korunur.
+- [ ] API, Installer ve Station'ın ihtiyaç duyduğu sorgu/güncelleme işlemlerini sunar; `warpui-kit-platform` gpui'sizdir; birim testleri şema, kilit ve bozuk dosya davranışını kapsar.
 
 **Verification:**
-- [ ] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml plugin`
-- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --locked --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] Manual check: ekleme/kaldırma sonrası scratch klasör ağacını ve `settings.json` `plugins` bölümünü incele.
+- [ ] `cargo test -p warpui-kit-platform`
+- [ ] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: geçici bir HOME'da yazılan `packages.json` örneğini ve bozuk dosya hatasını incele.
 
-**Dependencies:** Task 1.
+**Dependencies:** None.
 
 **Files likely touched:**
-- `crates/warp-station-core/src/plugin/registry.rs` (new)
-- `crates/warp-station-core/src/settings.rs` (`PluginsSettings` + varsayılanlar)
-- `crates/warp-station-core/src/paths.rs` (plugin klasörleri)
-- `crates/warp-station-core/src/plugin/mod.rs` (re-export'lar)
+- `kits/warpui-kit-platform/src/packages.rs` (new)
+- `kits/warpui-kit-platform/src/lib.rs`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Small (2 files; shared contract, high leverage)
 
-## Task 3: Run plugin processes with single-instance NDJSON sessions
+## Task 3: Add suite release package index and per-package bundle registration
 
-**Description:** Implement the headless process layer for local plugins: lazy spawn
-from the installed package, `ui`/`invoke`/`open_window` requests over NDJSON
-stdio, serialized in-flight requests, timeouts and typed errors, stderr logging,
-and clean shutdown through the registry's disable/remove/drop paths. This is the
-high-risk runtime task and comes before any UI work.
+**Description:** Teach the combined suite release to carry a package index and teach
+`install --bundle` to register its app packages (and future plugin entries) in the
+shared package registry, recording file ownership and the bundle source path. Old
+index-less bundles keep their legacy whole-bundle behavior.
 
 **Acceptance criteria:**
-- [ ] Süreç yalnızca ilk `ui`/`invoke`/`open_window` isteğinde başlar; kayıt yükleme, ekleme veya etkinleştirme süreç başlatmaz. Aynı plugin id'si için eşzamanlı ilk istekler tek spawn üretir; ardışık istekler aynı süreci kullanır.
-- [ ] Başlatma çalışma dizini paket klasörü, `WARP_STATION_PLUGIN_ID` / `_DIR` / `_DATA_DIR` ortamı ve mevcut Windows konsol gizleme yardımcısıyla yapılır; veri klasörü başlatmadan önce oluşturulur.
-- [ ] İstek/yanıt çerçevelemesi id eşleşmesi, tek uçuşta istek ve sınırlı süre uygular; bozuk JSON, yanlış id, hata yanıtı, süreç çıkışı ve zaman aşımı tipik `PluginError`'a dönüşür; stdout protokole ayrılmıştır, stderr loglanır, panik yoktur.
-- [ ] Disable/remove/drop süreci durdurur (stdin kapatma, kısa bekleme, gerekirse terminate ve reap); otomatik yeniden başlatma döngüsü yoktur, çıkıştan sonra yeni istek tekrar başlatabilir, geride yetim süreç kalmaz.
-- [ ] Test-özel fixture plugin (test binary'sini yeniden çalıştıran üretim dışı sarmalayıcı) ile başlatma, tekil instance, eylem/pencere çağrıları, hata/timeout ve temiz kapanış test edilir; gerçek uygulama veya ağ kullanılmaz.
+- [ ] `warp-installer suite assemble` bundle'a paket indeksi ekler: paket kimliği, tür, sürüm, platform, sahip olunan dosyalar, `requires` ve gerekli çalıştırılabilir bilgisi; plugin türü indeks şemasında temsil edilebilir.
+- [ ] `install --bundle` indeksi okur, paketleri paylaşılan paket kaydına yazar, bundle kaynak yolunu ve paket başına dosya sahipliğini kaydeder; `~/.warp/apps.json` ve mevcut bundle dosya yerleşimi korunur.
+- [ ] `uninstall --bundle` paket kayıtlarını ve dosyaları temizler; indekssiz eski bundle'lar eski toplu kurulum/kaldırma davranışıyla çalışmaya devam eder.
+- [ ] Bir pakete ait dosyalar daha sonra tekil kaldırma için sorgulanabilir; ortak/bundle'a ait dosyalar paket sahipliğine girmez; testler fixture bundle ile bunu doğrular.
 
 **Verification:**
-- [ ] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml plugin`
-- [ ] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml --test plugin_process`
-- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --locked --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] Manual check: fixture testinin bıraktığı PID/süreç kaydını incele; test sonrası çocuk süreç kalmadığını doğrula.
-
-**Dependencies:** Task 1, Task 2.
-
-**Files likely touched:**
-- `crates/warp-station-core/src/plugin/process.rs` (new)
-- `crates/warp-station-core/src/plugin/registry.rs` (oturum yaşam döngüsü bağlantısı)
-- `crates/warp-station-core/src/plugin/mod.rs`
-- `crates/warp-station-core/tests/plugin_process.rs` (new fixture test)
-
-**Estimated scope:** Medium (4 files; high-risk core)
-
-## Checkpoint A: Headless foundation
-
-- [ ] `cargo build --locked` uygulamayı derler; core plugin testleri, fmt ve clippy temizdir.
-- [ ] Sözleşme, kurulum/kaldırma ve süreç davranışı testlerle kanıtlanmıştır: tek instance, hata/timeout, temiz kapanış, ekleme/etkinleştirmede spawn yok.
-- [ ] Yeni crate/dependency eklenmemiştir; `warp-station-core` gpui'siz kalmıştır.
-- [ ] İnsan incelemesi: çekirdek sözleşme ve süreç yaklaşımı onaylanmadan UI görevlerine geçilmez.
-
-## Phase 2 — Plugin management and live plugin experience
-
-## Task 4: Add and manage plugins from Settings
-
-**Description:** Wire the core plugin service into `Store` (one shared service
-instance) and add the Plugins section under Settings → Apps and tools. A user can
-add a local plugin folder (typed path or Browse…), see built-in and installed rows,
-toggle enablement immediately, and remove third-party plugins with inline errors.
-Plugin actions call the service directly and do not pass through the page's bulk
-settings save.
-
-**Acceptance criteria:**
-- [ ] Ayarlar'da `settings-plugins` bölümü `Apps and tools` ailesinde, Suite apps'tan sonra ve Platforms'tan önce görünür; başlık/açıklama, birinci taraf katalog satırları (varsa), kurulu yerel plugin satırları, boş durum ve yardım metni çizilir.
-- [ ] "Add plugin" alanında yol girişi, Browse… (`prompt_for_paths` klasör seçici) ve Add düğmesi vardır; boş yol veya işlem sırasında Add devre dışıdır. Geçerli fixture klasörü yazılıp eklenince kopyalanır, satır etkin görünür ve rail kataloğuna girer; işlem sırasında süreç başlamaz.
-- [ ] Eksik/geçersiz manifest, ayrılmış/çakışan id, eksik platform çalıştırılabilir dosyası ve kopyalama hataları satır içinde açıkça gösterilir; hiçbir kısmi satır/rail/ayar değişikliği kalmaz.
-- [ ] Etkinlik anahtarı ve `Remove` doğrudan `PluginService`/`SettingsService::update` yolundan yazılır; genel sayfa `save` yolu `plugins` alanına dokunmaz. Etkinleştirme süreç başlatmaz; kapatma süreç durdurma ve rail/fallback davranışını Task 3 servis API'si ve Task 6 uçtan uca doğrular. `Remove` yalnızca üçüncü taraf satırlarda bulunur, Station kopyasını siler, kaynak/veriyi korur.
-- [ ] Bölüm mevcut Ayarlar filtreleme, otomatik kaydetme, erişilebilirlik, tema ve debug selector kurallarına uyar; `tests/settings_probe.rs` yeni bölüm için güncellenir ve diğer bölümler bozulmaz.
-
-**Verification:**
-- [ ] `cargo test --locked --test settings_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME ile Settings → Plugins'i aç; fixture klasörünü yazıp ekle, anahtarı kapat/aç ve Remove'u dene. (Probe bu akışı da kapsar.)
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: geçici HOME'da fixture bundle kurulumundan sonra `packages.json` kayıtlarını ve bundle kaldırmasını incele.
 
 **Dependencies:** Task 2.
 
 **Files likely touched:**
-- `src/store/plugins.rs` (new: plugin service ownership/accessors, settings-backed actions)
-- `src/store/mod.rs` (service field/wiring)
-- `src/ui/settings.rs` (Plugins section, add/toggle/remove UI)
-- `tests/settings_probe.rs` (yeni bölüm ve çıkarılacak eski satır için güncelleme)
+- `tools/warp-installer/src/engine/suite.rs`
+- `tools/warp-installer/src/engine/install.rs`
+- `tools/warp-installer/src/engine/package.rs`
+- `tools/warp-installer/tests/cli.rs`
 
 **Estimated scope:** Medium (4 files)
 
-## Task 5: Show enabled plugins in the rail and render live embedded pages
+## Task 4: Add the Installer package catalog and `packages list`
 
-**Description:** Build the first complete plugin UI path after Settings: an enabled
-local plugin gets a rail item; selecting it starts/attaches the single plugin
-process and opens a generic `PluginPage` that renders the plugin's validated view
-blocks and forwards actions. Add the dynamic section routing, lazy page entities
-and active/visible polling lifecycle.
+**Description:** Add the read model and user-facing catalog: merge installed packages
+from `packages.json` with available app packages from channel manifests, suite bundle
+package indexes, local build payloads, and known local sources. Add the
+`warp-installer packages list` command.
 
 **Acceptance criteria:**
-- [ ] Etkin pluginler rail'de mevcut Pomodoro girdisinden sonra, Tools'tan önce görünür (Task 7 bunu tek katalogla koruyacak); etiket tek satır, üçüncü taraf girdileri standart plugin ikonlu, debug selector/erişilebilir ad sahiptir.
-- [ ] `Section::Plugin` + ayrı `active_plugin` yönlendirmesi çalışır; seçili plugin için `PluginPage` entity'si tembel oluşturulur. Üçüncü taraf plugin ilk seçimde bir kez başlar/`ui` ister; ikinci seçim ikinci süreç başlatmaz.
-- [ ] Sayfa `markdown`, `list`, `status`, `actions` bloklarını Station host bileşenleriyle çizer; action veya `action` taşıyan list satırı tıklaması `invoke` gönderir ve dönen görünümü uygular; işlem sırasında ilgili kontroller busy/disabled olur.
-- [ ] Yükleme, boş görünüm ve hata durumları çizilir; sayfa yalnızca bölüm seçili, pencere etkin ve görünürken saniyede bir `ui` ister, gizlenince poll durur; geri dönüşte tazeler. Hata/retry'ın tam yaşam döngüsü Task 6'dadır.
-- [ ] `tests/plugin_probe.rs` fixture plugin ile ekleme→rail→ilk seçim→sayfa render→action/invoke→poll duruşunu doğrular; mevcut probe'lar ve tasarım token'ları bozulmaz.
+- [ ] `warp-installer packages list` kanonik id, tür, ad, sürüm, kaynak(lar), `installed` / `not installed`, platform ve `requires` gösterir; kurulu paketler ve bilinen kaynaklardan kullanılabilir paketler listelenir.
+- [ ] Kanal kaynağı varsayılan kanaldan veya `--channel` seçiminden okunur; suite paketleri bundle paket indeksinden, local-build paketleri suite payload'larından, local-plugin kaydı paket kaydındaki bilinen kaynaklardan gelir; kaynağı bulunamayan paket "unavailable" olarak kalır.
+- [ ] `--installed`, `--available`, `--kind app|plugin` ve `--channel NAME` filtreleri çalışır; komut salt-okunurdur, dosya/ayar değiştirmez; bilinmeyen seçenekler mevcut CLI hata sözleşmesiyle reddedilir.
+- [ ] CLI testleri temp HOME ve yerel kanal/bundle fixture'ları kullanır; plugin türü kayıtları (varsa) listelenebilir, plugin yayın kaynakları Task 9'da tamamlanır.
 
 **Verification:**
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo test --locked --test pomodoro_probe`
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: fixture HOME'da `warp-installer packages list` ve filtreleri çalıştırılır.
+
+**Dependencies:** Task 2, Task 3.
+
+**Files likely touched:**
+- `tools/warp-installer/src/engine/packages.rs` (new; catalog)
+- `tools/warp-installer/src/engine/cli.rs`
+- `tools/warp-installer/src/engine/mod.rs`
+- `tools/warp-installer/tests/packages.rs` (new)
+
+**Estimated scope:** Medium (4 files)
+
+## Task 5: Implement `packages on/off` for app packages and keep legacy state in sync
+
+**Description:** Add the toggle operations for app packages across channel, suite
+bundle, and local-build sources, including source selection, per-package bundle
+removal, close-prompt safety, `--dry-run`, `--yes`, idempotency, and app install-mode
+rules. Keep existing `install`/`update`/`uninstall` commands and the package registry
+consistent, migrating existing legacy state.
+
+**Acceptance criteria:**
+- [ ] `packages on app:<id>` kaynak seçimini (belirsizlikte hata), artifact doğrulamasını ve kurulumu yapar; zaten kuruluysa no-op döner; `--dry-run` hiçbir şeyi değiştirmez; `--source channel|suite|local-build` ve `--channel` uygun kaynaklarla çalışır.
+- [ ] `packages off app:<id>` kurulu değilse idempotent no-op; kurulu paketin bağımlıları varsa hiçbir şeyi kaldırmadan reddeder; suite bundle'dan tekil paketi kaldırır, diğer paketleri etkilemez; uygulama verisi/ayarları korunur.
+- [ ] `install --bundle`, `install --local`, `update`, `uninstall --app/--all/--bundle` mevcut davranışlarını korur ve paket kaydını günceller; eski `channel-state.json` / `bundle-install.json` verisi ilk çalıştırmada tutarlı biçimde paket kaydına yansıtılır; app kurulum kipi kuralları korunur.
+- [ ] `on/off` aktivasyon durumunu değiştirmez; çalışan ilgili süreçler mevcut kapatma sözleşmesiyle yönetilir; başarısız işlem paketi `installed` göstermez; testler tüm app kaynaklarını ve eski komut regresyonlarını kapsar.
+
+**Verification:**
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: fixture HOME'da kanal, suite bundle ve local-build kaynaklarından `packages list/on/off` ve eski `install`/`uninstall` akışları çalıştırılır.
+
+**Dependencies:** Task 2, Task 3, Task 4.
+
+**Files likely touched:**
+- `tools/warp-installer/src/engine/packages.rs`
+- `tools/warp-installer/src/engine/cli.rs`
+- `tools/warp-installer/src/engine/install.rs`
+- `tools/warp-installer/src/engine/channel.rs`
+- `tools/warp-installer/tests/packages.rs`
+
+**Estimated scope:** Medium (5 files; installer-heavy)
+
+## Checkpoint A: Installer package foundation
+
+- [ ] `warpui-kit-platform` ve `warp-installer` testleri, fmt ve clippy yeşil; kit paket API'si ve CLI çalışır.
+- [ ] App paketleri kanal, suite bundle ve local-build kaynaklarından listelenip açılıp kapatılabiliyor; tekil suite paketi kaldırma diğer paketleri bozmuyor.
+- [ ] Eski Installer komutları, `apps.json` ve durum dosyalarıyla uyum korunmuş; geçiş testleri geçiyor; `on/off` aktivasyonu değiştirmiyor.
+- [ ] İnsan incelemesi: paket kaydı/CLI sözleşmesi ve göç davranışı onaylanmadan plugin yaşam döngüsüne geçilmez.
+
+## Phase 2 — Plugin packages and full lifecycle
+
+## Task 6: Extend `plugin.json` for `requires` and app-backed packages
+
+**Description:** Extend the approved manifest contract with optional package
+requirements and allow an app-backed plugin to omit its own executable when it
+declares requirements. Standalone plugins keep the existing executable rules.
+
+**Acceptance criteria:**
+- [ ] `plugin.json` `requires` alanı kanonik `app:`/`plugin:` kimliklerinden oluşan dizi; boş/geçersiz/tekrarlı/kendine bağımlı girdiler reddedilir; `executable` yoksa `requires` boş olamaz; ikisi birlikte olabilir.
+- [ ] `executable` varken mevcut V1 doğrulaması (geçerli platform girdisi, paket içi göreli yol, dosya mevcut, Unix'te çalıştırılabilir) aynen uygulanır; app-backed manifest örneği (`plugin:pomodoro` → `app:warp-pomodoro`) geçerli kabul edilir.
+- [ ] Mevcut manifest/görünüm testleri yeni kurallara göre güncellenir; bilinmeyen alanlar ve diğer V1 kuralları korunur; core crate gpui'siz kalır.
+
+**Verification:**
+- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
+- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
+- [ ] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
+- [ ] Manual check: app-backed ve self-contained iki örnek manifestin kabul/ret mesajlarını gözden geçir.
+
+**Dependencies:** Task 1.
+
+**Files likely touched:**
+- `crates/warp-station-core/src/plugin/manifest.rs`
+- `crates/warp-station-core/src/plugin/mod.rs`
+- `crates/warp-station-core/tests/plugin_contract.rs`
+
+**Estimated scope:** Medium (3 files)
+
+## Task 7: Add plugin package sources, build and packaging to the Installer
+
+**Description:** Make plugin packages first-class build inputs: declare plugin package
+sources in suite package configuration (including the first-party `plugin:pomodoro`
+entry with `app:warp-pomodoro` requirement), validate/package them for platforms, and
+support manifest-only app-backed plugin artifacts.
+
+**Acceptance criteria:**
+- [ ] Suite paket yapılandırması plugin paketi girdilerini kabul eder (kaynak/pin ve `requires`); ilk birinci taraf girdi `plugin:pomodoro` → `app:warp-pomodoro` olur; app-backed manifest-only paketler üretilebilir.
+- [ ] Plugin paketi doğrulaması `requires`/executable kurallarını uygular; geçersiz paket build'de net hatayla reddedilir; paketleme platform arşivi, sürüm ve fingerprint/değişen-only davranışıyla uygulamalarla aynı hattı kullanır.
+- [ ] Build çıktısı plugin paketinin kimliği, sürümü, platformu, bağımlılıkları ve artifact bilgisini içerir; testler geçerli/geçersiz plugin kaynaklarını ve bağımlılık reddini kapsar.
+
+**Verification:**
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: fixture suite'te `plugin:pomodoro` için build/package çıktısını incele.
+
+**Dependencies:** Task 2, Task 5, Task 6.
+
+**Files likely touched:**
+- `tools/warp-installer/src/engine/plugins.rs` (new)
+- `tools/warp-installer/src/engine/config.rs` (plugin paket girdileri)
+- `tools/warp-installer/src/engine/build.rs`
+- `suite.toml`
+- `tools/warp-installer/tests/plugins.rs` (new)
+
+**Estimated scope:** Medium (5 files)
+
+## Task 8: Publish plugin packages through channels and suite releases
+
+**Description:** Extend channel publication and suite assembly so plugin packages are
+first-class published artifacts: channel manifest gains an optional `plugins` section
+with digests/tags/retention, and combined suite bundles carry plugin packages in their
+package index for installation.
+
+**Acceptance criteria:**
+- [ ] Kanal manifesti `schema_version: 1` kalır ve opsiyonel `plugins` bölümüyle plugin paketlerini taşır; publish digest/boyut/retention kurallarını uygular, artifact alanı app'lerle çakışmaz; eski istemciler `plugins` alanını yok sayar.
+- [ ] `channel publish` suite'te tanımlı plugin paketlerini yayınlar; yerel git fixture'larıyla plugin manifest girişi, tag ve eski uygulama yayınlarının regresyonu test edilir.
+- [ ] `suite assemble` plugin paketlerini ve paket indeksindeki plugin girdilerini bundle'a ekler; `install --bundle` bu paketleri kaydedebilir; plugin'siz eski bundle davranışı korunur.
+
+**Verification:**
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: fixture kanal manifestinde `plugins` bölümünü ve assembled suite bundle'ının paket indeksini incele.
+
+**Dependencies:** Task 3, Task 7.
+
+**Files likely touched:**
+- `tools/warp-installer/src/engine/channel.rs`
+- `tools/warp-installer/src/engine/suite.rs`
+- `tools/warp-installer/src/engine/build.rs`
+- `tools/warp-installer/src/engine/cli.rs`
+- `tools/warp-installer/tests/plugins.rs`
+
+**Estimated scope:** Medium (5 files)
+
+## Task 9: Install and toggle plugin packages with dependencies and local sources
+
+**Description:** Complete plugin delivery in the package layer: catalog plugin entries
+from channel/suite/local-plugin sources, install/uninstall plugin packages with app
+dependencies, install into Station's plugin directory, keep local-plugin source records
+for reinstall, and make channel `update` cover plugin packages.
+
+**Acceptance criteria:**
+- [ ] `packages list` plugin paketlerini kanal, suite bundle ve kayıtlı `local-plugin` kaynaklarından gösterir; `packages on plugin:<id>` paketi Station'ın plugin klasörüne (`~/.warp/station/plugins/<id>/`) kurar, eksik `requires` app paketlerini otomatik kurar.
+- [ ] `plugin:pomodoro` gibi bağımlı bir paket `app:warp-pomodoro` kurulmadan kurulmaz; `packages off` bağımlı bir paket varken hedef bağımlılığı reddeder; bağımlıyı kapatmak bağımlılığı kaldırmaz; plugin verisi ve yerel kaynak kaydı korunur.
+- [ ] Kayıtlı `local-plugin` kaynağından `off` sonrası `on` yeniden kurulum yapar; kaynak klasör yoksa açık hata verir; `packages off` kurulu plugin kopyasını kaldırır, uygulama kaydı/`packages.json` tutarlı kalır.
+- [ ] Kanal `update` plugin paketlerini de günceller ve app seçicileri mevcut anlamda kalır; app komutları regresyona uğramaz; testler plugin kaynaklarını, bağımlılık sırasını, reddi ve yerel yeniden kurulumu kapsar.
+
+**Verification:**
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite kökünden)
+- [ ] Manual check: fixture kanal/bundle'dan `packages on plugin:pomodoro` ve `off` çalıştırılır; `packages.json` ile plugin klasörü incelenir.
+
+**Dependencies:** Task 4, Task 5, Task 6, Task 7, Task 8.
+
+**Files likely touched:**
+- `tools/warp-installer/src/engine/packages.rs`
+- `tools/warp-installer/src/engine/install.rs`
+- `tools/warp-installer/src/engine/channel.rs`
+- `tools/warp-installer/src/engine/cli.rs`
+- `tools/warp-installer/tests/packages.rs`
+
+**Estimated scope:** Medium (5 files; installer-heavy)
+
+## Checkpoint B: Plugin package lifecycle
+
+- [ ] Plugin paketleri suite kaynağı olarak build/package, channel publish, suite release, `update` ve `packages on/off` hattından geçiyor.
+- [ ] `plugin:pomodoro` → `app:warp-pomodoro` bağımlılığı kuruluyor; bağımlıyı kaldırma reddi, yerel plugin yeniden kurulumu ve veri koruma testleri geçiyor.
+- [ ] Eski app komutları/yayınları ve eski bundle davranışı regresyonsuz; kit + Installer test/fmt/clippy yeşil.
+- [ ] İnsan incelemesi: plugin paket sözleşmesi ve publish/install davranışı onaylanmadan Station aktivasyonuna geçilmez.
+
+## Phase 3 — Station activation and runtime core
+
+## Task 10: Run plugin processes with single-instance NDJSON sessions
+
+**Description:** Implement the headless process layer for installed plugin packages:
+lazy spawn, `ui`/`invoke`/`open_window` over NDJSON stdio, serialized requests,
+timeouts and typed errors, stderr logging, clean stop and single-instance rules. This
+carries forward V1's paused process task; installation is now owned by the package
+layer.
+
+**Acceptance criteria:**
+- [ ] Süreç yalnızca ilk `ui`/`invoke`/`open_window` isteğinde başlar; aynı plugin id'si için eşzamanlı ilk istekler tek spawn üretir, ardışık istekler aynı süreci kullanır; kayıt yükleme/aktivasyon kendiliğinden süreç başlatmaz.
+- [ ] Başlatma çalışma dizini paket klasörü, `WARP_STATION_PLUGIN_ID`/`_DIR`/`_DATA_DIR` ortamı ve Windows konsol gizlemeyle yapılır; veri klasörü başlatmadan önce oluşturulur.
+- [ ] NDJSON istek/yanıtları id eşleşmesi, tek uçuşta istek ve sınırlı süre uygular; bozuk JSON, yanlış id, hata yanıtı, süreç çıkışı ve zaman aşımı tipik `PluginError`'a dönüşür; panik yoktur.
+- [ ] Durdurma stdin'i kapatır, kısa beklemeden sonra gerekirse terminate/reap eder; otomatik yeniden başlatma döngüsü yoktur, geride yetim süreç kalmaz; test-özel fixture süreci ile test edilir.
+
+**Verification:**
+- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
+- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml --test plugin_process`
+- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
+- [ ] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
+- [ ] Manual check: fixture testinin bıraktığı PID/süreç kaydını incele; test sonrası çocuk süreç kalmadığını doğrula.
+
+**Dependencies:** Task 1.
+
+**Files likely touched:**
+- `crates/warp-station-core/src/plugin/process.rs` (new)
+- `crates/warp-station-core/src/plugin/mod.rs`
+- `crates/warp-station-core/tests/plugin_process.rs` (new)
+
+**Estimated scope:** Medium (3 files; high-risk core)
+
+## Task 11: Read Installer package state and drive plugin activation in Station
+
+**Description:** Connect Station's Store and plugin runtime to the shared package
+registry: derive installed plugin packages, keep activation in Station's
+`plugins.enabled` map, validate required packages, refresh when Installer changes
+packages, and expose activation state for the UI. No new Packages section.
+
+**Acceptance criteria:**
+- [ ] Station `~/.warp/packages.json` kaydını paylaşılan kit API'siyle okur; kurulu plugin paketleri (`kind=plugin`, `installed`) plugin listesinin kaynağıdır; Station ayarlarında ayrı bir `plugins.installed` listesi tutulmaz.
+- [ ] Aktivasyon `plugins.enabled` haritasında kalır; yalnızca kurulu ve tüm `requires` paketleri kurulu plugin etkinleştirilebilir; eksik bağımlılık/okunamayan kayıt açık hata verir, Installer aktivasyonu değiştirmez.
+- [ ] Station paket kaydını başlangıçta, odak/Ayarlar açılışında ve çalışırken kısa periyodik kontrolde yeniler; Installer `on/off` sonrası durum yeniden başlatma olmadan görünür ve kaldırılan aktif paketin runtime'ı temizlenir.
+- [ ] Kurulu olmayan veya bozuk kayıtlı paketler için dayanıklı hata durumu vardır; aktivasyon tercihleri kaldırma sonrası silinmez, paket yokken etkisiz kalır; testler fixture paket kaydıyla bu geçişleri kapsar.
+
+**Verification:**
+- [ ] `cargo test --locked --test plugin_probe` (yeni/güncellenen paket durumu senaryoları)
+- [ ] `cargo test --locked`
 - [ ] `cargo build --locked`
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'da fixture plugin'i ekle, rail'den aç ve probe dışındaki render'ı gözle kontrol et (mümkünse).
+- [ ] Manual check: scratch HOME'daki fixture `packages.json` ile kurulu/pasif/eksik bağımlılık durumlarını gözden geçir.
 
-**Dependencies:** Task 3, Task 4.
+**Dependencies:** Task 2, Task 4, Task 9, Task 10.
 
 **Files likely touched:**
-- `src/ui/plugins.rs` (new: rail item helper, `PluginPage`, block renderer)
-- `src/ui/window.rs` (rail composition, `Section::Plugin`/`active_plugin`, page polling hookup)
-- `src/ui/mod.rs` (`pub mod plugins;`)
-- `src/store/plugins.rs` (page/service accessors gerekirse)
-- `tests/plugin_probe.rs` (new)
+- `crates/warp-station-core/src/plugin/packages.rs` (new)
+- `src/store/plugins.rs` (new)
+- `src/store/mod.rs`
+- `tests/plugin_probe.rs` (new/güncelleme)
 
-**Estimated scope:** Medium (5 files; UI-heavy)
+**Estimated scope:** Medium (4 files)
 
-## Task 6: Open plugin windows and keep lifecycle and errors recoverable
+## Task 12: Put activation and Add plugin into Settings
 
-**Description:** Complete the live plugin lifecycle: the optional own-window
-action, error/retry behavior after failure/timeout/crash, and the disable/remove
-transitions while a plugin page is active. This task proves that the plugin
-experience is not a happy-path demo.
+**Description:** Update the existing Settings sections to the new authority model:
+Plugins lists installed plugin packages with activation switches and retains **Add
+plugin** (now installing through the shared package layer and activating); Suite apps
+activation rows are gated to installed app packages; Remove leaves Station.
 
 **Acceptance criteria:**
-- [ ] Manifestte `window: true` ise sayfa başlığında erişilebilir "Open window" eylemi vardır ve `open_window` isteği gönderir; değilse eylem görünmez. Çağrı hatası sayfada görünür, ikinci süreç açılmaz.
-- [ ] Plugin devre dışı bırakılınca veya kaldırılınca yönetilen süreç durur (Task 3), rail girişi kalkar, aktif sayfa Repos'a düşer, poll/istekler kesilir ve eski plugin sayfası tekrar kullanılmaz. Yeniden etkinleştirme rail'i geri getirir ama plugin seçilene kadar süreç başlatmaz; `Remove` kaynak/veriyi korur.
-- [ ] Çöken, zaman aşımına uğrayan veya bozuk görünüm döndüren plugin sayfada açık hata + Retry gösterir; Retry tek bir süreç başlatır/yeniden kullanır ve otomatik yeniden başlatma döngüsü yoktur. UI thread'i bloklanmaz.
-- [ ] `tests/plugin_probe.rs` senaryoları open window, hata/retry, disable/remove/fallback, re-enable ve tek-instance kurallarını kapsar; mevcut probe'lar yeşil kalır.
+- [ ] Ayarlar → Plugins bölümü yalnızca kurulu plugin paketlerini listeler; ad/sürüm, gerekli paketler ve etkinleştirme anahtarı vardır; kurulu olmayan/bağımlılığı eksik plugin etkinleştirilemez ve neden gösterilir.
+- [ ] **Add plugin** korunur: klasör seçimi/doğrulama sonrası paket katmanı üzerinden `local-plugin` kurulumu yapar ve plugin'i etkinleştirir; girdi Installer'ın görebileceği paket kaydında görünür; başarısızlıkta kısmi kayıt olmaz.
+- [ ] Plugins bölümünde **Remove** eylemi yoktur (kaldırma `warp-installer packages off plugin:<id>`); Suite apps satırları yalnızca ilgili app paketi kuruluysa görünür ve mevcut aktivasyon ayarlarını korur; paket kaydı değişimleri yansır.
+- [ ] Plugin varyantı `SettingsPage`'in toplu `save` yoluyla ezilmez; Settings filtre/erişilebilirlik/tema kuralları korunur; `tests/settings_probe.rs` güncellenir.
 
 **Verification:**
+- [ ] `cargo test --locked --test settings_probe`
 - [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo test --locked --test pomodoro_probe`
 - [ ] `cargo build --locked`
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: fixture plugin ile open_window çağrısının loglandığını, disable/remove sonrası rail/sayfa durumunu gözle.
+- [ ] Manual check: scratch HOME'da Plugins satırları, Add plugin ve Suite apps görünürlüğünü incele.
 
-**Dependencies:** Task 5.
+**Dependencies:** Task 9, Task 11.
 
 **Files likely touched:**
-- `src/ui/plugins.rs` (open window, error/retry, busy state)
-- `src/ui/window.rs` (fallback/active page cleanup, rail refresh)
-- `src/store/plugins.rs` (lifecycle/notification bağlantısı gerekirse)
+- `src/ui/settings.rs`
+- `src/store/plugins.rs`
+- `tests/settings_probe.rs`
 - `tests/plugin_probe.rs`
 
 **Estimated scope:** Medium (4 files)
 
-## Checkpoint B: Local plugin end-to-end
+## Checkpoint C: Activation core
 
-- [ ] Yerel plugin akışı uçtan uca çalışır: Ayarlar'dan ekle → rail girişi → canlı sayfa → action/invoke → open window → disable/remove → Repos fallback; yeniden etkinleştirme süreç başlatmaz.
-- [ ] `settings_probe`, `plugin_probe` ve mevcut `pomodoro_probe` geçer; uygulama derlenir; ilgili clippy/fmt temizdir.
-- [ ] Tek instance kuralı ve yetim süreç olmaması probe/manual loglarla doğrulanmıştır; güvenlik uyarısı/ek onay yoktur.
-- [ ] Tasarım kapıları (`theme_probe`, `family_shapes_probe`, `palette_probe`) yeni plugin yüzeylerinde temiz geçer.
-- [ ] İnsan incelemesi: plugin UX'i ve yaşam döngüsü onaylanmadan Pomodoro göçüne geçilmez.
+- [ ] Station paket kaydını okuyor; kurulu plugin/uygulama görünürlüğü, aktivasyon haritası, bağımlılık kapısı ve çalışırken yenileme testleri geçiyor.
+- [ ] Add plugin paket katmanı üzerinden kuruyor ve etkinleştiriyor; Remove Installer'a taşınmış; Installer `on` aktivasyonu değiştirmiyor.
+- [ ] `plugin_probe`, `settings_probe` ve mevcut suite'ler yeşil; app aktivasyon satırları yalnızca kurulu paketlerde görünüyor.
+- [ ] İnsan incelemesi: aktivasyon sahipliği ve Settings davranışı onaylanmadan rail/sayfa işlerine geçilmez.
 
-## Phase 3 — Pomodoro migration and documentation
+## Phase 4 — Plugin UI and Pomodoro
 
-## Task 7: Register Pomodoro as a built-in plugin and route it through the plugin rail
+## Task 13: Show active plugins in the rail and render live embedded pages
 
-**Description:** Register `pomodoro` as a first-party plugin in the shared service
-with its metadata, default-enabled behavior and legacy `pomodoro.enable_pomodoro`
-fallback. Replace the hard-coded rail item and `pomodoro_enabled` routing with the
-catalog-driven plugin rail, while rendering the existing rich `PomodoroPage` as its
-custom page. This task keeps the old Settings row alive as a transitional source
-of the legacy preference.
+**Description:** Build the user-facing plugin surface on top of activation and package
+state: activated installed plugins get a rail entry; selecting one starts/attaches its
+single process and renders the declarative page with Markdown, lists, status and
+actions, refreshed only while visible.
 
 **Acceptance criteria:**
-- [ ] Birinci taraf katalog kaydı: id `pomodoro`, ad/ikon (timer) mevcut değerlerle, varsayılan etkin; `plugins.enabled` içinde kayıt yoksa eski `pomodoro.enable_pomodoro` (yoksa `true`) etkinliği belirler.
-- [ ] Sabit rail girdisi ve eski `pomodoro_enabled` yönlendirmesi kaldırılır; rail sırası Summary → Pomodoro → kurulu pluginler → Tools olur ve tek Pomodoro girişi vardır. Mevcut `rail-pomodoro` / `pomodoro-page` selector'ları ve `WARP_STATION_PAGE=pomodoro` davranışı korunur.
-- [ ] Pomodoro seçilince `warp-pomodoro` başlatılmaz; zengin sayfa, polling, door komutları, "Open Pomodoro" ve kapalı/eksik uygulama mesajları aynen çalışır. Eski ayarla kapalıysa rail girişi yoktur ve Repos'a düşülür; kapatmak çalışan uygulamayı öldürmez.
-- [ ] `tests/pomodoro_probe.rs` plugin rail düzenine göre güncellenir ve geçer; plugin probe regresyonu geçer; bu görevde eski Settings satırı hâlâ eski ayarı yazmaya devam eder.
+- [ ] Yalnızca kurulu **ve** Station'da etkin pluginler rail'de görünür; sıra Summary → Pomodoro (etkinse) → etkin pluginler → Tools'dur; etiket tek satır, standart plugin ikonu ve erişilebilir ad/debug selector vardır.
+- [ ] `Section::Plugin` + ayrı `active_plugin` yönlendirmesi çalışır; seçili plugin için `PluginPage` tembel oluşturulur; üçüncü taraf plugin ilk seçimde bir kez başlar ve `ui` ister; ikinci seçim ikinci süreç başlatmaz.
+- [ ] Sayfa `markdown`, `list`, `status`, `actions` bloklarını Station host bileşenleriyle çizer; action veya `action` taşıyan list satırı `invoke` gönderir ve dönen görünümü uygular; işlem sırasında ilgili kontroller busy/disabled olur.
+- [ ] Yükleme, boş görünüm ve hata durumları çizilir; sayfa yalnızca bölüm seçili, pencere etkin ve görünürken saniyede bir `ui` ister, gizlenince durur; `tests/plugin_probe.rs` bunu fixture plugin ile doğrular.
+
+**Verification:**
+- [ ] `cargo test --locked --test plugin_probe`
+- [ ] `cargo test --locked --test pomodoro_probe`
+- [ ] `cargo build --locked`
+- [ ] `cargo fmt --all --check`
+- [ ] `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] Manual check: scratch HOME'da etkin bir fixture plugin'in rail/sayfa davranışını gözle.
+
+**Dependencies:** Task 10, Task 11, Task 12.
+
+**Files likely touched:**
+- `src/ui/plugins.rs` (new; rail helper + `PluginPage` + renderer)
+- `src/ui/window.rs` (rail, `Section::Plugin`, polling hookup)
+- `src/ui/mod.rs`
+- `src/store/plugins.rs`
+- `tests/plugin_probe.rs`
+
+**Estimated scope:** Medium (5 files; UI-heavy)
+
+## Task 14: Open plugin windows and keep errors and removal lifecycle recoverable
+
+**Description:** Complete the plugin UI lifecycle: optional own-window action,
+error/retry after failure/timeout/crash, and package removal/activation changes while
+a plugin page is open or processes are running.
+
+**Acceptance criteria:**
+- [ ] Manifest `window: true` ise sayfa başlığında erişilebilir "Open window" eylemi vardır ve `open_window` ister; değilse görünmez; hata sayfada görünür, ikinci süreç açılmaz.
+- [ ] Etkinleştirme kapatılınca yönetilen süreç durur, rail/sayfa kalkar; yeniden etkinleştirme rail'i geri getirir, ilk seçime kadar süreç başlatmaz; Installer’ın `off` işlemi süreci temizler, etkinleştirme tercihi korunur.
+- [ ] Çöken, zaman aşımına uğrayan veya bozuk görünüm döndüren plugin sayfada açık hata + Retry gösterir; Retry tek süreç başlatır/yeniden kullanır, otomatik yeniden başlatma döngüsü yoktur; UI thread bloklanmaz.
+- [ ] `tests/plugin_probe.rs` open window, hata/retry, deactivate/reactivate, Installer-remove ve tek-instance senaryolarını kapsar; mevcut probe'lar yeşil kalır.
+
+**Verification:**
+- [ ] `cargo test --locked --test plugin_probe`
+- [ ] `cargo test --locked --test pomodoro_probe`
+- [ ] `cargo build --locked`
+- [ ] `cargo fmt --all --check`
+- [ ] `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] Manual check: fixture plugin ile open_window çağrısını, hata/retry'ı ve Installer-remove sonrası temizliği gözle.
+
+**Dependencies:** Task 13.
+
+**Files likely touched:**
+- `src/ui/plugins.rs`
+- `src/ui/window.rs`
+- `src/store/plugins.rs`
+- `tests/plugin_probe.rs`
+
+**Estimated scope:** Medium (4 files)
+
+## Task 15: Activate first-party Pomodoro as a plugin package with dependency and legacy migration
+
+**Description:** Finish the Pomodoro migration under the new authority model:
+`plugin:pomodoro` (installed via Installer with its `app:warp-pomodoro` dependency)
+gets its activation switch in Plugins, keeps the rich page/passive behavior, and the
+old Suite apps toggle is removed with the legacy preference migrated.
+
+**Acceptance criteria:**
+- [ ] `plugin:pomodoro` yalnızca kurulu olduğunda Plugins'te görünür; Plugins anahtarı `plugins.enabled.pomodoro` yazar, rail/sayfa/poll'u yönetir; `app:warp-pomodoro` kurulu değilse etkinleştirme açık hatayla engellenir.
+- [ ] Pomodoro'nun zengin sayfası, pasif seçim davranışı, Start/Pause/Skip/Reset, "Open Pomodoro", kendi penceresi, veri yolu ve pasif plugin süreci V1'deki gibi kalır; rail'de tek giriş vardır.
+- [ ] Suite apps'tan "Enable Pomodoro" satırı kaldırılır; bölüm açıklaması Notes/SnapIt'i anar; eski `pomodoro.enable_pomodoro` tercihi yeni aktivasyon haritasına taşınır; bu tercih yoksa V1'deki varsayılan açık davranışı korunur (Pomodoro dışındaki yeni plugin paketleri kayıt yoksa pasiftir).
+- [ ] Installer paket kaldırması/yeniden kurulumu ve Station aktivasyonu arasında tutarlılık; `tests/pomodoro_probe.rs` ve `tests/settings_probe.rs` güncellenmiş haliyle geçer; eski ayar testleri kaldırılmış/eski satır yok.
 
 **Verification:**
 - [ ] `cargo test --locked --test pomodoro_probe`
+- [ ] `cargo test --locked --test settings_probe`
 - [ ] `cargo test --locked --test plugin_probe`
 - [ ] `cargo build --locked`
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'da Pomodoro etkin/default ve eski ayarla kapalı senaryolarında rail/sayfa davranışını gözle.
+- [ ] Manual check: scratch HOME'da Pomodoro paketi kurulu/kapalı/etkin durumlarını ve eski ayar geçişini gözle.
 
-**Dependencies:** Task 4, Task 5, Task 6.
+**Dependencies:** Task 8, Task 11, Task 12, Task 13, Task 14.
 
 **Files likely touched:**
-- `src/store/plugins.rs` (built-in Pomodoro kaydı ve legacy fallback)
-- `src/ui/window.rs` (katalog rail'i, Pomodoro custom page yönlendirmesi)
-- `src/ui/plugins.rs` (özel sayfa kancası gerekirse)
+- `src/store/plugins.rs`
+- `src/ui/window.rs`
+- `src/ui/settings.rs`
 - `tests/pomodoro_probe.rs`
-
-**Estimated scope:** Medium (4 files)
-
-## Task 8: Move Pomodoro management into Plugins and remove the Suite apps toggle
-
-**Description:** Finish the Pomodoro migration in Settings: remove the old
-"Enable Pomodoro" row from Suite apps, update that section's copy, and let the
-Plugins section's built-in Pomodoro switch be the single visible control. Toggling
-writes `plugins.enabled.pomodoro` through the plugin service and hides/shows the
-rail without killing a running timer app.
-
-**Acceptance criteria:**
-- [ ] Suite apps'tan "Enable Pomodoro" satırı kaldırılır; açıklama yalnızca Notes ve SnapIt'i anar; Notes ve SnapIt satırları değişmeden kalır.
-- [ ] Plugins bölümünde Pomodoro birinci taraf katalog satırı olarak anahtarıyla görünür; anahtar anında `plugins.enabled.pomodoro` yazar; rail girişi, poll/fallback ve Repos davranışı Task 7'deki plugin rail'iyle tutarlıdır.
-- [ ] Eski `pomodoro.enable_pomodoro=false` tercihi olan kullanıcıda satır kapalı gelir; yeni haritada açık değer yazılınca yeni durum kazanır, eski alan dokunulmadan kalır; varsayılan yeni kullanıcıda etkindir.
-- [ ] `tests/settings_probe.rs` yeni Plugins bölümü ve kaldırılan eski satır için güncellenir; `tests/pomodoro_probe.rs` toggle/fallback/pasif davranışı kapsar; SnapIt davranışı değişmez.
-
-**Verification:**
-- [ ] `cargo test --locked --test pomodoro_probe --test settings_probe`
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: Settings → Suite apps ve Settings → Plugins ekranlarında Pomodoro'nun yalnızca yeni yerde yönetildiğini doğrula.
-
-**Dependencies:** Task 4, Task 7.
-
-**Files likely touched:**
-- `src/ui/settings.rs` (eski satırın kaldırılması, Suite apps metni, Plugins toggle'ı)
 - `tests/settings_probe.rs`
-- `tests/pomodoro_probe.rs`
-- `src/store/plugins.rs` (fallback/etkinlik yazımı gerekirse)
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (5 files)
 
-## Task 9: Document plugin authoring and complete the V1 verification
+## Checkpoint D: Station experience
 
-**Description:** Write the plugin author reference and update the user-facing and
-shared settings documentation, then run the full quality bar and the end-to-end
-manual smoke to close V1.
+- [ ] Kurulu + etkin pluginler rail'de görünüyor; canlı sayfa, eylemler, kendi penceresi, hata/retry ve deactivate/remove yaşam döngüsü fixture plugin ile çalışıyor.
+- [ ] İlk seçimde tek süreç, gizliyken poll durması, Installer değişikliklerinin çalışırken yansıması ve veri/aktivasyon tercihlerinin korunması doğrulanmış.
+- [ ] Pomodoro birinci taraf plugin paketi bağımlılığı, etkinleştirme, zengin sayfa ve eski ayar geçişiyle çalışıyor; Suite apps'tan eski satır kalkmış; `pomodoro_probe`/`plugin_probe`/`settings_probe` yeşil.
+- [ ] İnsan incelemesi: Station deneyimi ve V1 ile uzlaşma onaylanmadan doküman/nihai doğrulamaya geçilmez.
+
+## Phase 5 — Documentation and final verification
+
+## Task 16: Document Installer package commands, plugin delivery and shared package state
+
+**Description:** Update Warp Suite's user and agent documentation for the new package
+surface: `packages list/on/off`, sources, dependency and install-mode rules, the
+shared `~/.warp/packages.json` contract, plugin package format/publish/suite release,
+and the legacy-bundle behavior.
 
 **Acceptance criteria:**
-- [ ] `docs/plugins.md`: paket klasörü, `plugin.json` alanları/doğrulama, platform executable ve güvenli yollar, çalışma dizini/ortam değişkenleri/veri klasörü, NDJSON protokolü ve üç metot, dört UI bloğu + ton/eylem kuralları, yaşam döngüsü/pencere ve güven sınırı örneklerle anlatılır.
-- [ ] `README.md` plugin desteğini ve plugin ekleme yolunu özetler; mevcut Pomodoro/SnapIt anlatımıyla çelişmez. `warp-suite/docs/agents/settings-schema.md` yeni `plugins` bölümünü, sıralamayı, etkinlik kurallarını ve Pomodoro geri dönüşünü kaydeder.
-- [ ] Doküman örnekleri fixture/protokol testleriyle tutarlıdır; `plugin.json` örneği gerçek doğrulayıcıdan geçer ve blok örnekleri V1 şemasına uyar.
-- [ ] Nihai doğrulama komutları yeşil geçer; test sayısı azalmaz, yeni `#[allow]`/stub/atlanan test yoktur.
+- [ ] `tools/warp-installer/README.md` yeni `packages` komutlarını, bayrakları, kaynak seçimini, `on/off` anlamını, bağımlılık/`off` reddini ve close-prompt/`--yes` davranışını örneklerle anlatır.
+- [ ] `docs/agents/delivery.md` güncel niyet→komut tablosunu, paket kaydı/senkron kurallarını, uygulama kipi sınırlarını ve legacy bundle davranışını içerir; eski "tek kurulum kipi" anlatısı yeni modelle çelişmez.
+- [ ] `docs/agents/settings-schema.md` `~/.warp/packages.json` sahibi/şekli, kanal manifesti `plugins` alanı, suite paket indeksi ve `local-plugin` kaynak kaydını belgeler; `README.md` (warp-suite) paket/plugin yaşam döngüsü özetini günceller.
+- [ ] Doküman örnekleri `warp-installer --help` ve gerçek komut/çıktı davranışıyla tutarlıdır; yeni bir GUI/Station Packages ekranı varmış gibi anlatım yapılmaz.
 
 **Verification:**
-- [ ] `cargo fmt --all --check` ve `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings` ve `cargo clippy --locked --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] `cargo test --locked` ve `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml`
-- [ ] `cargo test --locked --test theme_probe --test family_shapes_probe --test palette_probe -- --test-threads=1`
-- [ ] `cargo build --locked` ve `python3 scripts/version.py check`
-- [ ] Manual check: scratch HOME'da yerel fixture plugin ekle/çalıştır/pencere/kapat/kaldır; Pomodoro'nun default ve eski-kapalı tercih durumlarını; SnapIt/Notes yüzeylerinin değişmediğini doğrula.
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo test -p warpui-kit-platform`
+- [ ] `python3 scripts/meta/version.py check`
+- [ ] Manual check: dokümanlardaki komutları fixture HOME'da çalıştırıp çıktı/`--help` ile karşılaştır.
 
-**Dependencies:** Task 1–8.
+**Dependencies:** Task 9, Task 15.
 
 **Files likely touched:**
-- `docs/plugins.md` (new)
-- `README.md`
-- `../warp-suite/docs/agents/settings-schema.md`
+- `tools/warp-installer/README.md`
+- `docs/agents/delivery.md`
+- `docs/agents/settings-schema.md`
+- `README.md` (warp-suite)
 
-**Estimated scope:** Medium (3 files)
+**Estimated scope:** Medium (4 files; docs)
 
-## Checkpoint C: Complete V1
+## Task 17: Document Station activation and run the full cross-repo verification
 
-- [ ] SPEC.md'deki tüm Success Criteria sağlanmıştır; Pomodoro plugin göçü ve eski tercih uyumu doğrulanmıştır; SnapIt/Notes regresyonsuzdur.
-- [ ] Format, clippy, app ve core testleri, design-token kapıları, build ve version komutlarının tamamı yeşildir; test sayısı düşmemiştir; yeni bastırma/stub/atlanan test yoktur (gerekçesiz).
-- [ ] Local plugin uçtan uca akışı ve Pomodoro senaryoları scratch HOME'da manuel olarak da doğrulanmıştır.
-- [ ] Dokümantasyon (README, `docs/plugins.md`, ayar şeması) uygulamayla tutarlıdır.
+**Description:** Update Station's user and plugin-author documentation for Installer
+installation plus Station activation, then run the complete quality gates in both
+repos and the end-to-end scratch-HOME smoke.
+
+**Acceptance criteria:**
+- [ ] Station `README.md` kullanıcıya kurulumun Warp Installer'dan, aktivasyonun Suite apps/Plugins bölümlerinden yapıldığını anlatır; `docs/plugins.md` plugin paketi `requires`/app-backed kuralları, local-plugin davranışı, `~/.warp/packages.json` sınırı ve kurulum/aktivasyon ayrımını güncel anlatır.
+- [ ] Dokümanlar V1 spec'inden bu delta ile değişen akışları (kurulum sahibi, Remove, paket bağımlılığı, Pomodoro) doğru yansıtır; V1'de kalan yanlış ifadeler düzeltilir.
+- [ ] İki repoda format, clippy, test ve build kapıları yeşil; kit/engine sürüm satırları suite sürecine göre tutarlı; test sayısı azalmaz, yeni bastırma/stub/atlanan test yoktur.
+- [ ] Uçtan uca smoke: scratch HOME'da fixture kanal/bundle'dan app + plugin kur, Station'da aktive et, Installer `off` ile kaldır; Pomodoro paketi/bağımlılığı ve eski ayar geçişi; eski Installer komutları; kullanıcı verisi/aktivasyon tercihi korunur.
+
+**Verification:**
+- [ ] `cargo test -p warp-installer`
+- [ ] `cargo test -p warpui-kit-platform`
+- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [ ] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
+- [ ] `cargo fmt --all --check` (warp-suite)
+- [ ] `cargo build --locked` ve `cargo test --locked` (warp-station)
+- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml`
+- [ ] `cargo test --locked --test plugin_probe --test pomodoro_probe --test settings_probe`
+- [ ] `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] `cargo test --locked --test theme_probe --test family_shapes_probe --test palette_probe -- --test-threads=1`
+- [ ] `python3 scripts/version.py check` ve `python3 scripts/meta/version.py check`
+- [ ] Manual check: scratch HOME'da uçtan uca app+plugin kurulum/aktivasyon/kaldırma ve Pomodoro/legacy smoke.
+
+**Dependencies:** Task 15, Task 16.
+
+**Files likely touched:**
+- `README.md` (warp-station)
+- `docs/plugins.md` (warp-station; yeni/güncelleme)
+
+**Estimated scope:** Small (2 files; final verification)
+
+## Checkpoint E: Complete
+
+- [ ] `SPEC-installer-packages.md` başarı kriterlerinin tamamı sağlanmış; V1 spec'inin delta ile değişmeyen tüm davranışları korunmuş.
+- [ ] Her iki repoda test/fmt/clippy/build kapıları yeşil; sürüm satırları tutarlı; test sayısı düşmemiş; yeni bastırma/stub/atlanan test yok.
+- [ ] Uçtan uca scratch-HOME smoke'u ve manuel kontroller tamamlanmış; dokümantasyon uygulamayla tutarlı.
 - [ ] İnsan nihai incelemesi ve planın kapatılması.

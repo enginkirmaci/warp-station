@@ -1,163 +1,242 @@
-# Implementation Plan: Station Plugin Desteği — V1
+# Implementation Plan: Installer-Managed Packages (Apps + Plugins)
 
-Source spec: [SPEC.md](../SPEC.md)
-Capability map: [spec/capability-map.md](../spec/capability-map.md)
-Task list target: [tasks/todo.md](todo.md) — bu repoda harici issue tracker tanımı yok; ayrıntılı görevler bu dosyada.
+Source spec: [SPEC-installer-packages.md](../SPEC-installer-packages.md) (delta)
+Base spec: [SPEC.md](../SPEC.md) — Station Plugin Desteği — V1
+Capability map: [spec/capability-map-installer-packages.md](../spec/capability-map-installer-packages.md)
+Task list target: [tasks/todo.md](todo.md) — bu repoda harici issue tracker tanımı yok.
 Tarih: 2026-12-26
-Durum: onaylandı (2026-12-26); uygulama devam ediyor
+Durum: insan incelemesi bekliyor
 
 ## Overview
 
-Station'a yerel plugin paketlerini ekleme, sol rail'de gösterme, deklaratif host
-bileşenleriyle canlı sayfa çizme ve plugin süreçlerinin tek-instance yaşam
-döngüsünü yönetme yeteneği getiriyoruz. Pomodoro ilk birinci taraf plugin olarak
-mevcut zengin sayfasını ve pasif davranışını koruyarak plugin yönetimine taşınacak;
-SnapIt Tools'ta kalacak. İş, çekirdek sözleşme + kayıt + süreç oturumu → Ayarlar
-yönetimi → rail/canlı sayfa → Pomodoro göçü → dokümantasyon sırasıyla ilerler.
+Station plugin V1'in ilk görevi (manifest ve deklaratif görünüm sözleşmesi)
+tamamlandı. Bu plan, onaylanan `SPEC-installer-packages.md` delta'sı ile kalan işi
+yeniden düzenler:
+
+- Warp Installer, uygulama ve plugin paketlerinin **kurulum/kaldırma** otoritesi
+  olur; CLI'da `warp-installer packages list|on|off` ile tüm kaynaklardan paket
+  yönetimi sunar.
+- Station, paket kaydını okuyarak **gerçek aktivasyonu** mevcut Suite apps ve
+  Plugins bölümlerinde yapar; yeni bir Packages bölümü veya GUI eklenmez.
+- Plugin'ler tam paket yaşam döngüsüne girer: manifest genişletmesi
+  (`requires`, opsiyonel executable), build/package, channel publish, suite
+  release, update, install/uninstall; birinci taraf `plugin:pomodoro` paketi
+  `app:warp-pomodoro` bağımlılığıyla gelir.
+- Station'daki **Add plugin** UI'ı korunur; kurulumu paylaşılan paket katmanı
+  üzerinden yapar ve Installer'ın görebildiği `local-plugin` kaydını oluşturur.
+  **Remove** Installer'a taşınır.
+
+Çalışma iki repoya yayılır: Warp Installer/kit değişiklikleri `../warp-suite`,
+Station tüketimi ve plugin runtime/UI değişiklikleri bu repo.
+
+## Current State
+
+- **Tamamlanan:** Task 1 — `plugin.json` manifesti ve `PluginView` /
+  `PluginBlock` sözleşmesi, 15 sözleşme testi (`04d88dc`).
+- **Askıya alınan:** V1 planının eski Task 2'si (Station'ın plugin paketlerini
+  kendi kopyalayıp kaydetmesi). Delta ile bu sorumluluk paket katmanına geçer;
+  eski Task 2 uygulanmayacak.
+- **Yeni onaylar:** `SPEC.md`'deki V1 davranışları, delta'da açıkça değiştirilen
+  kurulum/aktivasyon/dependency sınırları dışında korunur. Spec'in iki açık
+  sorusu onayla birlikte önerilen varsayımlarla kapandı:
+  1. Paket indeksi olmayan eski suite bundle'lar toplu davranışı korur.
+  2. Plugin paketleri suite kaynakları üzerinden yayınlanır; Station'a yerel
+     eklenen plugin otomatik olarak kanala yayınlanmaz.
 
 ## Architecture Decisions
 
-1. **Başsız `PluginService` çekirdek crate'te, tek sahip Store'da.** Manifest/UI
-   doğrulaması, kurulu kopya kaydı, ayarlar ve süreç oturumları
-   `warp-station-core/src/plugin/` altında, gpui'siz yaşar. Uygulama tarafında
-   `Store` tek bir `Arc<PluginService>` taşır; Ayarlar, rail ve plugin sayfaları
-   aynı katalog ve süreç otoritesini kullanır. Tek-instance ve durdurma kuralları
-   tek yerde kalır, headless test edilebilir.
-2. **Plugin UI ve süreç G/Ç'si UI thread'ini bloklamaz.** Sayfa istekleri ve
-   Ayarlar'daki ekleme/kopyalama arka plan executor'ında çalışır; servis çağrıları
-   bloklayıcıdır. Süreç başına bir okuyucu thread + kanal/zaman aşımı kullanılır;
-   istekler plugin başına sıralanır, kayıt kilidi G/Ç sırasında tutulmaz.
-3. **Ayarlar yazımı ayar servisinin tek geçişidir; plugin aksiyonları toplu
-   `SettingsPage::save` yolundan geçmez.** Yeni `plugins` bölümü (installed sıra +
-   enabled haritası) `SettingsService::update` ile yazılır. Pomodoro için yeni
-   haritada kayıt yoksa eski `pomodoro.enable_pomodoro` değeri kullanılır; ilk
-   plugin anahtarı değişimi yeni haritaya açık değer yazar. Böylece eski kullanıcı
-   tercihi korunur ve genel ayar kaydı plugin durumunu ezmez.
-4. **Süreç protokolü: stdio üzerinden NDJSON, süreç başına tek oturum.** Manifest
-   executable'ı ilk `ui`/`invoke`/`open_window` isteğinde başlar; stdin/stdout
-   hattı protokole ayrılmıştır, stderr loglanır. `window: false` ise `open_window`
-   hiç çağrılmaz. Durdurma stdin'i kapatır, kısa beklenti sonrası gerekirse
-   terminate eder; Windows'ta mevcut `process::hide_console` kullanılır.
-5. **Deklaratif UI kapalı bir allowlist'tir.** `PluginBlock` tipli serde enum'u
-   (`markdown`, `list`, `status`, `actions`) olarak çözülür; bilinmeyen blok veya
-   eksik alan yanıtın tamamını geçersiz kılar. Station widget'ı, temayı ve
-   erişilebilirliği kendi bileşenleriyle çizer; plugin kodu veya serbest HTML/JS
-   yoktur. Sayfa yalnızca bölüm seçili, pencere etkin ve görünürken saniyede bir
-   tazelenir; mevcut Pomodoro pencere-gözlemci deseni genişletilir.
-6. **Rail yönlendirmesi `Section`'ı Copy kalacak şekilde genişletilir.** Mevcut
-   `Section` enum'una `Plugin` eklenir, seçili plugin id'si ayrı bir
-   `active_plugin: Option<String>` alanında tutulur. Böylece mevcut `Section`
-   eşleştirmeleri ve `pomodoro_page` entity'si korunur. Genel `PluginPage` entity'leri
-   plugin id'sine göre tembel oluşturulur; Pomodoro'nun zengin sayfası Task 7'de
-   özel sayfa olarak aynı rail kataloğu üzerinden açılır.
-7. **Test fixture'ı test-özel bir çalıştırılabilir dosyadır; ürün binary'si
-   taşımaz.** Fixture, test binary'sini plugin modunda yeniden çalıştıran platform
-   sarmalayıcı/`current_exe` deseniyle üretilir (mevcut suite probe'larındaki
-   yaklaşım). Tüm probe'lar scratch HOME kullanır; gerçek `warp-pomodoro` veya ağ
-   başlatılmaz.
-8. **Yeni crate/dependency yok.** Mevcut `serde`/`serde_json`, `std::process`,
-   `tempfile` (dev) ve GPUI `prompt_for_paths` yeterlidir. `warp-station-core`
-   gpui'ye bağımlı kalmaz; UI mevcut `theme`, `shell` ve kit bileşenlerini kullanır.
-9. **Güvenlik yaklaşımı ürün kararıdır:** kullanıcı eklediyse plugin kendi
-   yetkileriyle çalışır; ek onay/izin/sandbox yoktur. Doğrulama paket bütünlüğü
-   içindir, güvenlik sınırı değildir.
+1. **Tek paket kaydı, paylaşılan API.** Kurulu paket durumu
+   `~/.warp/packages.json` (`schema_version: 1`) dosyasıdır. Tipler, kanonik
+   `kind:id` kimlikleri, kaynak/bağımlılık alanları ve atomik/kilitli okuma-yazma
+   `warpui-kit-platform` içindeki yeni paket modülünde yaşar. Installer ve Station
+   bu API'yi kullanır; başka kod dosyaya doğrudan yazmaz.
+2. **Sahiplik ayrımı.** Installer tüm app paketlerini ve Installer üzerinden
+   kurulan plugin'leri yazar. Station yalnızca **Add plugin** ile eklenen
+   `local-plugin` kaydını aynı API üzerinden yazabilir. Aktivasyon ayarları
+   Station'da kalır; Installer aktivasyon durumuna dokunmaz.
+3. **Paket işlemleri katmanlı ve test edilebilir.** Kaynak keşfi, katalog,
+   `on/off` çözümlemesi, bağımlılık yönetimi ve kuyruk/kayıt güncellemesi
+   Installer'ın yeni `packages` modülünde; mevcut kurulum/kaldırma kodu yeniden
+   kullanılır. Mevcut Installer komutları da aynı paket durumunu koruyacak şekilde
+   bu katmanla uyumlu hale getirilir.
+4. **Uygulama kipi kuralları korunur.** Combined suite bundle ile channel/local
+   uygulama kurulumları paket düzeyinde karıştırılmaz; plugin paketleri bu
+   ayrımdan bağımsızdır. `install --bundle`, `install --local`, `update` ve
+   `uninstall` kullanıcı sözleşmelerini korur.
+5. **Plugin manifesti genişler, V1 korunur.** `plugin.json` şema sürümü 1 kalır;
+   `requires` ve bazı durumlarda opsiyonel `executable` eklenir. Executable yoksa
+   `requires` zorunludur; app-backed plugin Station'ın yerleşik adapter'ını
+   kullanır (Pomodoro). `plugin.json`/görünüm sözleşmesi Task 1'in üzerine inşa
+   edilir.
+6. **Plugin paketleri tam yaşam döngüsüne sahiptir.** Suite paket
+   yapılandırmasında plugin paketi girdileri olur; build/package, channel
+   manifestinin `plugins` bölümü, suite release paket indeksi, `update` ve
+   `packages on/off` bu paket türünü kapsar. İlk örnek `plugin:pomodoro` →
+   `app:warp-pomodoro` bağımlılığıdır.
+7. **Station aktivasyonu mevcut yüzeyde kalır.** Suite apps mevcut uygulama
+   aktivasyonudur ve yalnızca kurulu app paketleri için görünür; Plugins bölümü
+   kurulu plugin paketlerinden ve `plugins.enabled` haritasından oluşur. Station
+   paket kaydını başlangıçta, odak/Ayarlar açılışında ve çalışırken kısa
+   periyodik kontrolde yeniler; Installer değişiklikleri yeniden başlatma
+   gerektirmez.
+8. **Plugin runtime V1'den devralınır.** Tek-instance NDJSON stdio süreç
+   protokolü, deklaratif sayfa renderer'ı, kendi pencere/eylem yaşam döngüsü ve
+   Pomodoro'nun zengin sayfası V1 planındaki kararlarla aynıdır; değişen, kurulu
+   plugin kümesinin paket kaydından ve aktivasyonun Station'dan gelmesidir.
+9. **Test ve bağımlılık disiplini.** Yeni runtime/dependency yok; kit ve engine
+   sürüm satırları suite sürecine göre yükseltilir. Testler scratch HOME ve yerel
+   git/kanal fixture'larıyla çalışır; gerçek kullanıcı `~/.warp`'ı, ağ veya
+   gerçek kanal kullanılmaz.
 
 ## Dependency Graph
 
 ```
-Task 1 ──▶ Task 2
-Task 2 ──▶ Task 3
-Task 2 ──▶ Task 4
-Task 3, Task 4 ──▶ Task 5 ──▶ Task 6 ──▶ Task 7 ──▶ Task 8 ──▶ Task 9
-Task 4 ───────────────────────────────────────────────▶ Task 8
+Task 1 (done)
+   ├──▶ Task 6 ──▶ Task 7 ──▶ Task 8 ──▶ Task 9 ──┐
+   └──▶ Task 10 ──────────────────────────────────┤
+Task 2 ──▶ Task 3 ──▶ Task 4 ──▶ Task 5 ──────────┼──▶ Task 11 ──▶ Task 12 ──▶ Task 13 ──▶ Task 14 ──▶ Task 15
+                                    │             │                                      ▲
+                                    └──▶ Task 9 ──┘                                      │
+Task 8 ───────────────────────────────────────────────────────────────────────────────────┘
+Task 15 ──▶ Task 16 ──▶ Task 17
 ```
 
-- **Task 1 → 2 → 3:** sözleşme → kayıt/kurulum → süreç oturumu. Yüksek riskli süreç
-  davranışı (Task 3) UI'dan önce doğrulanır.
-- **Task 2 → 4:** Store servis bağlantısı ve Ayarlar yönetimi.
-- **Task 3 + 4 → 5 → 6:** ilk uçtan uca plugin deneyimi (rail, canlı sayfa,
-  eylemler, kendi penceresi, yaşam döngüsü).
-- **Task 5 + 6 + 4 → 7 → 8:** Pomodoro'nun birinci taraf plugin olarak taşınması.
-- **Task 9:** tüm sözleşme ve davranış oturduktan sonra doküman ve nihai kapılar.
+- **Task 2 → 3 → 4 → 5:** paylaşılan kayıt → suite bundle paket indeksi → paket
+  kataloğu/listeleme → app paketleri için `on/off` ve eski komut uyumu.
+- **Task 1 → 6 → 7 → 8:** manifest genişletmesi → plugin paketi üretimi →
+  kanal/suite yayını; **Task 9** bunları paket `on/off`'una bağlar.
+  **Task 7** ayrıca Task 2 ve Task 5'teki paket katmanını kullanır.
+- **Task 1 → 10:** plugin süreç protokolü (Installer hattından bağımsız).
+- **Task 9 + Task 10 + Task 4 → 11:** paket kaydından beslenen aktivasyon;
+  **12 → 13 → 14 → 15:** Ayarlar, rail/sayfa, pencere/yaşam döngüsü, Pomodoro.
+- **Task 15 → 16 → 17:** dokümantasyon ve uçtan uca doğrulama.
 
 ## Task List
 
 Ayrıntılı kabul kriterleri, doğrulama komutları ve dosya listeleri
 [tasks/todo.md](todo.md) dosyasındadır. Aşağısı uygulama sırasına göre indekstir.
 
-### Phase 1 — Headless foundation and process runtime
+### Phase 0 — Tamamlanan temel
 
-- **Task 1:** Plugin manifest ve deklaratif görünüm sözleşmesini çekirdekte tanımla
-  (bağımlılık: yok; Medium, 4 dosya).
-- **Task 2:** Yerel plugin paketlerini kur, kopyala ve plugin kaydını ayarlara yaz
-  (bağımlılık: Task 1; Medium, 4 dosya).
-- **Task 3:** Tek-instance NDJSON plugin süreç oturumlarını çalıştır
-  (bağımlılık: Task 1, Task 2; Medium, 4 dosya; yüksek risk).
+- **Task 1 (done):** Plugin manifesti ve deklaratif görünüm sözleşmesi
+  (bağımlılık: yok; tamamlandı, `04d88dc`).
 
-**Checkpoint A — Headless temel:** çekirdek sözleşme, kurulum ve süreç testleri
-yeşil; uygulama derleniyor; süreç başına tek instance ve temiz durdurma
-doğrulanmış; insan incelemesi sonrası UI işlerine geçilir.
+### Phase 1 — Paket kaydı ve Installer kataloğu
 
-### Phase 2 — Plugin management and live plugin experience
+- **Task 2:** `warpui-kit-platform` içinde paylaşılan paket kaydı/kimlik
+  sözleşmesini ekle (bağımlılık: yok; 2 dosya).
+- **Task 3:** Suite release paket indeksini ve bundle başına paket kaydını ekle
+  (bağımlılık: Task 2; 4 dosya).
+- **Task 4:** Installer paket kataloğunu ve `packages list` komutunu ekle
+  (bağımlılık: Task 2, Task 3; 4 dosya).
+- **Task 5:** App paketleri için `packages on/off` ve eski komut/state uyumunu
+  uygula (bağımlılık: Task 2, Task 3, Task 4; 5 dosya).
 
-- **Task 4:** Store plugin servis bağlantısını ve Ayarlar → Plugins yönetimini ekle
-  (bağımlılık: Task 2; Medium, 4 dosya).
-- **Task 5:** Etkin pluginleri rail'de göster ve canlı gömülü plugin sayfasını çiz
-  (bağımlılık: Task 3, Task 4; Medium, 5 dosya).
-- **Task 6:** Plugin'in kendi penceresini, hata/retry ve disable/remove yaşam
-  döngüsünü tamamla (bağımlılık: Task 5; Medium, 4 dosya).
+**Checkpoint A — Installer paket temeli:** kit + Installer testleri, fmt/clippy;
+app paketleri tüm kaynaklardan listelenip açılıp kapatılabiliyor; mevcut Installer
+komutları ve durum dosyaları tutarlı; insan incelemesi.
 
-**Checkpoint B — Yerel plugin uçtan uca:** Ayarlar'dan ekleme, rail girişi, canlı
-sayfa, eylem, pencere, hata/retry, disable/remove ve Repos fallback'i probe'larla
-kanıtlanmış; tek instance ve yetim süreç yok; insan incelemesi sonrası Pomodoro
-göçüne geçilir.
+### Phase 2 — Plugin paketleri ve tam yaşam döngüsü
 
-### Phase 3 — Pomodoro migration and documentation
+- **Task 6:** `plugin.json` sözleşmesine `requires` ve app-backed plugin desteği
+  ekle (bağımlılık: Task 1; 3 dosya).
+- **Task 7:** Suite'te plugin paket kaynaklarını, build/package hattını ve
+  `plugin:pomodoro` bağımlılık tanımını ekle (bağımlılık: Task 2, Task 5,
+  Task 6; 5 dosya).
+- **Task 8:** Plugin paketlerini channel publish, suite release ve güncelleme
+  hattına ekle (bağımlılık: Task 3, Task 7; 5 dosya).
+- **Task 9:** Plugin paketlerini `packages on/off` ile bağımlılıkları ve
+  `local-plugin` kaynaklarıyla kur/kaldır (bağımlılık: Task 4, Task 5, Task 6,
+  Task 7, Task 8; 5 dosya).
 
-- **Task 7:** Pomodoro'yu birinci taraf plugin olarak kaydet ve plugin rail'ine bağla
-  (bağımlılık: Task 4, Task 5, Task 6; Medium, 4 dosya).
-- **Task 8:** Pomodoro yönetimini Plugins bölümüne taşı ve Suite apps anahtarını
-  kaldır (bağımlılık: Task 4, Task 7; Medium, 4 dosya).
-- **Task 9:** Plugin yazar rehberini ve ayar şeması dokümanını yaz; nihai V1
-  doğrulamasını tamamla (bağımlılık: Task 1–8; Medium, 3 dosya).
+**Checkpoint B — Plugin paket yaşam döngüsü:** plugin paketleri
+build/publish/suite/update/install/uninstall hattından geçiyor; app bağımlılığı ve
+`local-plugin` kaynak kaydı çalışıyor; eski app komutları regresyonsuz; insan
+incelemesi.
 
-**Checkpoint C — Tamam:** tüm V1 başarı kriterleri ve kalite kapıları yeşil;
-Pomodoro eski tercihle uyumlu; SnapIt/Notes regresyonsuz; dokümantasyon güncel;
-insan nihai incelemesi.
+### Phase 3 — Station aktivasyonu ve runtime çekirdeği
+
+- **Task 10:** Plugin süreç oturumlarını ve NDJSON stdio protokolünü uygula
+  (bağımlılık: Task 1; 3 dosya).
+- **Task 11:** Paket kaydından beslenen plugin durumu, aktivasyon haritası ve
+  canlı yenilemeyi Station çekirdeğine bağla (bağımlılık: Task 2, Task 4,
+  Task 9, Task 10; 4 dosya).
+- **Task 12:** Ayarlar'da Plugin aktivasyonunu, Add plugin'in paket katmanına
+  bağlanmasını ve Suite apps kurulu-paket kapılamasını uygula (bağımlılık:
+  Task 9, Task 11; 4 dosya).
+
+**Checkpoint C — Aktivasyon çekirdeği:** Station kurulu paketleri okuyor,
+aktivasyon haritasını yönetiyor; Add plugin paket katmanı üzerinden kurup
+etkinleştiriyor; Remove Installer'a taşınmış; çalışırken değişiklik yansıyor;
+insan incelemesi.
+
+### Phase 4 — Plugin arayüzü ve Pomodoro
+
+- **Task 13:** Etkin pluginleri rail'de göster ve canlı gömülü plugin sayfasını
+  çiz (bağımlılık: Task 10, Task 11, Task 12; 5 dosya).
+- **Task 14:** Plugin'in kendi penceresini, hata/retry ve aktivasyon/kaldırma
+  yaşam döngüsünü tamamla (bağımlılık: Task 13; 4 dosya).
+- **Task 15:** Pomodoro'yu birinci taraf plugin paketi aktivasyonu ve eski ayar
+  geçişiyle Station'a bağla (bağımlılık: Task 8, Task 11, Task 12, Task 13,
+  Task 14; 5 dosya).
+
+**Checkpoint D — Station deneyimi:** kurulu+aktif plugin rail/sayfa/pencere
+davranışı çalışıyor; Pomodoro bağımlılığı ve geçişi tamam; tüm plugin/UI
+probe'ları yeşil; insan incelemesi.
+
+### Phase 5 — Dokümantasyon ve nihai doğrulama
+
+- **Task 16:** Installer paket komutlarını, plugin yayın hattını ve paylaşılan
+  paket durumunu belgele (bağımlılık: Task 9, Task 15; 4 dosya).
+- **Task 17:** Station aktivasyon dokümanlarını güncelle ve iki repoda uçtan uca
+  nihai doğrulamayı tamamla (bağımlılık: Task 15, Task 16; 2 dosya).
+
+**Checkpoint E — Tamam:** her iki repoda tüm test/fmt/clippy/build kapıları;
+migration ve uyumluluk; kullanıcı akışıyla uçtan uca smoke; insan nihai
+incelemesi.
+
+## Mapping from the paused V1 plan
+
+| Eski V1 görevi | Bu plandaki karşılığı |
+| --- | --- |
+| Task 1 — manifest/view contract | **Task 1 (done)** |
+| Task 2 — Station-owned plugin registry/install | Kaldırıldı; **Tasks 2–5, 9, 11, 12** paket katmanına devreder |
+| Task 3 — process sessions/protocol | **Task 10** |
+| Task 4 — Settings plugin management | **Task 12** (+ Task 15 Pomodoro satırı) |
+| Task 5 — rail + live plugin page | **Task 13** |
+| Task 6 — own window/lifecycle/errors | **Task 14** |
+| Task 7 — Pomodoro built-in rail route | **Task 15** (+ Task 8 paket) |
+| Task 8 — Pomodoro Settings migration | **Task 15** |
+| Task 9 — docs + full verification | **Tasks 16–17** |
 
 ## Risks and Mitigations
 
 | Risk | Etki | Azaltma |
 | --- | --- | --- |
-| Plugin süreç G/Ç'si UI'ı bloklar veya kilitlenir | Yüksek | Tüm çağrılar arka plan executor'ında; süreç başına okuyucu thread + kanal + sınırlı süre; istekler plugin başına serileştirilir, kayıt kilidi G/Ç sırasında tutulmaz. Task 3'te slow/timeout fixture testleri. |
-| Tek-instance kuralı delinir veya yetim/asılı süreç kalır | Yüksek | Süreç sahipliği tek serviste; eşzamanlı ilk isteklerde tek spawn garantisi; disable/remove/drop'ta stdin kapatma + süreç sonlandırma; testlerde PID/çağrı sayımı. |
-| Pomodoro göçü mevcut davranışı veya eski tercihi bozar | Yüksek | `PomodoroPage` renderer'ı değişmez; eski ayar yeni haritada kayıt yokken geri dönüş sağlar; `pomodoro_probe` senaryoları ve eski kapalı ayar durumu ayrı test edilir. |
-| SettingsPage toplu `save` yazımı plugin durumunu ezer | Orta | Plugin switch/add/remove işlemleri yalnızca `PluginService`/`SettingsService::update` yoluyla yazılır; toplu ayar kaydı `plugins` alanına dokunmaz; testlerde toggle sonrası ayar dosyası ve rail birlikte doğrulanır. |
-| Deklaratif görünüm doğrulaması atlanır veya keyfi UI sızar | Orta | `PluginBlock` kapalı enum; bilinmeyen tür/eksik alan reddedilir; tüm bloklar harici fixture ile test edilir; Markdown dışında ham içerik render edilmez. |
-| `window.rs` dinamik bölüm geçişi mevcut rail/poll testlerini kırar | Orta | `Section` Copy kalır + ayrı `active_plugin`; Pomodoro selector'ları ve env hook korunur; Task 5'ten sonra mevcut `pomodoro_probe` regresyonu çalıştırılır. |
-| Fixture plugin testleri platforma özgü kırılgan olur veya yavaşlar | Orta | Test binary'sini yeniden çalıştıran hafif sarmalayıcı; üretim binary'si eklenmez; platform farkları için Task 3'te erken doğrulama; süre bütçesi checkpoint'lerde izlenir. |
-| Plugin servis/catalog yarışları (ekleme/kapatma vs. sayfa istekleri) | Orta | Tüm mutasyonlar servis içinden sıralı; UI katalogu her çizimde/store bildirimiyle okur; eşzamanlı ilk seçim/istek testi. |
-| Ortak suite ayar sözleşmesi dokümanı bu reponun dışında kalır | Düşük | Task 9'da `warp-suite/docs/agents/settings-schema.md` güncellenir; ayrı repo kuralı gerekiyorsa Open Questions'a bakılır. |
-| Windows'ta süreç başlatma/konsol gizleme yeterince test edilmez | Orta | `hide_console` paylaşımı; fixture ve manifest platform eşlemesi testleri; mevcut CI Windows kapsamı yoksa risk/onay için Open Questions'a bakılır. |
+| Paket kaydı ile eski Installer durum dosyaları tutarsız kalır | Yüksek | `warpui-kit-platform` paket API'si tek yazma yolu; migration ve eski komut uyumu Task 5'te test edilir; legacy bundle davranışı açıkça ayrılır. |
+| Eski Installer komutları veya uygulama kurulum kipleri bozulur | Yüksek | Planlı uyumluluk testleri; eski komutların paket kaydını güncellemesi; bundle/local/channel davranışları için regresyon testleri. |
+| Station kaldırılan/aktive edilen paketi yanlış anda kullanır veya yetim süreç bırakır | Yüksek | Paket durumu değişiminde runtime'ı temizleme; Installer'ın çalışan süreçleri kapatma sözleşmesi; kilitli/atomik kayıt; testlerde PID/çağrı sayımı. |
+| Plugin app bağımlılığı veya döngüsü eksik çözülür | Yüksek | `requires` doğrulaması; Installer bağımlılık sırası ve döngü reddi; `off` sırasında bağımlı kontrolü; Pomodoro → `app:warp-pomodoro` testi. |
+| Suite bundle'ların tekil kaldırılması dosya sahipliğini bozar | Orta | Paket indeksinde dosya sahipliği; ortak bundle dosyaları sahipsiz kalır; `uninstall --bundle` yolu korunur; eski indekssiz bundle'lar toplu kalır. |
+| Plugin manifest genişletmesi V1 testleriyle çelişir | Orta | `requires` + opsiyonel executable kurallarını ayrı Task 6'da test etmek; Task 1 testlerini bilinçli güncellemek; station adapter yokluğunda açık hata. |
+| Cross-repo kit/engine sürüm uyumsuzluğu | Orta | Kit paket modülü sürümlenir; Station pinini günceller; engine sürüm hattı yükseltilir; iki reponun testleri Checkpoint'lerde birlikte çalışır. |
+| `warpui-kit-platform` değişikliği Station'ın mevcut kit pinini kırar | Orta | Kit sürüm/pin güncellemesi Task 2/11 akışında; sözleşme testleri; yeni alanlar geriye dönük uyumlu. |
+| Testler gerçek kanal/HOME'a dokunur veya yavaşlar | Orta | Tüm fixture'lar scratch HOME + yerel git; gerçek ağ yok; ağır süreç testleri hedefli; Checkpoint'lerde süre izlenir. |
+| Kapsam Installer GUI'sine veya yeni bir Station Packages ekranına kayar | Orta | Spec'te açıkça yasak; tasarım incelemelerinde bu sınırı kontrol et; yeni GUI/ekran "Ask first". |
 
 ## Parallelization Opportunities
 
-- **Task 2 tamamlandıktan sonra Task 3 ve Task 4 paralel yürüyebilir** (farklı yazma
-  alanları: Task 3 çekirdek süreç/`plugin/registry.rs`; Task 4 uygulama
-  `src/store`, `src/ui/settings.rs`). Bunun için Task 2 sonundaki servis API'si
-  dondurulmalı; iki ajan da `plugin` servis imzasını değiştirecekse koordine
-  etmelidir. Sıralı plan yine birincil yoldur.
-- Task 5'ten sonra doküman taslağı (`docs/plugins.md`, README) paralel yazılabilir;
-  ancak nihai doğrulama Task 8'den sonra yapılır.
-- Diğer tüm kod görevleri sıralıdır: Task 5–6 aynı UI dosyalarına, Task 7–8 aynı
-  Store/Ayarlar yüzeylerine dokunur.
+- **Task 6 (manifest genişletmesi)** ve **Task 10 (plugin süreç protokolü)**
+  yalnızca Task 1'e bağlıdır; installer hattı Task 2–5 ilerlerken farklı
+  dosyalarda paralel yürüyebilir (farklı repolar/`warp-station-core`).
+- Task 2→3→4→5 ve Task 7→8→9 sıralıdır: aynı `engine/packages.rs` /
+  `engine/cli.rs` / `engine/install.rs` yüzeylerine dokunurlar.
+- Task 11→12→13→14→15 sıralıdır: Store, Settings, rail/page ve Pomodoro
+  yüzeyleri birbirine bağlıdır. Dokümantasyon taslakları Task 15'ten önce
+  başlayabilir; nihai doğrulama Task 17'dedir.
 
 ## Open Questions
 
-1. **Suite ayar sözleşmesi dokümanı:** `warp-suite/docs/agents/settings-schema.md`
-   ayrı bir repoda. Task 9'daki güncelleme bu değişiklikle birlikte mi yapılmalı,
-   yoksa suite dokümanı için ayrı bir takip işi mi açılmalı?
-2. **Windows doğrulaması:** Mevcut `.github/workflows/ci.yml` çağrısı Windows job'ını
-   açmıyor. Plugin süreç/fixture davranışını Windows'ta da otomatik doğrulamak
-   için CI değişikliği (pahalı/kapsam dışı olabilir) isteniyor mu, yoksa yerel
-   Windows testi yeterli mi? (CI değişikliği spec gereği "önce sor" sınıfındadır.)
+Yok — `SPEC-installer-packages.md` onaylandı; iki açık soru önerilen
+varsayımlarla kapatıldı. Bu planda uygulama sırasında yeni bir ürün kararı
+gerekirse önce spec güncellenir.
