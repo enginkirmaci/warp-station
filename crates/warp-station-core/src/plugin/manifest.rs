@@ -1,13 +1,21 @@
 //! The plugin package manifest: `plugin.json` parsing and validation.
 //!
 //! The manifest carries only the package's identity, metadata, platform
-//! executables and window capability. A plugin describes its UI at runtime
-//! through the plugin protocol; it is never declared here.
+//! executables, package requirements and window capability. A plugin describes
+//! its UI at runtime through the plugin protocol; it is never declared here.
+//!
+//! A plugin either ships an executable for the current platform or is
+//! app-backed: it declares at least one canonical package requirement and
+//! relies on Station's built-in adapter for its runtime code. Requirements use
+//! the shared `PackageId` grammar (`app:<slug>` or `plugin:<slug>`); the
+//! reserved `pomodoro` rule belongs to a local manifest's own id, so
+//! `plugin:pomodoro` is a valid requirement.
 
 use crate::plugin::PluginError;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use warpui_kit_platform::packages::{PackageId, PackageKind};
 
 /// File name of the manifest at a plugin package's root.
 pub const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
@@ -27,8 +35,13 @@ pub struct PluginManifest {
     pub description: String,
     pub version: String,
     /// Relative executable paths keyed by the platform keys `linux` and
-    /// `windows`; the current platform's key is always present after parsing.
+    /// `windows`. When `executable` is declared, the current platform's key is
+    /// always present after parsing; the map is empty for an app-backed
+    /// plugin that omits `executable` and declares `requires`.
     pub executable: BTreeMap<String, String>,
+    /// Canonical package ids this plugin requires, in manifest order. Empty
+    /// for a self-contained plugin; non-empty whenever `executable` is absent.
+    pub requires: Vec<PackageId>,
     pub window: bool,
 }
 
@@ -51,13 +64,16 @@ struct RawManifest {
     #[serde(default)]
     executable: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    requires: Option<Vec<String>>,
+    #[serde(default)]
     window: bool,
 }
 
 impl PluginManifest {
     /// Parse and validate a manifest from JSON. This checks structure, ids,
-    /// path shape and the current platform's executable entry; use
-    /// [`Self::from_package`] to also require the executable file on disk.
+    /// requirements, path shape and, when declared, the current platform's
+    /// executable entry; use [`Self::from_package`] to also require a declared
+    /// executable file to exist on disk.
     pub fn parse(json: &str) -> Result<Self, PluginError> {
         let raw: RawManifest = serde_json::from_str(json)
             .map_err(|err| PluginError::new(format!("invalid plugin.json: {err}")))?;
@@ -78,18 +94,29 @@ impl PluginManifest {
         let version = required_text(raw.version, "version")?;
         let description = raw.description.unwrap_or_default().trim().to_string();
 
-        let executable = raw
-            .executable
-            .ok_or_else(|| PluginError::new("plugin.json is missing executable"))?;
-        let platform = platform_key()?;
-        if !executable.contains_key(platform) {
-            return Err(PluginError::new(format!(
-                "plugin.json has no executable for {platform}"
-            )));
-        }
-        for (platform, path) in &executable {
-            validate_executable_path(platform, path)?;
-        }
+        let requires = validate_requirements(raw.requires, &id)?;
+        let executable = match raw.executable {
+            Some(executable) => {
+                let platform = platform_key()?;
+                if !executable.contains_key(platform) {
+                    return Err(PluginError::new(format!(
+                        "plugin.json has no executable for {platform}"
+                    )));
+                }
+                for (platform, path) in &executable {
+                    validate_executable_path(platform, path)?;
+                }
+                executable
+            }
+            None => {
+                if requires.is_empty() {
+                    return Err(PluginError::new(
+                        "plugin.json must declare an executable or a non-empty requires list",
+                    ));
+                }
+                BTreeMap::new()
+            }
+        };
 
         Ok(Self {
             schema_version,
@@ -98,25 +125,31 @@ impl PluginManifest {
             description,
             version,
             executable,
+            requires,
             window: raw.window,
         })
     }
 
-    /// Read `plugin.json` from `package_dir`, validate it and require the
-    /// current platform's executable to exist inside the package.
+    /// Read `plugin.json` from `package_dir`, validate it and, when the
+    /// manifest declares an executable, require the current platform's
+    /// executable to exist inside the package. App-backed manifests omit
+    /// `executable` and load without one.
     pub fn from_package(package_dir: &Path) -> Result<Self, PluginError> {
         let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE);
         let json = std::fs::read_to_string(&manifest_path).map_err(|err| {
             PluginError::new(format!("cannot read {}: {err}", manifest_path.display()))
         })?;
         let manifest = Self::parse(&json)?;
-        manifest.executable_path(package_dir)?;
+        if !manifest.executable.is_empty() {
+            manifest.executable_path(package_dir)?;
+        }
         Ok(manifest)
     }
 
     /// Resolve the current platform's executable inside `package_dir`. The
     /// path must stay inside the package even after symlinks are resolved, be
-    /// a regular file, and (on Unix) carry an execute bit.
+    /// a regular file, and (on Unix) carry an execute bit. An app-backed
+    /// manifest has no executable and returns an error.
     pub fn executable_path(&self, package_dir: &Path) -> Result<PathBuf, PluginError> {
         let platform = platform_key()?;
         let relative = self.executable.get(platform).ok_or_else(|| {
@@ -181,6 +214,30 @@ fn required_text(value: Option<String>, field: &str) -> Result<String, PluginErr
         return Err(PluginError::new(format!("plugin {field} is required")));
     }
     Ok(trimmed.to_string())
+}
+
+fn validate_requirements(
+    raw: Option<Vec<String>>,
+    plugin_id: &str,
+) -> Result<Vec<PackageId>, PluginError> {
+    let mut requires = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in raw.unwrap_or_default() {
+        let package_id = PackageId::parse(&entry)
+            .map_err(|err| PluginError::new(format!("plugin.json requires {err}")))?;
+        if package_id.kind() == PackageKind::Plugin && package_id.name() == plugin_id {
+            return Err(PluginError::new(format!(
+                "plugin.json requires `{package_id}` which is the plugin itself"
+            )));
+        }
+        if !seen.insert(package_id.clone()) {
+            return Err(PluginError::new(format!(
+                "plugin.json requires `{package_id}` more than once"
+            )));
+        }
+        requires.push(package_id);
+    }
+    Ok(requires)
 }
 
 fn validate_plugin_id(id: &str) -> Result<(), PluginError> {

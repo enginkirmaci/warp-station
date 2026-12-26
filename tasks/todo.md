@@ -171,15 +171,15 @@ requirements and allow an app-backed plugin to omit its own executable when it
 declares requirements. Standalone plugins keep the existing executable rules.
 
 **Acceptance criteria:**
-- [ ] `plugin.json` `requires` alanı kanonik `app:`/`plugin:` kimliklerinden oluşan dizi; boş/geçersiz/tekrarlı/kendine bağımlı girdiler reddedilir; `executable` yoksa `requires` boş olamaz; ikisi birlikte olabilir.
-- [ ] `executable` varken mevcut V1 doğrulaması (geçerli platform girdisi, paket içi göreli yol, dosya mevcut, Unix'te çalıştırılabilir) aynen uygulanır; app-backed manifest örneği (`plugin:pomodoro` → `app:warp-pomodoro`) geçerli kabul edilir.
-- [ ] Mevcut manifest/görünüm testleri yeni kurallara göre güncellenir; bilinmeyen alanlar ve diğer V1 kuralları korunur; core crate gpui'siz kalır.
+- [x] `plugin.json` `requires` alanı kanonik `app:`/`plugin:` kimliklerinden oluşan dizi; boş/geçersiz/tekrarlı/kendine bağımlı girdiler reddedilir; `executable` yoksa `requires` boş olamaz; ikisi birlikte olabilir.
+- [x] `executable` varken mevcut V1 doğrulaması (geçerli platform girdisi, paket içi göreli yol, dosya mevcut, Unix'te çalıştırılabilir) aynen uygulanır; app-backed manifest örneği (`plugin:pomodoro` → `app:warp-pomodoro`) geçerli kabul edilir.
+- [x] Mevcut manifest/görünüm testleri yeni kurallara göre güncellenir; bilinmeyen alanlar ve diğer V1 kuralları korunur; core crate gpui'siz kalır.
 
 **Verification:**
-- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
-- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] Manual check: app-backed ve self-contained iki örnek manifestin kabul/ret mesajlarını gözden geçir.
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin` (`plugin_contract` 25 passed, `plugin_process` 14 passed; tam core suite de geçti)
+- [x] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
+- [x] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
+- [x] Manual check: app-backed ve self-contained iki örnek manifestin kabul/ret mesajlarını gözden geçir.
 
 **Dependencies:** Task 1.
 
@@ -187,8 +187,9 @@ declares requirements. Standalone plugins keep the existing executable rules.
 - `crates/warp-station-core/src/plugin/manifest.rs`
 - `crates/warp-station-core/src/plugin/mod.rs`
 - `crates/warp-station-core/tests/plugin_contract.rs`
+- `crates/warp-station-core/Cargo.lock` (cargo lockfile refresh)
 
-**Estimated scope:** Medium (3 files)
+**Estimated scope:** Medium (4 files)
 
 ## Task 7: Add plugin package sources, build and packaging to the Installer
 

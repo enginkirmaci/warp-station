@@ -16,6 +16,8 @@ pub use manifest::{
 };
 pub use process::{PLUGIN_REQUEST_TIMEOUT, PLUGIN_STOP_GRACE, PluginLaunch, PluginSession};
 pub use ui::{PluginAction, PluginActionKind, PluginBlock, PluginListItem, PluginTone, PluginView};
+/// Canonical `kind:id` package id, re-exported for `PluginManifest::requires`.
+pub use warpui_kit_platform::packages::PackageId;
 
 use std::fmt;
 
