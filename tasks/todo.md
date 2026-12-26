@@ -53,7 +53,7 @@ UI in this task.
 - [x] API, Installer ve Station'ın ihtiyaç duyduğu sorgu/güncelleme işlemlerini sunar; `warpui-kit-platform` gpui'sizdir; birim testleri şema, kilit ve bozuk dosya davranışını kapsar.
 
 **Verification:**
-- [x] `cargo test -p warpui-kit-platform` (147 passed; doc-tests 2 passed, 1 pre-existing ignored)
+- [x] `cargo test -p warpui-kit-platform` (153 passed; doc-tests 2 passed, 1 pre-existing ignored; review fixes `05cdeac2`)
 - [x] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
 - [x] `cargo fmt -p warpui-kit-platform -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, bu görevde dokunulmadı)
 - [x] Manual check: geçici bir HOME'da yazılan `packages.json` örneğini ve bozuk dosya hatasını incele (temporary-directory testleriyle doğrulandı).
@@ -74,16 +74,16 @@ shared package registry, recording file ownership and the bundle source path. Ol
 index-less bundles keep their legacy whole-bundle behavior.
 
 **Acceptance criteria:**
-- [ ] `warp-installer suite assemble` bundle'a paket indeksi ekler: paket kimliği, tür, sürüm, platform, sahip olunan dosyalar, `requires` ve gerekli çalıştırılabilir bilgisi; plugin türü indeks şemasında temsil edilebilir.
-- [ ] `install --bundle` indeksi okur, paketleri paylaşılan paket kaydına yazar, bundle kaynak yolunu ve paket başına dosya sahipliğini kaydeder; `~/.warp/apps.json` ve mevcut bundle dosya yerleşimi korunur.
-- [ ] `uninstall --bundle` paket kayıtlarını ve dosyaları temizler; indekssiz eski bundle'lar eski toplu kurulum/kaldırma davranışıyla çalışmaya devam eder.
-- [ ] Bir pakete ait dosyalar daha sonra tekil kaldırma için sorgulanabilir; ortak/bundle'a ait dosyalar paket sahipliğine girmez; testler fixture bundle ile bunu doğrular.
+- [x] `warp-installer suite assemble` bundle'a paket indeksi ekler: paket kimliği, tür, sürüm, platform, sahip olunan dosyalar, `requires` ve gerekli çalıştırılabilir bilgisi; plugin türü indeks şemasında temsil edilebilir.
+- [x] `install --bundle` indeksi okur, paketleri paylaşılan paket kaydına yazar, bundle kaynak yolunu ve paket başına dosya sahipliğini kaydeder; `~/.warp/apps.json` ve mevcut bundle dosya yerleşimi korunur.
+- [x] `uninstall --bundle` paket kayıtlarını ve dosyaları temizler; indekssiz eski bundle'lar eski toplu kurulum/kaldırma davranışıyla çalışmaya devam eder.
+- [x] Bir pakete ait dosyalar daha sonra tekil kaldırma için sorgulanabilir; ortak/bundle'a ait dosyalar paket sahipliğine girmez; testler fixture bundle ile bunu doğrular.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: geçici HOME'da fixture bundle kurulumundan sonra `packages.json` kayıtlarını ve bundle kaldırmasını incele.
+- [x] `cargo test -p warp-installer` (46 unit + 13 CLI testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: geçici HOME'da fixture bundle kurulumundan sonra `packages.json` kayıtlarını ve bundle kaldırmasını incele (CLI test fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 2.
 
@@ -91,9 +91,10 @@ index-less bundles keep their legacy whole-bundle behavior.
 - `tools/warp-installer/src/engine/suite.rs`
 - `tools/warp-installer/src/engine/install.rs`
 - `tools/warp-installer/src/engine/package.rs`
+- `tools/warp-installer/src/engine/cli.rs`
 - `tools/warp-installer/tests/cli.rs`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (5 files)
 
 ## Task 4: Add the Installer package catalog and `packages list`
 
@@ -303,7 +304,7 @@ layer.
 - [x] Durdurma stdin'i kapatır, kısa beklemeden sonra gerekirse terminate/reap eder; otomatik yeniden başlatma döngüsü yoktur, geride yetim süreç kalmaz; test-özel fixture süreci ile test edilir.
 
 **Verification:**
-- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin`
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml plugin` (`plugin_contract` 25 passed, `plugin_process` 18 passed; tam core suite geçti; review fixes `6de6a49`)
 - [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml --test plugin_process`
 - [x] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
 - [x] `cargo clippy --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
