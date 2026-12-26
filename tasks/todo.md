@@ -14,16 +14,16 @@ contract every later task builds on; it does not install packages, spawn process
 or draw UI.
 
 **Acceptance criteria:**
-- [ ] `plugin.json` kabulü: `schema_version` yalnızca `1`; id küçük harf slug, en fazla 40 karakter ve `pomodoro` ayrılmış; ad/sürüm boş olamaz; açıklama opsiyonel; bilinmeyen manifest alanları yok sayılır.
-- [ ] Platform çalıştırılabilir dosyası: `executable` nesnesinde geçerli platform anahtarı zorunlu; yol göreli, paket kökü içinde, dosya mevcut ve Unix'te çalıştırılabilir; mutlak yol/`..`/eksik dosya açık hatayla reddedilir.
-- [ ] Görünüm sözleşmesi: `PluginView` / `PluginBlock` (`markdown`, `list`, `status`, `actions`) ve alan/enum kuralları; bilinmeyen blok türü veya eksik zorunlu alan tüm yanıtı reddeder; panik yok.
-- [ ] Birim testleri geçerli/geçersiz manifest ve görünüm örneklerini kapsar; `warp-station-core` gpui'ye bağımlı olmaz.
+- [x] `plugin.json` kabulü: `schema_version` yalnızca `1`; id küçük harf slug, en fazla 40 karakter ve `pomodoro` ayrılmış; ad/sürüm boş olamaz; açıklama opsiyonel; bilinmeyen manifest alanları yok sayılır.
+- [x] Platform çalıştırılabilir dosyası: `executable` nesnesinde geçerli platform anahtarı zorunlu; yol göreli, paket kökü içinde, dosya mevcut ve Unix'te çalıştırılabilir; mutlak yol/`..`/eksik dosya açık hatayla reddedilir.
+- [x] Görünüm sözleşmesi: `PluginView` / `PluginBlock` (`markdown`, `list`, `status`, `actions`) ve alan/enum kuralları; bilinmeyen blok türü veya eksik zorunlu alan tüm yanıtı reddeder; panik yok.
+- [x] Sözleşme testleri geçerli/geçersiz manifest ve görünüm örneklerini kapsar; `warp-station-core` gpui'ye bağımlı olmaz.
 
 **Verification:**
-- [ ] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml plugin`
-- [ ] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
-- [ ] `cargo clippy --locked --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
-- [ ] Manual check: geçerli ve geçersiz örnek manifest/görünüm hatalarının kullanıcıya anlaşılır metinle döndüğünü gözden geçir.
+- [x] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml plugin`
+- [x] `cargo fmt --manifest-path crates/warp-station-core/Cargo.toml --check`
+- [x] `cargo clippy --locked --manifest-path crates/warp-station-core/Cargo.toml --all-targets -- -D warnings`
+- [x] Manual check: geçerli ve geçersiz örnek manifest/görünüm hatalarının kullanıcıya anlaşılır metinle döndüğünü gözden geçir.
 
 **Dependencies:** None.
 
@@ -32,8 +32,9 @@ or draw UI.
 - `crates/warp-station-core/src/plugin/manifest.rs` (new)
 - `crates/warp-station-core/src/plugin/ui.rs` (new)
 - `crates/warp-station-core/src/lib.rs` (`pub mod plugin;`)
+- `crates/warp-station-core/tests/plugin_contract.rs` (new, 15 sözleşme testi)
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (5 files)
 
 ## Task 2: Install local plugin packages and persist the plugin registry
 
