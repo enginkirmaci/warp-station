@@ -45,12 +45,19 @@ const ENV_PLUGIN_DATA_DIR: &str = "WARP_STATION_PLUGIN_DATA_DIR";
 /// How long the stderr logger gets to finish after the child exits.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
+/// Longest response line accepted from a plugin, in bytes. A longer line fails
+/// the exchange and tears the process down instead of letting a plugin grow
+/// the host's response buffer without bound.
+const MAX_RESPONSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Everything needed to launch one installed plugin package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginLaunch {
     /// The manifest's plugin id, passed as `WARP_STATION_PLUGIN_ID`.
     pub plugin_id: String,
-    /// The resolved executable inside the installed package.
+    /// The executable inside the installed package. A relative path is
+    /// resolved against [`package_dir`](Self::package_dir) at launch, so it
+    /// never depends on the parent process's working directory.
     pub executable: PathBuf,
     /// The installed package directory; the child's working directory.
     pub package_dir: PathBuf,
@@ -263,6 +270,7 @@ impl PluginSession {
 
     async fn spawn(&self) -> Result<PluginProcess, PluginError> {
         let launch = &self.inner.launch;
+        let executable = resolve_executable(launch)?;
         std::fs::create_dir_all(&launch.data_dir).map_err(|err| {
             PluginError::new(format!(
                 "plugin '{}' data directory {} could not be created: {err}",
@@ -271,7 +279,7 @@ impl PluginSession {
             ))
         })?;
 
-        let mut command = Command::new(&launch.executable);
+        let mut command = Command::new(&executable);
         command
             .current_dir(&launch.package_dir)
             .env(ENV_PLUGIN_ID, &launch.plugin_id)
@@ -291,7 +299,7 @@ impl PluginSession {
             PluginError::new(format!(
                 "plugin '{}' could not start {} in {}: {err}",
                 launch.plugin_id,
-                launch.executable.display(),
+                executable.display(),
                 launch.package_dir.display()
             ))
         })?;
@@ -356,16 +364,32 @@ impl PluginSession {
             })?;
 
             let mut response = Vec::new();
-            let read = process
-                .stdout
-                .read_until(b'\n', &mut response)
-                .await
-                .map_err(|err| {
-                    Failure::Broken(PluginError::new(format!(
-                        "plugin '{plugin_id}' response to request {id} could not be read: {err}"
-                    )))
-                })?;
-            if read == 0 {
+            loop {
+                let (take, complete) = {
+                    let available = process.stdout.fill_buf().await.map_err(|err| {
+                        Failure::Broken(PluginError::new(format!(
+                            "plugin '{plugin_id}' response to request {id} could not be read: {err}"
+                        )))
+                    })?;
+                    if available.is_empty() {
+                        break;
+                    }
+                    let newline = available.iter().position(|&byte| byte == b'\n');
+                    let take = newline.map_or(available.len(), |at| at + 1);
+                    if response.len().saturating_add(take) > MAX_RESPONSE_LINE_BYTES {
+                        return Err(Failure::Broken(PluginError::new(format!(
+                            "plugin '{plugin_id}' response to request {id} exceeds the {MAX_RESPONSE_LINE_BYTES} byte line limit"
+                        ))));
+                    }
+                    response.extend_from_slice(&available[..take]);
+                    (take, newline.is_some())
+                };
+                process.stdout.consume(take);
+                if complete {
+                    break;
+                }
+            }
+            if response.is_empty() {
                 let detail = match process.child.try_wait() {
                     Ok(Some(status)) => format!("exited ({status})"),
                     Ok(None) => "closed stdout".to_string(),
@@ -420,9 +444,11 @@ impl PluginSession {
 }
 
 impl PluginProcess {
-    /// Reap a child that already exited and let its stderr logger finish.
+    /// Reap a child that already exited, clean up its process group and let its
+    /// stderr logger finish.
     async fn retire(mut self) {
         drop(self.stdin.take());
+        kill_remaining_group(self.pid);
         self.finish_stderr().await;
     }
 
@@ -490,6 +516,25 @@ impl PluginProcess {
             task.abort();
         }
     }
+}
+
+/// Resolve a relative `PluginLaunch.executable` against the package directory.
+///
+/// Windows resolves a relative program name against the parent's working
+/// directory rather than the child's, so resolving here keeps both platforms
+/// on the installed package. An absolute executable is used as given.
+fn resolve_executable(launch: &PluginLaunch) -> Result<PathBuf, PluginError> {
+    if launch.executable.is_absolute() {
+        return Ok(launch.executable.clone());
+    }
+    let package_dir = std::path::absolute(&launch.package_dir).map_err(|err| {
+        PluginError::new(format!(
+            "plugin '{}' package directory {} could not be resolved: {err}",
+            launch.plugin_id,
+            launch.package_dir.display()
+        ))
+    })?;
+    Ok(package_dir.join(&launch.executable))
 }
 
 /// Reap any descendants the plugin left behind in its own process group.

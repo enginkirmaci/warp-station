@@ -105,10 +105,21 @@ impl Harness {
         read_jsonl(&self.data_dir.join("requests.jsonl"))
     }
 
+    fn descendants(&self) -> Vec<Value> {
+        read_jsonl(&self.data_dir.join("descendants.jsonl"))
+    }
+
     fn start_pids(&self) -> Vec<u64> {
         self.starts()
             .iter()
             .map(|start| start["pid"].as_u64().expect("start record has a pid"))
+            .collect()
+    }
+
+    fn descendant_pids(&self) -> Vec<u64> {
+        self.descendants()
+            .iter()
+            .map(|entry| entry["pid"].as_u64().expect("descendant record has a pid"))
             .collect()
     }
 }
@@ -476,6 +487,148 @@ async fn plugin_stop_closes_stdin_and_reaps_without_restarting() {
         harness.starts().len(),
         2,
         "a later request starts one fresh process"
+    );
+    session.stop().await.expect("stop");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_idle_exit_cleans_up_descendants() {
+    let harness = Harness::new("example-plugin");
+    harness.write_mode("spawn-descendant exit-after-reply");
+    let session = harness.session();
+
+    session.ui().await.expect("first ui");
+    let first_pid = harness.start_pids()[0];
+    let descendants = harness.descendant_pids();
+    assert_eq!(descendants.len(), 1);
+    let first_descendant = descendants[0];
+    assert!(
+        process_alive(first_descendant),
+        "the fixture started its sleeping descendant"
+    );
+    // The leader exits on its own right after replying; give it a bounded beat
+    // to become an idle exit before the next request inspects it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let view = session
+        .ui()
+        .await
+        .expect("the next request starts a fresh process");
+    assert_eq!(view["blocks"][0]["label"], "fixture idle");
+    wait_until_exited(first_descendant).await;
+    wait_until_exited(first_pid).await;
+
+    let starts = harness.starts();
+    assert_eq!(starts.len(), 2);
+    let second_pid = harness.start_pids()[1];
+    let descendants = harness.descendant_pids();
+    assert_eq!(descendants.len(), 2);
+    let second_descendant = descendants[1];
+    assert!(process_alive(second_descendant));
+
+    // The second process also exits after its reply; stop() reaps it and
+    // cleans the group it left behind.
+    session.stop().await.expect("stop");
+    wait_until_exited(second_pid).await;
+    wait_until_exited(second_descendant).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_stop_cleans_up_descendants() {
+    let harness = Harness::new("example-plugin");
+    harness.write_mode("spawn-descendant");
+    let session = harness.session();
+
+    session.ui().await.expect("ui");
+    let leader = harness.start_pids()[0];
+    let descendants = harness.descendant_pids();
+    assert_eq!(descendants.len(), 1);
+    let descendant = descendants[0];
+    assert!(process_alive(descendant));
+
+    session.stop().await.expect("stop");
+    wait_until_exited(leader).await;
+    wait_until_exited(descendant).await;
+    assert_eq!(
+        harness.starts().len(),
+        1,
+        "stop does not restart the plugin"
+    );
+}
+
+#[tokio::test]
+async fn plugin_oversized_response_line_is_rejected_and_next_request_restarts() {
+    let harness = Harness::new("example-plugin");
+    let session = harness.session();
+
+    let started = Instant::now();
+    let err = session
+        .invoke("oversized")
+        .await
+        .expect_err("a response line over the cap must fail");
+    assert!(err.message().contains("line limit"), "{err}");
+    assert!(err.message().contains("example-plugin"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the line cap is enforced within the request bound: {:?}",
+        started.elapsed()
+    );
+    let first_pid = harness.start_pids()[0];
+    wait_until_exited(first_pid).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        harness.starts().len(),
+        1,
+        "an oversized response is not restarted in the background"
+    );
+
+    let view = session
+        .ui()
+        .await
+        .expect("a fresh process serves the next request");
+    assert_eq!(view["blocks"][0]["label"], "fixture idle");
+    let starts = harness.starts();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0]["pid"], starts[1]["pid"]);
+    session.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn plugin_relative_executable_is_resolved_against_package_dir() {
+    let harness = Harness::new("example-plugin");
+    let name = format!("plugin-fixture{}", std::env::consts::EXE_SUFFIX);
+    let packaged = harness.package_dir.join(&name);
+    #[cfg(unix)]
+    {
+        // A symlink (rather than a copy) avoids ETXTBSY: another test thread
+        // forking while a fresh executable is open for writing can make
+        // execve fail with "Text file busy".
+        std::os::unix::fs::symlink(fixture_executable(), &packaged)
+            .expect("link fixture into package");
+    }
+    #[cfg(not(unix))]
+    fs::copy(fixture_executable(), &packaged).expect("copy fixture into package");
+
+    let launch = PluginLaunch::new(
+        "example-plugin",
+        PathBuf::from(&name),
+        harness.package_dir.clone(),
+        harness.data_dir.clone(),
+    );
+    let session = PluginSession::with_timeouts(launch, TEST_REQUEST_TIMEOUT, TEST_STOP_GRACE);
+
+    let view = session
+        .ui()
+        .await
+        .expect("a bare relative executable resolves inside the package dir");
+    assert_eq!(view["blocks"][0]["label"], "fixture idle");
+    let starts = harness.starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        canonical(Path::new(starts[0]["cwd"].as_str().expect("cwd string"))),
+        canonical(&harness.package_dir)
     );
     session.stop().await.expect("stop");
 }

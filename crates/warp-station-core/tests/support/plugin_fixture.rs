@@ -7,20 +7,30 @@
 //! The fixture speaks the V1 NDJSON protocol on stdin/stdout, writes its
 //! start/environment record and every received request into
 //! `WARP_STATION_PLUGIN_DATA_DIR`, and optionally logs to stderr. `invoke`
-//! actions `fail`, `hang`, `crash`, `malformed` and `wrong-id` trigger the
-//! corresponding protocol failure for the session tests. A `fixture-mode` file
-//! in the package directory can contain `ignore-eof`, `ignore-term` or
-//! `chatty-stderr` to exercise stop and stderr-draining behaviour.
+//! actions `fail`, `hang`, `crash`, `malformed`, `wrong-id` and `oversized`
+//! trigger the corresponding protocol failure for the session tests. A
+//! `fixture-mode` file in the package directory can contain `ignore-eof`,
+//! `ignore-term`, `chatty-stderr`, `spawn-descendant` or `exit-after-reply` to
+//! exercise stop, stderr-draining and process-group cleanup behaviour. A
+//! process started with `--descendant` only sleeps; the plugin leader spawns it
+//! to test descendant cleanup.
 
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
 fn main() {
+    if env::args().any(|arg| arg == "--descendant") {
+        loop {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     let plugin_id = env::var("WARP_STATION_PLUGIN_ID").unwrap_or_default();
     let package_dir = env::var("WARP_STATION_PLUGIN_DIR").unwrap_or_default();
     let data_dir = env::var("WARP_STATION_PLUGIN_DATA_DIR").unwrap_or_default();
@@ -29,6 +39,7 @@ fn main() {
     let mode = fs::read_to_string(package.join("fixture-mode")).unwrap_or_default();
     let flag = |name: &str| mode.split_whitespace().any(|word| word == name);
     let ignore_eof = flag("ignore-eof");
+    let exit_after_reply = flag("exit-after-reply");
     if flag("ignore-term") {
         ignore_sigterm();
     }
@@ -47,6 +58,10 @@ fn main() {
     if let Err(err) = append_line(&data.join("starts.jsonl"), &start) {
         eprintln!("fixture: cannot record start: {err}");
         std::process::exit(11);
+    }
+
+    if flag("spawn-descendant") {
+        spawn_descendant(&data);
     }
 
     if flag("chatty-stderr") {
@@ -117,6 +132,13 @@ fn main() {
                     }
                     continue;
                 }
+                Some("oversized") => {
+                    if let Err(err) = respond_oversized(&stdout) {
+                        eprintln!("fixture: cannot answer: {err}");
+                        std::process::exit(15);
+                    }
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -141,6 +163,9 @@ fn main() {
             eprintln!("fixture: cannot answer: {err}");
             std::process::exit(15);
         }
+        if exit_after_reply {
+            std::process::exit(0);
+        }
     }
 
     if ignore_eof {
@@ -148,6 +173,55 @@ fn main() {
             thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+const OVERSIZED_LINE_BYTES: usize = 9 * 1024 * 1024;
+
+fn respond_oversized(stdout: &io::Stdout) -> io::Result<()> {
+    let mut out = stdout.lock();
+    let chunk = [b'x'; 4096];
+    let mut remaining = OVERSIZED_LINE_BYTES;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        out.write_all(&chunk[..take])?;
+        remaining -= take;
+    }
+    out.flush()
+}
+
+fn spawn_descendant(data: &Path) {
+    let executable = match env::current_exe() {
+        Ok(executable) => executable,
+        Err(err) => {
+            eprintln!("fixture: cannot resolve own executable: {err}");
+            std::process::exit(16);
+        }
+    };
+    let child = match std::process::Command::new(executable)
+        .arg("--descendant")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("fixture: cannot start descendant: {err}");
+            std::process::exit(16);
+        }
+    };
+    let record = format!(
+        "{{\"pid\":{},\"parent\":{}}}",
+        child.id(),
+        std::process::id()
+    );
+    if let Err(err) = append_line(&data.join("descendants.jsonl"), &record) {
+        eprintln!("fixture: cannot record descendant: {err}");
+        std::process::exit(16);
+    }
+    // The descendant stays alive, orphaned in the plugin's process group,
+    // until the host cleans the group up.
+    drop(child);
 }
 
 fn respond(stdout: &io::Stdout, line: &str) -> io::Result<()> {
