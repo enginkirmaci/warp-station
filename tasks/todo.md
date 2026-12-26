@@ -104,16 +104,16 @@ package indexes, local build payloads, and known local sources. Add the
 `warp-installer packages list` command.
 
 **Acceptance criteria:**
-- [ ] `warp-installer packages list` kanonik id, tür, ad, sürüm, kaynak(lar), `installed` / `not installed`, platform ve `requires` gösterir; kurulu paketler ve bilinen kaynaklardan kullanılabilir paketler listelenir.
-- [ ] Kanal kaynağı varsayılan kanaldan veya `--channel` seçiminden okunur; suite paketleri bundle paket indeksinden, local-build paketleri suite payload'larından, local-plugin kaydı paket kaydındaki bilinen kaynaklardan gelir; kaynağı bulunamayan paket "unavailable" olarak kalır.
-- [ ] `--installed`, `--available`, `--kind app|plugin` ve `--channel NAME` filtreleri çalışır; komut salt-okunurdur, dosya/ayar değiştirmez; bilinmeyen seçenekler mevcut CLI hata sözleşmesiyle reddedilir.
-- [ ] CLI testleri temp HOME ve yerel kanal/bundle fixture'ları kullanır; plugin türü kayıtları (varsa) listelenebilir, plugin yayın kaynakları Task 9'da tamamlanır.
+- [x] `warp-installer packages list` kanonik id, tür, ad, sürüm, kaynak(lar), `installed` / `not installed`, platform ve `requires` gösterir; kurulu paketler ve bilinen kaynaklardan kullanılabilir paketler listelenir.
+- [x] Kanal kaynağı varsayılan kanaldan veya `--channel` seçiminden okunur; suite paketleri bundle paket indeksinden, local-build paketleri suite payload'larından, local-plugin kaydı paket kaydındaki bilinen kaynaklardan gelir; kaynağı bulunamayan paket "unavailable" olarak kalır.
+- [x] `--installed`, `--available`, `--kind app|plugin` ve `--channel NAME` filtreleri çalışır; komut salt-okunurdur, dosya/ayar değiştirmez; bilinmeyen seçenekler mevcut CLI hata sözleşmesiyle reddedilir.
+- [x] CLI testleri temp HOME ve yerel kanal/bundle fixture'ları kullanır; plugin türü kayıtları (varsa) listelenebilir, plugin yayın kaynakları Task 9'da tamamlanır.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: fixture HOME'da `warp-installer packages list` ve filtreleri çalıştırılır.
+- [x] `cargo test -p warp-installer` (46 unit + 13 CLI + 8 packages CLI testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: fixture HOME'da `warp-installer packages list` ve filtreleri çalıştırılır (CLI testleri + smoke).
 
 **Dependencies:** Task 2, Task 3.
 
@@ -122,8 +122,10 @@ package indexes, local build payloads, and known local sources. Add the
 - `tools/warp-installer/src/engine/cli.rs`
 - `tools/warp-installer/src/engine/mod.rs`
 - `tools/warp-installer/tests/packages.rs` (new)
+- `tools/warp-installer/src/engine/channel.rs` (`read_manifest`)
+- `tools/warp-installer/src/lib.rs` (`packages` routing)
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (6 files)
 
 ## Task 5: Implement `packages on/off` for app packages and keep legacy state in sync
 
