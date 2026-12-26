@@ -47,16 +47,16 @@ records, and atomic access to `~/.warp/packages.json`. No Installer CLI or Stati
 UI in this task.
 
 **Acceptance criteria:**
-- [ ] Kanonik `PackageId` biçimi `kind:id`; `app` / `plugin` türleri; `channel`, `suite`, `local-build`, `local-plugin` kaynakları; geçersiz kimlik/kaynak reddi; serde round-trip.
-- [ ] Paket kaydı alanları: kimlik, tür, ad, sürüm, platform, kaynak ayrıntısı, `installed`, dosyalar, çalıştırılabilir/install yolu, `requires`, yeniden kurulabilir yerel kaynak bilgisi; **aktivasyon alanı yok**.
-- [ ] `~/.warp/packages.json` `schema_version: 1`; eksik dosya boş kayıt; atomik/kilitli yazma; bozuk veya yeni sürüm dosya açık hata; bilinmeyen alanları güvenli okuma; yerel kaynak kaydı paket kapalıyken de korunur.
-- [ ] API, Installer ve Station'ın ihtiyaç duyduğu sorgu/güncelleme işlemlerini sunar; `warpui-kit-platform` gpui'sizdir; birim testleri şema, kilit ve bozuk dosya davranışını kapsar.
+- [x] Kanonik `PackageId` biçimi `kind:id`; `app` / `plugin` türleri; `channel`, `suite`, `local-build`, `local-plugin` kaynakları; geçersiz kimlik/kaynak reddi; serde round-trip.
+- [x] Paket kaydı alanları: kimlik, tür, ad, sürüm, platform, kaynak ayrıntısı, `installed`, dosyalar, çalıştırılabilir/install yolu, `requires`, yeniden kurulabilir yerel kaynak bilgisi; **aktivasyon alanı yok**.
+- [x] `~/.warp/packages.json` `schema_version: 1`; eksik dosya boş kayıt; atomik/kilitli yazma; bozuk veya yeni sürüm dosya açık hata; bilinmeyen alanları güvenli okuma; yerel kaynak kaydı paket kapalıyken de korunur.
+- [x] API, Installer ve Station'ın ihtiyaç duyduğu sorgu/güncelleme işlemlerini sunar; `warpui-kit-platform` gpui'sizdir; birim testleri şema, kilit ve bozuk dosya davranışını kapsar.
 
 **Verification:**
-- [ ] `cargo test -p warpui-kit-platform`
-- [ ] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: geçici bir HOME'da yazılan `packages.json` örneğini ve bozuk dosya hatasını incele.
+- [x] `cargo test -p warpui-kit-platform` (147 passed; doc-tests 2 passed, 1 pre-existing ignored)
+- [x] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
+- [x] `cargo fmt -p warpui-kit-platform -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, bu görevde dokunulmadı)
+- [x] Manual check: geçici bir HOME'da yazılan `packages.json` örneğini ve bozuk dosya hatasını incele (temporary-directory testleriyle doğrulandı).
 
 **Dependencies:** None.
 
