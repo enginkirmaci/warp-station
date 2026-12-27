@@ -30,7 +30,11 @@ ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "version.toml"
 LOCK_FILE = ROOT / "Cargo.lock"
 HOOKS_DIR = ".githooks"
-SKIP_DIRS = {".git", "target", "out", "dist", ".build"}
+# In-repo plugin packages under plugins/ are independent Cargo crates with
+# their own package version and lockfile; Station's version line must not
+# rewrite them. Their manifest carries the plugin package version (for
+# example plugins/pomodoro is 2.0.0).
+SKIP_DIRS = {".git", "target", "out", "dist", ".build", "plugins"}
 
 SEMVER = re.compile(
     r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
