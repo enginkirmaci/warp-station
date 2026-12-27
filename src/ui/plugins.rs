@@ -30,9 +30,10 @@ use warpui_kit_core::shell;
 /// The standard icon for a third-party plugin's rail entry.
 pub const PLUGIN_ICON: &str = "icons/icon-plugin.svg";
 
-/// The first-party plugin ids that own Station's built-in rail entry and page
-/// (Task 15 supplies their rich page). They never get a generic rail entry.
-const BUILT_IN_PLUGIN_IDS: &[&str] = &["pomodoro"];
+/// The first-party plugin ids that own Station's built-in rich rail entry and
+/// page instead of a generic plugin entry: Pomodoro keeps its own location
+/// between Summary and Tools and its own `PomodoroPage`.
+const BUILT_IN_PLUGIN_IDS: &[&str] = &[crate::store::plugins::POMODORO_PLUGIN_ID];
 
 /// How often the live view is refreshed while the page is on screen.
 const POLL: Duration = Duration::from_secs(1);

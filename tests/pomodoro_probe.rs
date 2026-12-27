@@ -4,14 +4,19 @@
 
 use gpui::TestAppContext;
 use gpui::prelude::*;
+use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use warp_station::store::Store;
 use warp_station::ui::window::MainWindow;
+use warp_station_core::plugin::{PackageId, PluginActivation};
+use warp_station_core::settings::SettingsService;
 use warpui_kit_platform::door;
+use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
 
 /// The env hooks this probe drives (`WARP_STATION_POMODORO_DIR`,
 /// `WARP_STATION_PAGE`) are process-wide, so the tests take turns.
@@ -36,21 +41,128 @@ fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
-/// Scratch settings for one probe: a stable per-test file under the temp dir,
-/// never the developer's live `~/.warp/station/settings.json`.
-fn scratch_service(
-    name: &str,
-    json: &str,
-) -> std::sync::Arc<warp_station_core::settings::SettingsService> {
-    use std::sync::atomic::AtomicU64;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!(
-        "warp-station-probe-pomodoro-{name}-{}-{seq}.json",
+fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
+/// Scratch HOME for one probe: a stable per-test directory under the temp dir,
+/// never the developer's live `~/.warp`, holding both settings and the shared
+/// package registry.
+fn scratch_home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-probe-pomodoro-{name}-{}",
         std::process::id()
     ));
-    std::fs::write(&path, json).expect("scratch settings");
-    std::sync::Arc::new(warp_station_core::settings::SettingsService::at(path))
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(home.join(".warp")).expect("scratch .warp");
+    // SAFETY: process-global env; every pomodoro probe holds ENV_LOCK.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+    home
+}
+
+fn settings_path(home: &Path) -> PathBuf {
+    home.join(".warp").join("settings.json")
+}
+
+fn settings_json(home: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(settings_path(home)).expect("read saved settings"))
+        .expect("valid settings json")
+}
+
+/// The first-party `plugin:pomodoro` install: a manifest-only app-backed package
+/// requiring `app:warp-pomodoro`, the way the Installer installs it.
+fn install_pomodoro_package(home: &Path) {
+    let dir = home
+        .join(".warp")
+        .join("station")
+        .join("plugins")
+        .join("pomodoro");
+    fs::create_dir_all(&dir).expect("create plugin package dir");
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "pomodoro",
+        "name": "Pomodoro",
+        "description": "Focus timer",
+        "version": "1.0.0",
+        "requires": ["app:warp-pomodoro"],
+        "window": true,
+    });
+    fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write plugin.json");
+    let mut record = PackageRecord::new(
+        PackageId::plugin("pomodoro").expect("plugin id"),
+        "Pomodoro",
+        "1.0.0",
+        platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    record.install_dir = Some(dir.clone());
+    record.files = vec![dir.join("plugin.json")];
+    record.requires = vec![PackageId::parse("app:warp-pomodoro").expect("requirement")];
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register plugin package");
+}
+
+fn remove_pomodoro_package(home: &Path) {
+    let id = PackageId::plugin("pomodoro").expect("plugin id");
+    PackageRegistry::open()
+        .update(|file| {
+            file.remove(&id);
+            Ok(())
+        })
+        .expect("remove plugin package");
+    let _ = fs::remove_dir_all(
+        home.join(".warp")
+            .join("station")
+            .join("plugins")
+            .join("pomodoro"),
+    );
+}
+
+fn register_app_package(id: &str) {
+    let record = PackageRecord::new(
+        PackageId::parse(id).expect("app package id"),
+        "Suite App",
+        "1.0.0",
+        platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register app package");
+}
+
+fn remove_app_package(id: &str) {
+    let id = PackageId::parse(id).expect("app package id");
+    PackageRegistry::open()
+        .update(|file| {
+            file.remove(&id);
+            Ok(())
+        })
+        .expect("remove app package");
 }
 
 /// A fake warp-pomodoro door: the family's auth handshake, a JSON snapshot as
@@ -208,13 +320,16 @@ fn serve(
     let _ = stream.write_all(format!("{frame}\n").as_bytes());
 }
 
-fn open_window<'a>(
+fn open_window_in<'a>(
     cx: &'a mut TestAppContext,
-    name: &str,
+    home: &Path,
     settings_json: &str,
 ) -> (gpui::Entity<Store>, &'a mut gpui::VisualTestContext) {
+    let path = settings_path(home);
+    fs::write(&path, settings_json).expect("scratch settings");
+    let settings = Arc::new(SettingsService::at(path.clone()));
     let (net_tx, _net_rx) = async_channel::unbounded();
-    let store = cx.new(|_cx| Store::with_settings(net_tx, scratch_service(name, settings_json)));
+    let store = cx.new(|_cx| Store::with_settings(net_tx, settings));
     let handle = store.clone();
     let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
     // a probe window opens focused like the running app; the poll follows the
@@ -222,6 +337,19 @@ fn open_window<'a>(
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     (store, cx)
+}
+
+/// The standard probe setup: a scratch HOME with `plugin:pomodoro` and its
+/// required `app:warp-pomodoro` installed, plus the given settings document.
+fn open_window<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    settings_json: &str,
+) -> (gpui::Entity<Store>, &'a mut gpui::VisualTestContext) {
+    let home = scratch_home(name);
+    install_pomodoro_package(&home);
+    register_app_package("app:warp-pomodoro");
+    open_window_in(cx, &home, settings_json)
 }
 
 /// (a) The rail reads Summary, Pomodoro, Tools, top to bottom.
@@ -590,4 +718,444 @@ fn a_stale_state_file_reads_as_not_running_with_its_last_seen(cx: &mut TestAppCo
         cx.debug_bounds("toast-stack").is_none(),
         "a closed app never toasts"
     );
+}
+
+/// (e) The rail entry and rich page belong to the installed `plugin:pomodoro`
+/// package and its required `app:warp-pomodoro`, not to a Station built-in:
+/// installing/removing either while the window is open shows and hides the
+/// section without a restart, and the app-backed plugin owns no process.
+#[gpui_kit::gpui::test]
+fn the_pomodoro_rail_and_page_require_the_installed_packages(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("package-gate");
+    register_app_package("app:warp-pomodoro");
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "no Pomodoro plugin package means no rail entry, even with the app installed"
+    );
+    assert!(cx.update_entity(&store, |s, _| s.installed_plugin("pomodoro").is_none()));
+
+    // The Installer installs plugin:pomodoro. With no activation choice and no
+    // legacy flag the V1 default is on; the app-backed plugin never starts a
+    // plugin process.
+    install_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    draw(cx);
+    let view = cx
+        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
+        .expect("the installed package is listed");
+    assert!(view.enabled, "the first-party Pomodoro defaults on");
+    assert!(view.is_active());
+    assert!(
+        view.package.app_backed,
+        "the manifest carries no executable"
+    );
+    assert!(
+        cx.update_entity(&store, |s, _| s.plugin_session("pomodoro").is_none()),
+        "an app-backed plugin never owns a PluginSession"
+    );
+    assert!(
+        !home
+            .join(".warp")
+            .join("station")
+            .join("plugin-data")
+            .join("pomodoro")
+            .exists(),
+        "activating Pomodoro starts no process or data folder"
+    );
+    assert!(cx.debug_bounds("rail-pomodoro").is_some());
+    assert!(
+        cx.debug_bounds("rail-plugin-pomodoro").is_none(),
+        "the first-party plugin gets no duplicate generic rail entry"
+    );
+
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    cx.debug_bounds("pomodoro-page")
+        .expect("the rich Pomodoro page opens");
+
+    // The required app package disappears: activation is blocked with the
+    // dependency named, the rail and page leave, and the window falls back.
+    remove_app_package("app:warp-pomodoro");
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "a missing required app hides the rail entry"
+    );
+    assert!(
+        cx.debug_bounds("pomodoro-page").is_none(),
+        "the selected Pomodoro page falls back when activation closes"
+    );
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the window falls back to Repositories"
+    );
+    let reason = cx
+        .update_entity(&store, |s, _| {
+            s.installed_plugin("pomodoro")
+                .and_then(|view| view.reason().map(str::to_string))
+        })
+        .expect("the missing app blocks activation");
+    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+
+    // Reinstalling the app restores the default-on rail without a restart.
+    register_app_package("app:warp-pomodoro");
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_some(),
+        "reinstalling the required app restores the rail entry"
+    );
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())),
+        "the default-on preference applies again"
+    );
+
+    // Removing the plugin package removes the rail and list entry.
+    remove_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    assert!(cx.debug_bounds("rail-pomodoro").is_none());
+    assert!(cx.update_entity(&store, |s, _| s.installed_plugin("pomodoro").is_none()));
+}
+
+/// Explicit `plugins.enabled` wins over the legacy flag in either direction.
+#[gpui_kit::gpui::test]
+fn explicit_plugins_enabled_overrides_the_legacy_pomodoro_preference(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("explicit-wins");
+    install_pomodoro_package(&home);
+    register_app_package("app:warp-pomodoro");
+    let (store, cx) = open_window_in(
+        cx,
+        &home,
+        r#"{
+            "schema_version": 1,
+            "pomodoro": {"enable_pomodoro": true},
+            "plugins": {"enabled": {"pomodoro": false}}
+        }"#,
+    );
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "an explicit false in plugins.enabled hides Pomodoro despite the legacy true"
+    );
+    let view = cx
+        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
+        .expect("installed");
+    assert!(!view.enabled);
+    assert_eq!(view.activation, PluginActivation::Inactive);
+    assert_eq!(
+        settings_json(&home)["plugins"]["enabled"]["pomodoro"],
+        false,
+        "reading the settings never rewrites the explicit choice"
+    );
+}
+
+/// The first-party switch in Settings writes `plugins.enabled.pomodoro`, turns
+/// the rich rail/page on and off, and leaves the legacy `enable_pomodoro` and
+/// unknown neighbours untouched.
+#[gpui_kit::gpui::test]
+fn the_pomodoro_switch_migrates_the_legacy_preference(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("legacy-migration");
+    install_pomodoro_package(&home);
+    register_app_package("app:warp-pomodoro");
+    let (store, cx) = open_window_in(
+        cx,
+        &home,
+        r#"{
+            "schema_version": 1,
+            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7}
+        }"#,
+    );
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "the legacy off preference keeps the installed Pomodoro closed"
+    );
+    let view = cx
+        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
+        .expect("installed");
+    assert!(!view.enabled);
+    assert_eq!(view.activation, PluginActivation::Inactive);
+    assert!(
+        settings_json(&home)["plugins"]
+            .get("enabled")
+            .and_then(|enabled| enabled.get("pomodoro"))
+            .is_none(),
+        "resolving the legacy default writes no activation map entry"
+    );
+
+    click(cx, "rail-settings");
+    click(cx, "settings-plugins");
+    draw(cx);
+    assert!(cx.debug_bounds("settings-row-plugin-pomodoro").is_some());
+    click(cx, "switch-Enable Pomodoro");
+    draw(cx);
+    draw(cx);
+    let saved = settings_json(&home);
+    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], true);
+    assert_eq!(
+        saved["pomodoro"]["enable_pomodoro"], false,
+        "the legacy field is preserved, not deleted or flipped"
+    );
+    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())),
+        "the switch activates the plugin immediately"
+    );
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_some(),
+        "the rail entry appears without a restart"
+    );
+    assert!(cx.debug_bounds("rail-plugin-pomodoro").is_none());
+
+    // Selecting the rich page then disabling through the Store (the same path
+    // as the switch) removes the rail/page and falls back to Repositories.
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    cx.debug_bounds("pomodoro-page")
+        .expect("the rich page opens");
+    cx.update_entity(&store, |s, cx| {
+        s.set_plugin_enabled("pomodoro", false)
+            .expect("disable the first-party plugin");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("rail-pomodoro").is_none());
+    assert!(cx.debug_bounds("pomodoro-page").is_none());
+    assert!(cx.debug_bounds("repos-list-pane").is_some());
+    let saved = settings_json(&home);
+    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], false);
+    assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
+    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+}
+
+/// Installer removal and reinstall keep the activation preference: the rail and
+/// page disappear while the package is missing and return with the remembered
+/// choice when it is installed again.
+#[gpui_kit::gpui::test]
+fn installer_removal_and_reinstall_keep_the_pomodoro_preference(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("remove-reinstall");
+    install_pomodoro_package(&home);
+    register_app_package("app:warp-pomodoro");
+    let (store, cx) = open_window_in(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"pomodoro":true}}}"#,
+    );
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("rail-pomodoro").is_some());
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    cx.debug_bounds("pomodoro-page")
+        .expect("the rich page opens");
+
+    remove_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("rail-pomodoro").is_none());
+    assert!(cx.debug_bounds("pomodoro-page").is_none());
+    assert!(cx.debug_bounds("repos-list-pane").is_some());
+    assert_eq!(
+        settings_json(&home)["plugins"]["enabled"]["pomodoro"],
+        true,
+        "the activation preference survives package removal"
+    );
+
+    install_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_some(),
+        "reinstalling the package reapplies the remembered preference"
+    );
+    assert!(cx.update_entity(&store, |s, _| {
+        s.installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())
+    }));
+    assert!(
+        cx.debug_bounds("pomodoro-page").is_none(),
+        "the reinstalled plugin waits for the rail to be selected"
+    );
+}
+
+/// The Plugins switch is the activation authority for the poll too: turning
+/// Pomodoro off while its page is open parks the poll, drops the page to
+/// Repositories and sends no verb to the running app; turning it back on
+/// restores the rail and the poll waits for the page to be selected again.
+#[gpui_kit::gpui::test]
+fn disabling_pomodoro_parks_its_poll_without_touching_the_app(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let door = FakeDoor::start();
+    // SAFETY: see the live-snapshot probe
+    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
+    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
+    let (store, cx) = open_window(cx, "disable-polls", r#"{"schema_version":1}"#);
+    match original {
+        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
+        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    }
+
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    cx.debug_bounds("pomodoro-status-Running")
+        .expect("the live page polls the door");
+    assert!(
+        door.status_polls() >= 1,
+        "the visible page polls: {:?}",
+        door.commands()
+    );
+
+    cx.update_entity(&store, |store, cx| {
+        store
+            .set_plugin_enabled("pomodoro", false)
+            .expect("disable the first-party plugin");
+        cx.notify();
+    });
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "the disabled plugin leaves the rail"
+    );
+    assert!(cx.debug_bounds("pomodoro-page").is_none());
+    assert!(cx.debug_bounds("repos-list-pane").is_some());
+    let polls_after_disable = door.status_polls();
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        door.status_polls(),
+        polls_after_disable,
+        "a disabled Pomodoro makes no poll laps"
+    );
+    assert!(
+        door.commands().iter().all(|command| command == "status"),
+        "disabling sends no Start/Pause/Reset/Skip or Focus verb: {:?}",
+        door.commands()
+    );
+
+    cx.update_entity(&store, |store, cx| {
+        store
+            .set_plugin_enabled("pomodoro", true)
+            .expect("enable the first-party plugin");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_some(),
+        "re-enabling restores the rail entry"
+    );
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        door.status_polls(),
+        polls_after_disable,
+        "the restored rail does not poll until its page is selected again"
+    );
+    click(cx, "rail-pomodoro");
+    draw(cx);
+    draw(cx);
+    assert!(
+        door.status_polls() > polls_after_disable,
+        "selecting the restored page resumes polling"
+    );
+}
+
+/// A plugin package installed without its required app is blocked with the
+/// missing dependency named; enabling writes nothing and no process starts.
+#[test]
+fn a_missing_app_package_blocks_pomodoro_activation() {
+    let _guard = env_guard();
+    let home = scratch_home("missing-app");
+    install_pomodoro_package(&home);
+    let path = settings_path(&home);
+    fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
+    let settings = Arc::new(SettingsService::at(path.clone()));
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let mut store = Store::with_settings(net_tx, settings);
+
+    let view = store.installed_plugin("pomodoro").expect("installed");
+    assert!(view.enabled, "the first-party plugin defaults on");
+    let PluginActivation::Blocked { reason } = &view.activation else {
+        panic!(
+            "a missing app package must block activation, got {:?}",
+            view.activation
+        );
+    };
+    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+    let err = store
+        .set_plugin_enabled("pomodoro", true)
+        .expect_err("a missing app package rejects activation");
+    assert!(err.contains("app:warp-pomodoro"), "{err}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read settings"))
+            .expect("valid settings");
+    assert!(
+        saved["plugins"]
+            .get("enabled")
+            .and_then(|enabled| enabled.get("pomodoro"))
+            .is_none(),
+        "a rejected enable writes no activation entry"
+    );
+    assert!(store.plugin_session("pomodoro").is_none());
+    assert!(
+        !home
+            .join(".warp")
+            .join("station")
+            .join("plugin-data")
+            .join("pomodoro")
+            .exists(),
+        "a blocked app-backed plugin starts nothing"
+    );
+
+    register_app_package("app:warp-pomodoro");
+    assert!(store.refresh_plugins());
+    let view = store.installed_plugin("pomodoro").expect("still installed");
+    assert_eq!(view.activation, PluginActivation::Active);
+    assert!(store.plugin_session("pomodoro").is_none());
 }

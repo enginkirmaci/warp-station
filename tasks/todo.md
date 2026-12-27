@@ -486,19 +486,19 @@ gets its activation switch in Plugins, keeps the rich page/passive behavior, and
 old Suite apps toggle is removed with the legacy preference migrated.
 
 **Acceptance criteria:**
-- [ ] `plugin:pomodoro` yalnızca kurulu olduğunda Plugins'te görünür; Plugins anahtarı `plugins.enabled.pomodoro` yazar, rail/sayfa/poll'u yönetir; `app:warp-pomodoro` kurulu değilse etkinleştirme açık hatayla engellenir.
-- [ ] Pomodoro'nun zengin sayfası, pasif seçim davranışı, Start/Pause/Skip/Reset, "Open Pomodoro", kendi penceresi, veri yolu ve pasif plugin süreci V1'deki gibi kalır; rail'de tek giriş vardır.
-- [ ] Suite apps'tan "Enable Pomodoro" satırı kaldırılır; bölüm açıklaması Notes/SnapIt'i anar; eski `pomodoro.enable_pomodoro` tercihi yeni aktivasyon haritasına taşınır; bu tercih yoksa V1'deki varsayılan açık davranışı korunur (Pomodoro dışındaki yeni plugin paketleri kayıt yoksa pasiftir).
-- [ ] Installer paket kaldırması/yeniden kurulumu ve Station aktivasyonu arasında tutarlılık; `tests/pomodoro_probe.rs` ve `tests/settings_probe.rs` güncellenmiş haliyle geçer; eski ayar testleri kaldırılmış/eski satır yok.
+- [x] `plugin:pomodoro` yalnızca kurulu olduğunda Plugins'te görünür; Plugins anahtarı `plugins.enabled.pomodoro` yazar, rail/sayfa/poll'u yönetir; `app:warp-pomodoro` kurulu değilse etkinleştirme açık hatayla engellenir.
+- [x] Pomodoro'nun zengin sayfası, pasif seçim davranışı, Start/Pause/Skip/Reset, "Open Pomodoro", kendi penceresi, veri yolu ve pasif plugin süreci V1'deki gibi kalır; rail'de tek giriş vardır.
+- [x] Suite apps'tan "Enable Pomodoro" satırı kaldırılır; bölüm açıklaması Notes/SnapIt'i anar; eski `pomodoro.enable_pomodoro` tercihi yeni aktivasyon haritasına taşınır; bu tercih yoksa V1'deki varsayılan açık davranışı korunur (Pomodoro dışındaki yeni plugin paketleri kayıt yoksa pasiftir).
+- [x] Installer paket kaldırması/yeniden kurulumu ve Station aktivasyonu arasında tutarlılık; `tests/pomodoro_probe.rs` ve `tests/settings_probe.rs` güncellenmiş haliyle geçer; eski ayar testleri kaldırılmış/eski satır yok.
 
 **Verification:**
-- [ ] `cargo test --locked --test pomodoro_probe`
-- [ ] `cargo test --locked --test settings_probe`
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'da Pomodoro paketi kurulu/kapalı/etkin durumlarını ve eski ayar geçişini gözle.
+- [x] `cargo test --locked --test pomodoro_probe` (15 test geçti)
+- [x] `cargo test --locked --test settings_probe` (26 test geçti)
+- [x] `cargo test --locked --test plugin_probe` (47 test geçti; tam app suite de geçti)
+- [x] `cargo build --locked`
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --locked --all-targets -- -D warnings`
+- [x] Manual check: scratch HOME'da Pomodoro paketi kurulu/kapalı/etkin durumlarını ve eski ayar geçişini gözle (probe fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 8, Task 11, Task 12, Task 13, Task 14.
 
@@ -508,8 +508,10 @@ old Suite apps toggle is removed with the legacy preference migrated.
 - `src/ui/settings.rs`
 - `tests/pomodoro_probe.rs`
 - `tests/settings_probe.rs`
+- `tests/plugin_probe.rs` (generic rail/rollback interactions)
+- `src/ui/plugins.rs`, `crates/warp-station-core/src/settings.rs` (comment-only)
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Medium (8 files)
 
 ## Checkpoint D: Station experience
 
@@ -528,16 +530,16 @@ shared `~/.warp/packages.json` contract, plugin package format/publish/suite rel
 and the legacy-bundle behavior.
 
 **Acceptance criteria:**
-- [ ] `tools/warp-installer/README.md` yeni `packages` komutlarını, bayrakları, kaynak seçimini, `on/off` anlamını, bağımlılık/`off` reddini ve close-prompt/`--yes` davranışını örneklerle anlatır.
-- [ ] `docs/agents/delivery.md` güncel niyet→komut tablosunu, paket kaydı/senkron kurallarını, uygulama kipi sınırlarını ve legacy bundle davranışını içerir; eski "tek kurulum kipi" anlatısı yeni modelle çelişmez.
-- [ ] `docs/agents/settings-schema.md` `~/.warp/packages.json` sahibi/şekli, kanal manifesti `plugins` alanı, suite paket indeksi ve `local-plugin` kaynak kaydını belgeler; `README.md` (warp-suite) paket/plugin yaşam döngüsü özetini günceller.
-- [ ] Doküman örnekleri `warp-installer --help` ve gerçek komut/çıktı davranışıyla tutarlıdır; yeni bir GUI/Station Packages ekranı varmış gibi anlatım yapılmaz.
+- [x] `tools/warp-installer/README.md` yeni `packages` komutlarını, bayrakları, kaynak seçimini, `on/off` anlamını, bağımlılık/`off` reddini ve close-prompt/`--yes` davranışını örneklerle anlatır.
+- [x] `docs/agents/delivery.md` güncel niyet→komut tablosunu, paket kaydı/senkron kurallarını, uygulama kipi sınırlarını ve legacy bundle davranışını içerir; eski "tek kurulum kipi" anlatısı yeni modelle çelişmez.
+- [x] `docs/agents/settings-schema.md` `~/.warp/packages.json` sahibi/şekli, kanal manifesti `plugins` alanı, suite paket indeksi ve `local-plugin` kaynak kaydını belgeler; `README.md` (warp-suite) paket/plugin yaşam döngüsü özetini günceller.
+- [x] Doküman örnekleri `warp-installer --help` ve gerçek komut/çıktı davranışıyla tutarlıdır; yeni bir GUI/Station Packages ekranı varmış gibi anlatım yapılmaz.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo test -p warpui-kit-platform`
-- [ ] `python3 scripts/meta/version.py check`
-- [ ] Manual check: dokümanlardaki komutları fixture HOME'da çalıştırıp çıktı/`--help` ile karşılaştır.
+- [x] `cargo test -p warp-installer` (54 unit + 13 CLI + 42 packages + 31 plugins testi geçti)
+- [x] `cargo test -p warpui-kit-platform` (153 test geçti)
+- [x] `python3 scripts/meta/version.py check`
+- [x] Manual check: dokümanlardaki komutları fixture HOME'da çalıştırıp çıktı/`--help` ile karşılaştır.
 
 **Dependencies:** Task 9, Task 15.
 

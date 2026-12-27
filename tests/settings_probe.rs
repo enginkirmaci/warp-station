@@ -172,6 +172,52 @@ fn write_installed_plugin(
     dir
 }
 
+/// An installed app-backed plugin package (manifest-only, no executable), the
+/// shape of the first-party `plugin:pomodoro`.
+fn write_app_backed_plugin(
+    home: &Path,
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+) -> PathBuf {
+    let dir = home.join(".warp").join("station").join("plugins").join(id);
+    write_plugin_manifest(&dir, id, name, version, requires, None);
+    let mut record = PackageRecord::new(
+        PackageId::plugin(id).expect("plugin package id"),
+        name,
+        version,
+        platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    record.install_dir = Some(dir.clone());
+    record.files = vec![dir.join("plugin.json")];
+    record.requires = requires
+        .iter()
+        .map(|required| PackageId::parse(required).expect("requirement id"))
+        .collect();
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register app-backed plugin");
+    dir
+}
+
+fn remove_plugin_package(home: &Path, id: &str) {
+    let package_id = PackageId::plugin(id).expect("plugin package id");
+    PackageRegistry::open()
+        .update(|file| {
+            file.remove(&package_id);
+            Ok(())
+        })
+        .expect("remove plugin package");
+    let _ = std::fs::remove_dir_all(home.join(".warp").join("station").join("plugins").join(id));
+}
+
 /// A source folder a user hands to Add plugin: manifest plus executable,
 /// outside Station's installed plugin root.
 fn write_plugin_source(home: &Path, id: &str, name: &str, version: &str) -> PathBuf {
@@ -2465,7 +2511,10 @@ fn suite_apps_rows_follow_installed_app_packages_and_keep_preferences(cx: &mut T
             .is_some(),
         "the notes field comes with its switch"
     );
-    assert!(wcx.debug_bounds("settings-row-Enable Pomodoro").is_some());
+    assert!(
+        wcx.debug_bounds("settings-row-Enable Pomodoro").is_none(),
+        "installing app:warp-pomodoro never brings back a Suite apps row"
+    );
     if cfg!(windows) {
         assert!(
             wcx.debug_bounds("settings-row-Start SnapIt automatically")
@@ -2532,6 +2581,162 @@ fn suite_apps_rows_follow_installed_app_packages_and_keep_preferences(cx: &mut T
         "the legacy Pomodoro preference stays untouched"
     );
     assert_eq!(settings_json(&scratch)["pomodoro"]["later_pomodoro"], 7);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The first-party `plugin:pomodoro` is a Plugins row with an activation
+/// switch: the legacy `pomodoro.enable_pomodoro` value seeds the switch until
+/// the user chooses, the switch writes `plugins.enabled.pomodoro` and preserves
+/// the old flag, and Installer remove/reinstall keeps the stored choice.
+#[gpui_kit::gpui::test]
+fn first_party_pomodoro_is_managed_from_plugins_and_migrates_the_legacy_setting(
+    cx: &mut TestAppContext,
+) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("pomodoro-plugins");
+    register_app_package(&home, "app:warp-pomodoro");
+    write_app_backed_plugin(
+        &home,
+        "pomodoro",
+        "Pomodoro",
+        "1.0.0",
+        &["app:warp-pomodoro"],
+    );
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(
+        &scratch,
+        r#"{
+            "schema_version": 1,
+            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7}
+        }"#,
+    )
+    .expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-apps");
+    assert!(
+        wcx.debug_bounds("settings-row-Enable Pomodoro").is_none(),
+        "the removed Suite apps row never returns"
+    );
+    click(&mut wcx, "settings-plugins");
+
+    assert!(
+        wcx.debug_bounds("settings-row-plugin-pomodoro").is_some(),
+        "the installed first-party plugin is listed in Plugins"
+    );
+    assert!(
+        wcx.debug_bounds("switch-Enable Pomodoro").is_some(),
+        "the first-party plugin has an activation switch"
+    );
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| !view.enabled && !view.is_active())),
+        "the legacy off preference seeds the switch off"
+    );
+
+    // Flipping the switch migrates the choice into plugins.enabled and keeps
+    // the legacy field and unknown neighbours untouched.
+    click(&mut wcx, "switch-Enable Pomodoro");
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    let saved = settings_json(&scratch);
+    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], true);
+    assert_eq!(
+        saved["pomodoro"]["enable_pomodoro"], false,
+        "the legacy preference stays preserved"
+    );
+    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.enabled && view.is_active())),
+        "the switch activates the first-party plugin"
+    );
+
+    // Removing the required app keeps the row and shows the block reason.
+    remove_app_package(&home, "app:warp-pomodoro");
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.debug_bounds("settings-row-plugin-pomodoro").is_some(),
+        "the installed plugin still has its row while its app is missing"
+    );
+    let reason = wcx
+        .update_entity(&store, |s, _| {
+            s.installed_plugin("pomodoro")
+                .and_then(|view| view.reason().map(str::to_string))
+        })
+        .expect("missing app blocks activation");
+    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+
+    // Reinstalling the app reactivates the remembered choice.
+    register_app_package(&home, "app:warp-pomodoro");
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())),
+        "the required app reopens activation with the saved choice"
+    );
+
+    // Removing the plugin package removes its row; the activation preference
+    // survives and is applied when the package returns.
+    remove_plugin_package(&home, "pomodoro");
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.debug_bounds("settings-row-plugin-pomodoro").is_none(),
+        "a removed plugin package leaves Plugins"
+    );
+    assert_eq!(
+        settings_json(&scratch)["plugins"]["enabled"]["pomodoro"],
+        true,
+        "the activation choice survives package removal"
+    );
+
+    write_app_backed_plugin(
+        &home,
+        "pomodoro",
+        "Pomodoro",
+        "1.0.0",
+        &["app:warp-pomodoro"],
+    );
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.debug_bounds("settings-row-plugin-pomodoro").is_some(),
+        "reinstalling the package brings its row back"
+    );
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())),
+        "the remembered activation is applied on reinstall"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

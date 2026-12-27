@@ -22,7 +22,11 @@ use warp_station_core::plugin::{
     PLUGIN_MANIFEST_FILE, PackageId, PackageSnapshot, PluginActivation, PluginLaunch,
     PluginManifest, PluginPackage, PluginRoots, PluginSession, RegistryState,
 };
+use warp_station_core::settings::AppSettings;
 use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
+
+/// The reserved id of the first-party Pomodoro plugin package.
+pub const POMODORO_PLUGIN_ID: &str = "pomodoro";
 
 /// The tokio runtime that owns plugin process sessions.
 ///
@@ -48,8 +52,10 @@ pub fn plugin_runtime() -> &'static tokio::runtime::Runtime {
 pub struct InstalledPlugin {
     /// The package view read from the registry record and its `plugin.json`.
     pub package: PluginPackage,
-    /// Station's activation preference from `plugins.enabled` (false when
-    /// absent). For a third-party plugin, only an explicit `true` enables it.
+    /// Station's effective activation preference: an explicit `plugins.enabled`
+    /// choice wins; otherwise the first-party `pomodoro` plugin falls back to
+    /// the legacy `pomodoro.enable_pomodoro` value (default true), while every
+    /// other plugin is off.
     pub enabled: bool,
     /// The effective activation. `Active` requires the preference, a healthy
     /// package, installed requirements and an available runtime (executable or
@@ -172,12 +178,7 @@ impl Store {
         let mut desired = BTreeMap::new();
         if snapshot.is_ready() {
             for package in snapshot.installed_plugins() {
-                let enabled = settings
-                    .plugins
-                    .enabled
-                    .get(&package.plugin_id)
-                    .copied()
-                    .unwrap_or(false);
+                let enabled = enabled_preference(&settings, &package.plugin_id);
                 let (activation, launch) =
                     activation_for(&package, &snapshot, enabled, plugin_has_adapter(&package));
                 if let (PluginActivation::Active, Some(launch)) = (&activation, launch) {
@@ -260,6 +261,17 @@ impl Store {
             .iter()
             .filter(|view| view.is_active())
             .collect()
+    }
+
+    /// Whether the installed first-party Pomodoro plugin is effectively active.
+    ///
+    /// This is the single activation authority for the rich Pomodoro rail
+    /// entry, page and poll: it requires the installed plugin package, its
+    /// required `app:warp-pomodoro` package, the built-in adapter and the
+    /// resolved activation preference.
+    pub fn pomodoro_active(&self) -> bool {
+        self.installed_plugin(POMODORO_PLUGIN_ID)
+            .is_some_and(InstalledPlugin::is_active)
     }
 
     /// Enable or disable an installed plugin, validating activation first.
@@ -472,12 +484,25 @@ impl Store {
     }
 }
 
-/// The app-backed plugin ids Station has a built-in runtime adapter for.
-///
-/// Task 15 adds the first-party Pomodoro adapter here; until an id is listed,
-/// its app-backed package cannot be activated and the view reports the clear
+/// The app-backed plugin ids Station has a built-in runtime adapter for. An
+/// app-backed package whose id is absent stays blocked with the clear
 /// missing-adapter reason instead of starting a process.
-const BUILT_IN_PLUGIN_ADAPTERS: &[&str] = &[];
+const BUILT_IN_PLUGIN_ADAPTERS: &[&str] = &[POMODORO_PLUGIN_ID];
+
+/// Resolve a plugin's activation preference from Station settings.
+///
+/// An explicit `plugins.enabled` entry always wins. The first-party Pomodoro
+/// plugin keeps V1's `pomodoro.enable_pomodoro` preference as its fallback
+/// (absent means enabled); every other plugin is off until explicitly enabled.
+/// Reading the preference never writes settings: the legacy field and any
+/// plugin without an explicit choice stay untouched until the user flips a
+/// switch or calls [`Store::set_plugin_enabled`].
+fn enabled_preference(settings: &AppSettings, plugin_id: &str) -> bool {
+    if let Some(enabled) = settings.plugins.enabled.get(plugin_id) {
+        return *enabled;
+    }
+    plugin_id == POMODORO_PLUGIN_ID && settings.pomodoro.enable_pomodoro
+}
 
 fn plugin_has_adapter(package: &PluginPackage) -> bool {
     BUILT_IN_PLUGIN_ADAPTERS.contains(&package.plugin_id.as_str())

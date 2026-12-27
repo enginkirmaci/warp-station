@@ -3591,12 +3591,10 @@ impl MainWindow {
             .iter()
             .filter(|repo| !repo.is_archived() && crate::store::projection::needs_attention(repo))
             .count();
-        // the Pomodoro rail item follows its own switch; a saved off hides the
-        // section without touching anything else
-        let pomodoro_enabled = self
-            .store
-            .read(cx)
-            .settings_with(|settings| settings.pomodoro.enable_pomodoro);
+        // The Pomodoro rail item follows the installed first-party plugin's
+        // activation; a missing package/app or a saved off hides the section
+        // without touching anything else.
+        let pomodoro_enabled = self.store.read(cx).pomodoro_active();
         let active_plugins = plugins::rail_plugins(self.store.read(cx));
         let mut rail = shell::rail()
             .debug_selector(|| "app-rail".into())
@@ -3675,14 +3673,10 @@ impl MainWindow {
     }
 
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        // a saved-off Pomodoro section falls back to Repos, like a tool whose
-        // switch turned off; the page parks its poll whenever it leaves screen
-        if self.section == Section::Pomodoro
-            && !self
-                .store
-                .read(cx)
-                .settings_with(|settings| settings.pomodoro.enable_pomodoro)
-        {
+        // An inactive first-party Pomodoro (disabled, package/app missing or
+        // blocked) falls back to Repos; the page parks its poll whenever it
+        // leaves screen.
+        if self.section == Section::Pomodoro && !self.store.read(cx).pomodoro_active() {
             self.section = Section::Repos;
         }
         // A plugin that was disabled, removed or lost a required package takes

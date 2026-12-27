@@ -489,10 +489,11 @@ impl Default for PomodoroSettings {
 /// the shared package registry (`~/.warp/packages.json`), never from this
 /// file; this section only remembers the user's activation choices. Installer
 /// never writes it. A missing key means inactive for a third-party plugin;
-/// Task 15 carries the first-party Pomodoro fallback to `pomodoro.enable_pomodoro`
-/// and keeps that old field in the file. Unknown keys (including the retired
-/// V1 `installed` list) are preserved by the settings store's unknown-field
-/// carry-through.
+/// Station's activation resolution falls back to the legacy
+/// `pomodoro.enable_pomodoro` (default true) for the first-party Pomodoro
+/// plugin and keeps that old field in the file. Unknown keys (including the
+/// retired V1 `installed` list) are preserved by the settings store's
+/// unknown-field carry-through.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct PluginsSettings {

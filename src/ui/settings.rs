@@ -128,7 +128,7 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 11] = [
         "Apps and tools",
         "settings-apps",
         "Suite apps",
-        "Notes, Pomodoro and SnapIt",
+        "Notes and SnapIt",
     ),
     (
         Section::Plugins,
@@ -220,8 +220,6 @@ pub struct SettingsPage {
     // Notes (warp-notes)
     notes_store_path: Entity<InputState>,
     warp_notes_enabled: bool,
-    // Pomodoro (warp-pomodoro)
-    pomodoro_enabled: bool,
     // Plugins (installed packages from the shared registry)
     plugin_folder: Entity<InputState>,
     plugin_error: Option<String>,
@@ -923,7 +921,6 @@ impl SettingsPage {
             model_picker,
             variant_picker,
             warp_notes_enabled: settings.warp_notes.enable_warp_notes,
-            pomodoro_enabled: settings.pomodoro.enable_pomodoro,
             plugin_folder: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Folder containing plugin.json")),
             plugin_error: None,
@@ -1212,7 +1209,6 @@ impl SettingsPage {
         let warp_enabled = self.warp_enabled;
         let variant = Self::value(&self.variant, cx);
         let warp_notes_enabled = self.warp_notes_enabled;
-        let pomodoro_enabled = self.pomodoro_enabled;
         let branch_prefix = Self::value(&self.branch_name_prefix, cx);
         let group_by_root = self.group_by_root;
         let group_depth = self.group_depth;
@@ -1271,7 +1267,6 @@ impl SettingsPage {
                 s.warp_agent.harness = harness;
                 s.warp_agent.variant = (!variant.trim().is_empty()).then_some(variant);
                 s.warp_notes.enable_warp_notes = warp_notes_enabled;
-                s.pomodoro.enable_pomodoro = pomodoro_enabled;
                 s.opencode.model = model;
                 s.repos.enable_github = flags.7;
                 s.repos.github_executable = github_exe;
@@ -2417,13 +2412,13 @@ impl SettingsPage {
                 // The suite's siblings are activation of installed app
                 // packages: a row exists only while its app package is
                 // installed, and its saved preference survives an uninstall so
-                // the reinstall restores it. Pomodoro's row stays until Task 15
-                // moves it to the first-party plugin package.
-                let (notes_installed, pomodoro_installed, snapit_installed) = {
+                // the reinstall restores it. Pomodoro is no longer a Suite app
+                // row: its first-party plugin package in Plugins owns the app
+                // dependency and the activation switch.
+                let (notes_installed, snapit_installed) = {
                     let store = self.store.read(cx);
                     (
                         app_package_installed(store, "warp-notes"),
-                        app_package_installed(store, "warp-pomodoro"),
                         app_package_installed(store, "warp-snapit"),
                     )
                 };
@@ -2449,20 +2444,6 @@ impl SettingsPage {
                             cx,
                         )],
                         !self.warp_notes_enabled,
-                    );
-                }
-                if pomodoro_installed {
-                    rows.switch_row(
-                        "set-pomodoro",
-                        "Enable Pomodoro",
-                        "settings-row-Enable Pomodoro".to_string(),
-                        self.pomodoro_enabled,
-                        rows.is_empty(),
-                        cx.listener(|this, _, _, cx| {
-                            this.pomodoro_enabled = !this.pomodoro_enabled;
-                            this.save(cx);
-                            cx.notify();
-                        }),
                     );
                 }
                 if cfg!(windows) && snapit_installed {
@@ -3527,5 +3508,18 @@ mod tests {
             desc.contains("requires missing package(s): app:missing"),
             "the Store's reason is part of the row: {desc}"
         );
+    }
+
+    /// First-party Pomodoro moved to Plugins: the Suite apps section only
+    /// names Notes and SnapIt.
+    #[test]
+    fn suite_apps_description_names_notes_and_snapit_not_pomodoro() {
+        let hint = SECTIONS
+            .iter()
+            .find(|entry| entry.0 == Section::SuiteApps)
+            .map(|entry| entry.4)
+            .expect("Suite apps is a section");
+        assert_eq!(hint, "Notes and SnapIt");
+        assert!(!hint.contains("Pomodoro"), "{hint}");
     }
 }

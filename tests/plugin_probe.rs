@@ -388,6 +388,22 @@ fn install_executable_plugin_with_window(
     dir
 }
 
+/// Write an app-backed manifest-only plugin package (no executable) and its
+/// installed registry record: the shape of the first-party `plugin:pomodoro`.
+fn install_app_backed_plugin(
+    home: &ScratchHome,
+    id: &str,
+    name: &str,
+    requires: &[&str],
+) -> PathBuf {
+    let dir = home.plugin_path(id);
+    write_manifest(&dir, id, name, "1.0.0", requires, None, true);
+    let mut record = plugin_record(home, id, name, "1.0.0", requires);
+    record.files = vec![dir.join("plugin.json")];
+    register(home, record);
+    dir
+}
+
 /// Rewrite an installed package's manifest and registry record in place, the
 /// way an Installer upgrade or same-version replacement replaces a package.
 fn rewrite_plugin_package(
@@ -1291,6 +1307,110 @@ fn an_app_backed_plugin_is_blocked_without_an_adapter_and_owns_no_session() {
 }
 
 #[test]
+fn first_party_pomodoro_activates_through_its_built_in_adapter_without_a_session() {
+    let home = ScratchHome::new();
+    register(&home, app_record("app:warp-pomodoro"));
+    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+
+    let view = probe
+        .installed_plugin("pomodoro")
+        .expect("the app-backed Pomodoro package is installed");
+    assert!(
+        view.package.app_backed,
+        "the manifest carries no executable"
+    );
+    assert_eq!(
+        view.requires(),
+        &[PackageId::parse("app:warp-pomodoro").unwrap()]
+    );
+    assert!(
+        view.enabled,
+        "the first-party plugin falls back to the V1 default on"
+    );
+    assert_eq!(
+        view.activation,
+        PluginActivation::Active,
+        "the built-in Pomodoro adapter makes the installed package activatable"
+    );
+    assert!(
+        probe.plugin_session("pomodoro").is_none(),
+        "the built-in adapter is passive and never owns a PluginSession"
+    );
+    assert!(
+        !home.plugin_data_path("pomodoro").exists(),
+        "activating Pomodoro starts no plugin process"
+    );
+
+    // The explicit choices are stored in plugins.enabled.
+    probe
+        .set_plugin_enabled("pomodoro", false)
+        .expect("disable");
+    assert_eq!(
+        probe.settings_json()["plugins"]["enabled"]["pomodoro"],
+        false
+    );
+    assert_eq!(
+        probe.installed_plugin("pomodoro").unwrap().activation,
+        PluginActivation::Inactive
+    );
+    probe.set_plugin_enabled("pomodoro", true).expect("enable");
+    assert_eq!(
+        probe.settings_json()["plugins"]["enabled"]["pomodoro"],
+        true
+    );
+    assert_eq!(
+        probe.installed_plugin("pomodoro").unwrap().activation,
+        PluginActivation::Active
+    );
+    assert!(
+        probe.plugin_session("pomodoro").is_none(),
+        "enabling the app-backed plugin still owns no session"
+    );
+}
+
+#[test]
+fn first_party_pomodoro_activation_is_blocked_without_its_app_package() {
+    let home = ScratchHome::new();
+    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+
+    let view = probe.installed_plugin("pomodoro").expect("installed");
+    assert!(view.enabled, "the first-party plugin defaults on");
+    let PluginActivation::Blocked { reason } = &view.activation else {
+        panic!(
+            "the missing app package must block activation, got {:?}",
+            view.activation
+        );
+    };
+    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+    assert!(
+        probe.plugin_session("pomodoro").is_none(),
+        "a blocked app-backed plugin owns no session"
+    );
+    let err = probe
+        .set_plugin_enabled("pomodoro", true)
+        .expect_err("the missing app package rejects activation");
+    assert!(err.contains("app:warp-pomodoro"), "{err}");
+    assert!(
+        probe.settings_json()["plugins"]
+            .get("enabled")
+            .and_then(|enabled| enabled.get("pomodoro"))
+            .is_none(),
+        "a rejected enable writes no activation entry"
+    );
+    assert!(!home.plugin_data_path("pomodoro").exists());
+
+    // The Installer installs the required app package; the default-on
+    // preference activates the plugin without a process.
+    register(&home, app_record("app:warp-pomodoro"));
+    assert!(probe.refresh_plugins());
+    let view = probe.installed_plugin("pomodoro").unwrap();
+    assert_eq!(view.activation, PluginActivation::Active);
+    assert!(probe.plugin_session("pomodoro").is_none());
+}
+
+#[test]
 fn activation_writes_only_plugins_enabled_and_keeps_existing_settings() {
     let home = ScratchHome::new();
     install_executable_plugin(&home, "focus-timer", &[]);
@@ -1320,7 +1440,7 @@ fn activation_writes_only_plugins_enabled_and_keeps_existing_settings() {
     );
     assert_eq!(
         saved["pomodoro"]["enable_pomodoro"], false,
-        "Task 15 still needs the old Pomodoro flag"
+        "the legacy Pomodoro flag survives activation writes"
     );
     assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
     assert_eq!(saved["future_section"]["flag"], true);
@@ -1403,6 +1523,8 @@ fn opening_settings_refreshes_the_package_registry(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext) {
     let home = ScratchHome::new();
+    register(&home, app_record("app:warp-pomodoro"));
+    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
     install_executable_plugin(&home, "alpha", &[]);
     install_executable_plugin(&home, "beta", &[]);
     install_executable_plugin(&home, "inactive", &[]);
@@ -1438,6 +1560,10 @@ fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext
         cx.debug_bounds("rail-plugin-broken").is_none(),
         "a blocked plugin has no rail entry"
     );
+    assert!(
+        cx.debug_bounds("rail-plugin-pomodoro").is_none(),
+        "the first-party Pomodoro has no generic plugin rail entry"
+    );
 
     let summary = cx.debug_bounds("rail-summary").expect("the Summary item");
     let pomodoro = cx.debug_bounds("rail-pomodoro").expect("the Pomodoro item");
@@ -1472,6 +1598,8 @@ fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext
 #[gpui::test]
 fn active_plugins_take_the_rail_position_when_pomodoro_is_off(cx: &mut TestAppContext) {
     let home = ScratchHome::new();
+    register(&home, app_record("app:warp-pomodoro"));
+    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
     install_executable_plugin(&home, "alpha", &[]);
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
