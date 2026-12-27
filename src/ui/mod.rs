@@ -40,6 +40,7 @@ use gpui::{
     Animation, AnimationExt as _, Div, FontWeight, IntoElement, SharedString, Styled, Window, div,
     px,
 };
+use gpui_kit::TestSupportExt as _;
 
 /// The destructive action: `danger` fill with `on-danger` text, so it never
 /// reads as the surface's ordinary primary. `id` is the element id and the
@@ -427,6 +428,7 @@ fn plain_button(
         .text_color(theme::text())
         .when(!enabled, |d| d.opacity(0.45))
         .child(label)
+        .test_support()
         .into_any_element()
 }
 

@@ -720,3 +720,93 @@ async fn plugin_missing_executable_is_reported_without_starting_a_process() {
     assert!(harness.starts().is_empty());
     session.stop().await.expect("stop after a failed spawn");
 }
+
+#[tokio::test]
+async fn retiring_a_session_stops_its_process_and_retires_every_clone() {
+    let harness = Harness::new("example-plugin");
+    let session = harness.session();
+    let clone = session.clone();
+    session.ui().await.expect("ui");
+    let pid = harness.start_pids()[0];
+
+    session.retire().await.expect("retire");
+    assert!(session.is_retired());
+    assert!(clone.is_retired());
+    let err = clone
+        .ui()
+        .await
+        .expect_err("a retired clone must not respawn the process");
+    assert!(err.message().contains("retired"), "{err}");
+    assert_eq!(
+        harness.starts().len(),
+        1,
+        "the retired clone started no second process"
+    );
+    assert_eq!(harness.requests().len(), 1);
+    wait_until_exited(pid).await;
+    session.stop().await.expect("retire is idempotent");
+}
+
+#[tokio::test]
+async fn retiring_a_session_before_any_request_never_starts_a_process() {
+    let harness = Harness::new("example-plugin");
+    let session = harness.session();
+    let clone = session.clone();
+
+    session.retire().await.expect("retire without a process");
+    assert!(clone.is_retired());
+    let err = clone
+        .invoke("start")
+        .await
+        .expect_err("a retired session rejects every request");
+    assert!(err.message().contains("retired"), "{err}");
+    let err = session
+        .open_window()
+        .await
+        .expect_err("a retired session rejects open_window");
+    assert!(err.message().contains("retired"), "{err}");
+    assert!(harness.starts().is_empty());
+    assert!(!harness.data_dir.exists());
+}
+
+#[tokio::test]
+async fn replacing_a_session_waits_for_the_old_process_to_stop() {
+    let harness = Harness::new("example-plugin");
+    harness.write_mode("ignore-eof");
+    let stop_grace = Duration::from_millis(150);
+    let old = harness.session_with_timeouts(TEST_REQUEST_TIMEOUT, stop_grace);
+    old.ui().await.expect("old ui");
+    let old_pid = harness.start_pids()[0];
+
+    let new = PluginSession::replacing(harness.launch.clone(), old.clone());
+    assert!(
+        old.is_retired(),
+        "replacing retires the old session at once"
+    );
+    let err = old
+        .ui()
+        .await
+        .expect_err("the replaced session never serves another request");
+    assert!(err.message().contains("retired"), "{err}");
+    assert_eq!(harness.starts().len(), 1);
+
+    let started = Instant::now();
+    let view = new.ui().await.expect("the replacement answers ui");
+    assert_eq!(view["blocks"][0]["label"], "fixture idle");
+    assert!(
+        started.elapsed() >= stop_grace,
+        "the replacement waited for the old process's grace: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        harness.starts().len(),
+        2,
+        "the replacement started exactly one process"
+    );
+    assert!(
+        !process_alive(old_pid),
+        "the old process was stopped before the replacement started"
+    );
+    new.stop().await.expect("stop the replacement");
+    wait_until_exited(old_pid).await;
+}

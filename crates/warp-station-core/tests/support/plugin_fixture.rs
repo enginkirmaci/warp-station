@@ -11,9 +11,14 @@
 //! trigger the corresponding protocol failure for the session tests. A
 //! `fixture-mode` file in the package directory can contain `ignore-eof`,
 //! `ignore-term`, `chatty-stderr`, `spawn-descendant` or `exit-after-reply` to
-//! exercise stop, stderr-draining and process-group cleanup behaviour. A
-//! process started with `--descendant` only sleeps; the plugin leader spawns it
-//! to test descendant cleanup.
+//! exercise stop, stderr-draining and process-group cleanup behaviour. The
+//! one-shot modes `crash-on-ui-once`, `hang-on-ui-once` and `bad-view-once`
+//! (and `bad-field-view-once` for an unknown field) fail the first `ui` request
+//! of a plugin data folder (tracked by a marker file) and answer normally
+//! afterwards, so a Retry can recover without resetting the installed package;
+//! `open-window-fail` reports an error for `open_window`. A process started
+//! with `--descendant` only sleeps; the plugin leader spawns it to test
+//! descendant cleanup.
 
 use std::env;
 use std::fmt::Write as _;
@@ -43,6 +48,11 @@ fn main() {
     let rich_view = flag("rich-view");
     let empty_view = flag("empty-view");
     let bad_view = flag("bad-view");
+    let crash_on_ui_once = flag("crash-on-ui-once");
+    let hang_on_ui_once = flag("hang-on-ui-once");
+    let bad_view_once = flag("bad-view-once");
+    let bad_field_view_once = flag("bad-field-view-once");
+    let open_window_fail = flag("open-window-fail");
     if flag("ignore-term") {
         ignore_sigterm();
     }
@@ -99,6 +109,17 @@ fn main() {
         };
         let method = string_field(&line, "method").unwrap_or_default();
         let action = string_field(&line, "action");
+        if method == "ui" && crash_on_ui_once && mark_once(&data, "crash-on-ui-once") {
+            std::process::exit(7);
+        }
+        if method == "ui" && hang_on_ui_once && mark_once(&data, "hang-on-ui-once") {
+            loop {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let malformed_now = method == "ui" && bad_view_once && mark_once(&data, "bad-view-once");
+        let malformed_field_now =
+            method == "ui" && bad_field_view_once && mark_once(&data, "bad-field-view-once");
         if method == "invoke" {
             match action.as_deref() {
                 Some("fail") => {
@@ -149,10 +170,20 @@ fn main() {
             }
         }
         let response = match method.as_str() {
-            "ui" => format!(
-                "{{\"id\":{id},\"ok\":true,\"result\":{}}}",
-                view("fixture idle", rich_view, empty_view, bad_view)
-            ),
+            "ui" => {
+                let result = if malformed_field_now {
+                    "{\"blocks\":[{\"type\":\"markdown\",\"text\":\"x\",\"extra\":true}]}"
+                        .to_string()
+                } else {
+                    view(
+                        "fixture idle",
+                        rich_view,
+                        empty_view,
+                        bad_view || malformed_now,
+                    )
+                };
+                format!("{{\"id\":{id},\"ok\":true,\"result\":{result}}}")
+            }
             "invoke" => {
                 handled += 1;
                 let action = action.unwrap_or_default();
@@ -162,6 +193,10 @@ fn main() {
                     view(&label, rich_view, empty_view, bad_view)
                 )
             }
+            "open_window" if open_window_fail => format!(
+                "{{\"id\":{id},\"ok\":false,\"error\":{}}}",
+                json_string("fixture error: open_window")
+            ),
             "open_window" => format!("{{\"id\":{id},\"ok\":true,\"result\":{{}}}}"),
             other => format!(
                 "{{\"id\":{id},\"ok\":false,\"error\":{}}}",
@@ -238,6 +273,17 @@ fn respond(stdout: &io::Stdout, line: &str) -> io::Result<()> {
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;
     out.flush()
+}
+
+/// Whether this is the first request to reach `marker` for this plugin data
+/// folder. The marker file is shared by every process the fixture starts for
+/// the same plugin, so a retry after a crash or timeout sees the second call.
+fn mark_once(data: &Path, marker: &str) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(data.join(marker))
+        .is_ok()
 }
 
 fn append_line(path: &Path, line: &str) -> io::Result<()> {

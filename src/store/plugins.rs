@@ -14,6 +14,7 @@ use super::Store;
 use gpui::Context;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 use warp_station_core::plugin::{
     PackageId, PackageSnapshot, PluginActivation, PluginLaunch, PluginPackage, PluginSession,
     RegistryState,
@@ -106,11 +107,15 @@ pub(super) struct PluginState {
     snapshot: PackageSnapshot,
     installed: Vec<InstalledPlugin>,
     sessions: BTreeMap<String, SessionEntry>,
+    /// Background stops started by a disable, removal, upgrade or replacement.
+    /// They are awaited on quit so no old process outlives the host.
+    pending_stops: Vec<tokio::task::JoinHandle<()>>,
 }
 
 struct SessionEntry {
     launch: PluginLaunch,
     version: String,
+    stamp: ExecutableStamp,
     session: PluginSession,
 }
 
@@ -118,6 +123,22 @@ struct SessionEntry {
 struct DesiredSession {
     launch: PluginLaunch,
     version: String,
+    stamp: ExecutableStamp,
+}
+
+/// Cheap identity of the installed executable, so replacing a package's files
+/// at the same version starts a new session instead of keeping the old
+/// process. A manifest metadata change leaves the executable untouched and
+/// keeps the running process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExecutableStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 impl PluginState {
@@ -126,6 +147,7 @@ impl PluginState {
             snapshot: PackageSnapshot::load(),
             installed: Vec::new(),
             sessions: BTreeMap::new(),
+            pending_stops: Vec::new(),
         }
     }
 }
@@ -160,6 +182,7 @@ impl Store {
                         DesiredSession {
                             launch: launch.clone(),
                             version: package.version.clone(),
+                            stamp: executable_stamp(&launch),
                         },
                     );
                 }
@@ -178,10 +201,14 @@ impl Store {
         {
             tracing::warn!("package registry is unreadable: {message}");
         }
-        sync_sessions(&mut self.plugins.sessions, desired);
+        let sessions_changed = sync_sessions(
+            &mut self.plugins.sessions,
+            &mut self.plugins.pending_stops,
+            desired,
+        );
         self.plugins.snapshot = snapshot;
         self.plugins.installed = installed;
-        changed
+        changed || sessions_changed
     }
 
     /// The once-a-second beat's package check: Installer install/uninstall
@@ -272,27 +299,29 @@ impl Store {
     }
 
     /// Stop every managed plugin process and clear the session map, blocking
-    /// until each child exits. Called when Station quits so no plugin process
-    /// outlives the host; do not call it from an async runtime context.
+    /// until each child exits and every pending stop from an earlier disable,
+    /// removal or upgrade has finished. Called when Station quits so no plugin
+    /// process outlives the host; do not call it from an async runtime context.
     pub fn shutdown_plugins(&mut self) {
         let sessions: Vec<PluginSession> = std::mem::take(&mut self.plugins.sessions)
             .into_values()
             .map(|entry| entry.session)
             .collect();
-        if sessions.is_empty() {
+        let mut stops = std::mem::take(&mut self.plugins.pending_stops);
+        if sessions.is_empty() && stops.is_empty() {
             return;
         }
-        let stops: Vec<_> = sessions
-            .into_iter()
-            .map(|session| {
-                let plugin_id = session.plugin_id().to_string();
-                plugin_runtime().spawn(async move {
-                    if let Err(err) = session.stop().await {
-                        tracing::warn!("plugin '{plugin_id}' could not be stopped: {err}");
-                    }
-                })
-            })
-            .collect();
+        for session in sessions {
+            // Close synchronously first: a stale clone held by a page or
+            // request task must fail instead of respawning while quit waits.
+            session.close();
+            let plugin_id = session.plugin_id().to_string();
+            stops.push(plugin_runtime().spawn(async move {
+                if let Err(err) = session.retire().await {
+                    tracing::warn!("plugin '{plugin_id}' could not be stopped: {err}");
+                }
+            }));
+        }
         plugin_runtime().block_on(async move {
             for stop in stops {
                 if let Err(err) = stop.await {
@@ -360,44 +389,93 @@ fn activation_for(
 }
 
 /// Reconcile the session map with the active executable plugins. A session
-/// whose launch is unchanged is kept across refreshes; a removed, disabled or
-/// changed plugin's old session is stopped exactly once.
+/// whose launch, version and executable stamp are unchanged is kept across
+/// refreshes; a removed, disabled or changed plugin's old session is retired
+/// immediately (so stale clones fail) and stopped in the background, with the
+/// handle tracked until quit. A replacement session waits for its predecessor
+/// to finish stopping before it can start a new process.
 fn sync_sessions(
     sessions: &mut BTreeMap<String, SessionEntry>,
+    pending_stops: &mut Vec<tokio::task::JoinHandle<()>>,
     desired: BTreeMap<String, DesiredSession>,
-) {
+) -> bool {
+    pending_stops.retain(|stop| !stop.is_finished());
+    let mut changed = false;
     let previous = std::mem::take(sessions);
-    let mut stops = Vec::new();
+    let mut desired = desired;
     for (id, entry) in previous {
-        match desired.get(&id) {
-            Some(wanted) if wanted.launch == entry.launch && wanted.version == entry.version => {
-                sessions.insert(id, entry);
-            }
-            _ => stops.push(entry.session),
+        if let Some(wanted) = desired.get(&id)
+            && wanted.launch == entry.launch
+            && wanted.version == entry.version
+            && wanted.stamp == entry.stamp
+        {
+            desired.remove(&id);
+            sessions.insert(id, entry);
+            continue;
+        }
+        changed = true;
+        let SessionEntry { session, .. } = entry;
+        session.close();
+        let replacement = desired.remove(&id);
+        pending_stops.push(stop_in_background(session.clone()));
+        if let Some(wanted) = replacement {
+            let session = PluginSession::replacing(wanted.launch.clone(), session);
+            sessions.insert(
+                id,
+                SessionEntry {
+                    launch: wanted.launch,
+                    version: wanted.version,
+                    stamp: wanted.stamp,
+                    session,
+                },
+            );
         }
     }
     for (id, wanted) in desired {
-        sessions.entry(id).or_insert_with(move || {
-            let session = PluginSession::new(wanted.launch.clone());
+        changed = true;
+        let session = PluginSession::new(wanted.launch.clone());
+        sessions.insert(
+            id,
             SessionEntry {
                 launch: wanted.launch,
                 version: wanted.version,
+                stamp: wanted.stamp,
                 session,
-            }
-        });
+            },
+        );
     }
-    for session in stops {
-        stop_in_background(session);
-    }
+    changed
 }
 
-fn stop_in_background(session: PluginSession) {
+fn stop_in_background(session: PluginSession) -> tokio::task::JoinHandle<()> {
     let plugin_id = session.plugin_id().to_string();
     plugin_runtime().spawn(async move {
-        if let Err(err) = session.stop().await {
+        if let Err(err) = session.retire().await {
             tracing::warn!("plugin '{plugin_id}' could not be stopped: {err}");
         }
-    });
+    })
+}
+
+/// Read a cheap identity of the installed executable. A missing file (the
+/// package is already blocked and owns no session) stamps as the default.
+fn executable_stamp(launch: &PluginLaunch) -> ExecutableStamp {
+    let path = if launch.executable.is_absolute() {
+        launch.executable.clone()
+    } else {
+        launch.package_dir.join(&launch.executable)
+    };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return ExecutableStamp::default();
+    };
+    ExecutableStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        created: metadata.created().ok(),
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(&metadata),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&metadata),
+    }
 }
 
 fn normalize_plugin_id(plugin_id: &str) -> Option<&str> {

@@ -5,7 +5,10 @@
 //! asks the plugin for its `ui` view on open and once a second while its section
 //! is selected and the window is active and visible. Actions and list rows that
 //! carry an action id send `invoke` and apply the returned view; the controls
-//! are disabled while that request is in flight.
+//! are disabled while that request is in flight. A manifest `window: true`
+//! adds the header's "Open window" action on the same single process. Any
+//! failure parks polling and shows the error with an explicit Retry, which
+//! re-acquires the Store's one session; nothing restarts automatically.
 
 use crate::store::Store;
 pub use crate::store::plugins::InstalledPlugin;
@@ -57,7 +60,34 @@ enum PageState {
 enum PollStep {
     Stop,
     Wait,
-    Request(PluginSession),
+    Request { session: PluginSession, epoch: u64 },
+}
+
+/// What to do with a poll answer that arrived at `generation`/`epoch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollAnswer {
+    Apply,
+    /// A newer action, error or retry superseded this lapped poll; drop the
+    /// answer but keep the loop alive for the next lap.
+    Discard,
+    /// The loop was parked, replaced or retired; stop it.
+    Stop,
+}
+
+fn poll_answer(
+    active: bool,
+    generation: u64,
+    current_generation: u64,
+    epoch: u64,
+    current_epoch: u64,
+) -> PollAnswer {
+    if !active || generation != current_generation {
+        return PollAnswer::Stop;
+    }
+    if epoch != current_epoch {
+        return PollAnswer::Discard;
+    }
+    PollAnswer::Apply
 }
 
 pub struct PluginPage {
@@ -77,6 +107,10 @@ pub struct PluginPage {
     /// Bumped whenever the loop is parked, so an in-flight lap stops instead of
     /// overwriting a newer one.
     generation: u64,
+    /// Bumped whenever a newer request owns the page's answer: an action, an
+    /// error or Retry. A poll response from an older epoch is discarded, so a
+    /// delayed poll cannot overwrite an action's newer view or error.
+    request_epoch: u64,
     /// An action invoke is in flight: its controls are busy and ignore presses.
     busy: bool,
     scroll: ScrollHandle,
@@ -96,6 +130,7 @@ impl PluginPage {
             window_visible: true,
             active: false,
             generation: 0,
+            request_epoch: 0,
             busy: false,
             scroll: ScrollHandle::default(),
         }
@@ -130,16 +165,21 @@ impl PluginPage {
         }
         self.active = active;
         self.generation = self.generation.wrapping_add(1);
-        if active && matches!(self.state, PageState::Error(_)) {
-            // Re-entering the section (or reactivating the window) tries the
-            // page again from its loading state; a live view stays on screen
-            // while the refresh runs.
-            self.state = PageState::Loading;
-        }
         cx.notify();
         if !active {
             return;
         }
+        if matches!(self.state, PageState::Error(_)) {
+            // An error parks the loop even when the section or window comes
+            // back; only the explicit Retry starts the plugin again.
+            return;
+        }
+        self.start_poll(cx);
+    }
+
+    /// Run the one-second poll loop for the current generation. The loop stops
+    /// on an error, a section/window park, or a newer generation.
+    fn start_poll(&mut self, cx: &mut Context<Self>) {
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             loop {
@@ -150,7 +190,7 @@ impl PluginPage {
                 match step {
                     PollStep::Stop => break,
                     PollStep::Wait => {}
-                    PollStep::Request(session) => {
+                    PollStep::Request { session, epoch } => {
                         // The request runs off the UI thread; the session is
                         // re-acquired from the Store on every lap so a retired
                         // session is never held across a package change.
@@ -160,7 +200,7 @@ impl PluginPage {
                             .await;
                         let keep_going = this
                             .update(cx, |page, cx| {
-                                page.apply_ui_response(generation, outcome, cx)
+                                page.apply_ui_response(generation, epoch, outcome, cx)
                             })
                             .unwrap_or(false);
                         if !keep_going {
@@ -174,12 +214,28 @@ impl PluginPage {
         .detach();
     }
 
+    /// The explicit Retry action: clear the error, then re-acquire the Store's
+    /// session through the normal poll and start at most one process. Does
+    /// nothing unless the page is showing an error.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.state, PageState::Error(_)) {
+            return;
+        }
+        self.state = PageState::Loading;
+        self.generation = self.generation.wrapping_add(1);
+        self.request_epoch = self.request_epoch.wrapping_add(1);
+        cx.notify();
+        if self.active {
+            self.start_poll(cx);
+        }
+    }
+
     fn poll_step(&mut self, generation: u64, cx: &mut Context<Self>) -> PollStep {
         if !self.active || self.generation != generation {
             return PollStep::Stop;
         }
         if matches!(self.state, PageState::Error(_)) {
-            // An error page waits for the user to re-enter the section; there
+            // An error page stays parked until the user presses Retry; there
             // is no automatic restart loop.
             return PollStep::Stop;
         }
@@ -189,7 +245,13 @@ impl PluginPage {
         }
         let session = self.store.read(cx).plugin_session(&self.plugin_id);
         match session {
-            Some(session) => PollStep::Request(session),
+            Some(session) => {
+                self.request_epoch = self.request_epoch.wrapping_add(1);
+                PollStep::Request {
+                    session,
+                    epoch: self.request_epoch,
+                }
+            }
             None => {
                 self.fail(format!("plugin '{}' is not active", self.plugin_id), cx);
                 PollStep::Stop
@@ -200,11 +262,20 @@ impl PluginPage {
     fn apply_ui_response(
         &mut self,
         generation: u64,
+        epoch: u64,
         outcome: Result<serde_json::Value, PluginError>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.active || self.generation != generation {
-            return false;
+        match poll_answer(
+            self.active,
+            generation,
+            self.generation,
+            epoch,
+            self.request_epoch,
+        ) {
+            PollAnswer::Stop => return false,
+            PollAnswer::Discard => return true,
+            PollAnswer::Apply => {}
         }
         match parse_outcome(outcome) {
             Ok(view) => {
@@ -229,6 +300,10 @@ impl PluginPage {
 
     fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.state = PageState::Error(message.into());
+        // An error stops the current poll loop and drops any in-flight answer
+        // from an older generation; Retry bumps the generation again.
+        self.generation = self.generation.wrapping_add(1);
+        self.request_epoch = self.request_epoch.wrapping_add(1);
         cx.notify();
     }
 
@@ -243,8 +318,11 @@ impl PluginPage {
             return;
         };
         self.busy = true;
+        self.request_epoch = self.request_epoch.wrapping_add(1);
+        let epoch = self.request_epoch;
         cx.notify();
         let action = action.to_string();
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -252,9 +330,60 @@ impl PluginPage {
                 .await;
             let _ = this.update(cx, |page, cx| {
                 page.busy = false;
-                match parse_outcome(outcome) {
-                    Ok(view) => page.apply_view(view, cx),
-                    Err(message) => page.fail(message, cx),
+                if page.active && page.generation == generation && page.request_epoch == epoch {
+                    match parse_outcome(outcome) {
+                        Ok(view) => page.apply_view(view, cx),
+                        Err(message) => page.fail(message, cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask the plugin to show or raise its own window on the one Store-owned
+    /// process. Only rendered when the manifest declares `window: true`. The
+    /// request runs off the UI thread; an error replaces the page with its
+    /// error state (and Retry), never with a second process.
+    fn open_window(&mut self, cx: &mut Context<Self>) {
+        if self.busy || matches!(self.state, PageState::Error(_)) {
+            return;
+        }
+        let can_open = self
+            .store
+            .read(cx)
+            .installed_plugin(&self.plugin_id)
+            .is_some_and(|plugin| plugin.package.window && plugin.is_active());
+        if !can_open {
+            return;
+        }
+        let Some(session) = self.store.read(cx).plugin_session(&self.plugin_id) else {
+            self.fail(format!("plugin '{}' is not active", self.plugin_id), cx);
+            return;
+        };
+        self.busy = true;
+        self.request_epoch = self.request_epoch.wrapping_add(1);
+        let epoch = self.request_epoch;
+        let generation = self.generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { plugin_runtime().block_on(session.open_window()) })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.busy = false;
+                if page.active && page.generation == generation && page.request_epoch == epoch {
+                    match outcome {
+                        Ok(_) => {}
+                        Err(error) => {
+                            page.fail(
+                                format!("The plugin window could not be opened: {error}"),
+                                cx,
+                            );
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -285,11 +414,13 @@ impl Render for PluginPage {
             .as_ref()
             .map(|plugin| plugin.description().to_string())
             .unwrap_or_default();
+        let window_capable = plugin.as_ref().is_some_and(|plugin| plugin.package.window);
         let busy = self.busy;
+        let erroring = matches!(self.state, PageState::Error(_));
         let content: AnyElement = match &self.state {
             PageState::Loading => loading_state(),
             PageState::Empty => empty_state(),
-            PageState::Error(message) => error_state(message),
+            PageState::Error(message) => error_state(message, cx),
             PageState::Ready(view) => render_view(view, busy, cx),
         };
         let title_selector = format!("plugin-title-{}", self.plugin_id);
@@ -326,6 +457,17 @@ impl Render for PluginPage {
                     ))
                     .child("Working…"),
             );
+        }
+        if window_capable {
+            // The header action belongs to the manifest capability. It stays
+            // disabled while a request is in flight or the page is in its
+            // error state, so only Retry can start a fresh process.
+            title_row = title_row.child(neutral_button(
+                "plugin-open-window",
+                "Open window",
+                !busy && !erroring,
+                cx.listener(|page: &mut PluginPage, _, _, cx| page.open_window(cx)),
+            ));
         }
         let mut head = div()
             .flex_shrink_0()
@@ -416,7 +558,7 @@ fn empty_state() -> AnyElement {
         .into_any_element()
 }
 
-fn error_state(message: &str) -> AnyElement {
+fn error_state(message: &str, cx: &mut Context<PluginPage>) -> AnyElement {
     shell::card()
         .id("plugin-error")
         .debug_selector(|| "plugin-error".into())
@@ -436,6 +578,19 @@ fn error_state(message: &str) -> AnyElement {
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_dim())
                 .child(message.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .child(neutral_button(
+                    "plugin-retry",
+                    "Retry",
+                    true,
+                    cx.listener(|page: &mut PluginPage, _, _, cx| page.retry(cx)),
+                )),
         )
         .test_support()
         .into_any_element()
@@ -561,16 +716,23 @@ fn render_list_item(
         );
     }
     if let Some(action) = action {
-        let action_id = action.clone();
-        return row
-            .a11y_button(item.title.clone())
-            .when(clickable, |row| {
-                row.on_click(cx.listener(
+        if clickable {
+            let action_id = action;
+            return row
+                .a11y_button(item.title.clone())
+                .on_click(cx.listener(
                     move |page: &mut PluginPage, _: &gpui::ClickEvent, _: &mut Window, cx| {
                         page.invoke_action(&action_id, cx);
                     },
                 ))
-            })
+                .test_support()
+                .into_any_element();
+        }
+        // While a request is in flight the row is shown dimmed and as plain
+        // content, not as an enabled button that would ignore presses.
+        return row
+            .role(gpui::Role::Label)
+            .aria_label(item.title.clone())
             .test_support()
             .into_any_element();
     }
@@ -651,5 +813,29 @@ fn tone_color(tone: PluginTone) -> gpui::Rgba {
         PluginTone::Warning => theme::WARN,
         PluginTone::Danger => theme::DANGER,
         PluginTone::Success => theme::SUCCESS_BRIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PollAnswer, poll_answer};
+
+    #[test]
+    fn a_delayed_poll_answer_is_discarded_after_an_action_supersedes_it() {
+        // The poll started at epoch 7; an invoke then bumped the page to epoch
+        // 8. Whether the action's view already landed or is still in flight,
+        // the delayed poll answer must not overwrite it and the loop lives on.
+        assert_eq!(poll_answer(true, 3, 3, 7, 8), PollAnswer::Discard);
+    }
+
+    #[test]
+    fn a_poll_answer_from_a_parked_or_replaced_loop_stops() {
+        assert_eq!(poll_answer(false, 3, 3, 7, 7), PollAnswer::Stop);
+        assert_eq!(poll_answer(true, 2, 3, 7, 7), PollAnswer::Stop);
+    }
+
+    #[test]
+    fn the_current_poll_answer_applies() {
+        assert_eq!(poll_answer(true, 3, 3, 7, 7), PollAnswer::Apply);
     }
 }

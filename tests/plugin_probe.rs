@@ -122,6 +122,13 @@ impl ScratchHome {
             .count()
     }
 
+    fn open_window_requests(&self, id: &str) -> usize {
+        self.requests(id)
+            .iter()
+            .filter(|request| request["method"] == "open_window")
+            .count()
+    }
+
     fn invoked_actions(&self, id: &str) -> Vec<String> {
         self.requests(id)
             .iter()
@@ -314,6 +321,15 @@ fn remove_package(home: &ScratchHome, id: &str) {
 
 /// Write a healthy executable plugin package and its installed registry record.
 fn install_executable_plugin(home: &ScratchHome, id: &str, requires: &[&str]) -> PathBuf {
+    install_executable_plugin_with_window(home, id, requires, false)
+}
+
+fn install_executable_plugin_with_window(
+    home: &ScratchHome,
+    id: &str,
+    requires: &[&str],
+    window: bool,
+) -> PathBuf {
     let dir = home.plugin_path(id);
     let executable = copy_fixture_to(&dir.join(relative_fixture_path()));
     let name = format!("Plugin {id}");
@@ -324,13 +340,40 @@ fn install_executable_plugin(home: &ScratchHome, id: &str, requires: &[&str]) ->
         "1.0.0",
         requires,
         Some(&relative_fixture_text()),
-        false,
+        window,
     );
     let mut record = plugin_record(home, id, &name, "1.0.0", requires);
     record.executable = Some(executable.clone());
     record.files = vec![dir.join("plugin.json"), executable];
     register(home, record);
     dir
+}
+
+/// Rewrite an installed package's manifest and registry record in place, the
+/// way an Installer upgrade or same-version replacement replaces a package.
+fn rewrite_plugin_package(
+    home: &ScratchHome,
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    window: bool,
+) {
+    let dir = home.plugin_path(id);
+    let executable = dir.join(relative_fixture_path());
+    write_manifest(
+        &dir,
+        id,
+        name,
+        version,
+        requires,
+        Some(&relative_fixture_text()),
+        window,
+    );
+    let mut record = plugin_record(home, id, name, version, requires);
+    record.executable = Some(executable.clone());
+    record.files = vec![dir.join("plugin.json"), executable];
+    register(home, record);
 }
 
 fn start_pids(home: &ScratchHome, id: &str) -> Vec<u64> {
@@ -449,6 +492,16 @@ fn has_label_containing(cx: &mut gpui::VisualTestContext, needle: &str) -> bool 
         .any(|candidate| candidate.contains(needle))
 }
 
+fn has_role_label(cx: &mut gpui::VisualTestContext, role: gpui::Role, label: &str) -> bool {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| {
+        window
+            .find_all_by_role(role)
+            .iter()
+            .any(|element| element.label() == Some(label))
+    })
+}
+
 fn wait_for_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -467,7 +520,15 @@ fn wait_for_bounds(
     cx: &mut gpui::VisualTestContext,
     selector: &'static str,
 ) -> gpui::Bounds<gpui::Pixels> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_bounds_for(cx, selector, Duration::from_secs(5))
+}
+
+fn wait_for_bounds_for(
+    cx: &mut gpui::VisualTestContext,
+    selector: &'static str,
+    timeout: Duration,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + timeout;
     loop {
         draw(cx);
         if let Some(bounds) = cx.debug_bounds(selector) {
@@ -1623,11 +1684,23 @@ fn action_controls_are_busy_and_ignore_clicks_while_in_flight(cx: &mut TestAppCo
     click_in(cx, "rail-plugin-focus-timer");
     wait_for_bounds(cx, "plugin-action-3-slow");
     let ui_before = home.ui_requests("focus-timer");
+    assert!(
+        has_role_label(cx, gpui::Role::Button, "Row action"),
+        "an idle action row is exposed as a button"
+    );
 
     press_without_waiting(cx, "plugin-action-3-slow");
     assert!(
         cx.debug_bounds("plugin-busy").is_some(),
         "the page names the in-flight action"
+    );
+    assert!(
+        !has_role_label(cx, gpui::Role::Button, "Row action"),
+        "a busy action row is no longer exposed as an enabled button"
+    );
+    assert!(
+        has_role_label(cx, gpui::Role::Label, "Row action"),
+        "the busy row stays readable as plain content"
     );
     assert!(
         home.invoked_actions("focus-timer").is_empty(),
@@ -1652,6 +1725,10 @@ fn action_controls_are_busy_and_ignore_clicks_while_in_flight(cx: &mut TestAppCo
     assert!(
         cx.debug_bounds("plugin-busy").is_none(),
         "the busy state clears when the view lands"
+    );
+    assert!(
+        has_role_label(cx, gpui::Role::Button, "Row action"),
+        "the action row becomes a button again once the view lands"
     );
     assert_eq!(
         home.ui_requests("focus-timer"),
@@ -1857,5 +1934,709 @@ fn deactivating_the_selected_plugin_removes_its_rail_entry_and_falls_back(cx: &m
         stopped,
         "the hidden page stops polling"
     );
+
+    // Re-enabling restores the rail without starting a process; only the next
+    // explicit selection starts one again.
+    cx.update_entity(&store, |s, cx| {
+        s.set_plugin_enabled("focus-timer", true)
+            .expect("re-enable");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-plugin-focus-timer").is_some(),
+        "re-enabling restores the rail entry"
+    );
+    assert!(
+        cx.debug_bounds("plugin-page").is_none(),
+        "no page is shown until the plugin is selected again"
+    );
+    assert_eq!(
+        start_pids(&home, "focus-timer").len(),
+        1,
+        "re-enabling starts no process"
+    );
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    let restarted = start_pids(&home, "focus-timer");
+    assert_eq!(
+        restarted.len(),
+        2,
+        "the next selection starts the one new process"
+    );
+    assert!(process_alive(restarted[1]));
     cx.update_entity(&store, |s, _| s.shutdown_plugins());
+    wait_until_exited(restarted[1]);
+}
+
+#[test]
+fn a_stale_session_clone_does_not_respawn_after_disable() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let stale = probe.plugin_session("focus-timer").expect("session");
+    let pid = start_pids(&home, "focus-timer")[0];
+
+    probe
+        .set_plugin_enabled("focus-timer", false)
+        .expect("disable");
+    let err = plugin_runtime()
+        .block_on(stale.ui())
+        .expect_err("a session retired by disabling must not restart the plugin");
+    assert!(err.to_string().contains("retired"), "{err}");
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![pid],
+        "a stale clone never spawns a second process"
+    );
+    wait_until_exited(pid);
+}
+
+#[test]
+fn a_stale_session_clone_does_not_respawn_after_removal() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let stale = probe.plugin_session("focus-timer").expect("session");
+    let pid = start_pids(&home, "focus-timer")[0];
+
+    // The registry record goes away while the installed files still exist, as
+    // an Installer `packages off` starts by rewriting the package record.
+    remove_package(&home, "plugin:focus-timer");
+    assert!(
+        probe.refresh_plugins(),
+        "removal changes the installed list"
+    );
+    let err = plugin_runtime()
+        .block_on(stale.ui())
+        .expect_err("a session retired by removal must not restart the plugin");
+    assert!(err.to_string().contains("retired"), "{err}");
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![pid],
+        "a stale clone never spawns a second process"
+    );
+    wait_until_exited(pid);
+}
+
+#[test]
+fn a_stale_session_clone_does_not_respawn_after_an_upgrade() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let stale = probe.plugin_session("focus-timer").expect("session");
+    let pid = start_pids(&home, "focus-timer")[0];
+
+    rewrite_plugin_package(
+        &home,
+        "focus-timer",
+        "Plugin focus-timer",
+        "1.1.0",
+        &[],
+        false,
+    );
+    assert!(
+        probe.refresh_plugins(),
+        "the upgrade changes the installed view"
+    );
+    let err = plugin_runtime()
+        .block_on(stale.ui())
+        .expect_err("a session retired by an upgrade must not restart the old version");
+    assert!(err.to_string().contains("retired"), "{err}");
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![pid],
+        "the old session's clone never spawns another process"
+    );
+    wait_until_exited(pid);
+
+    start_plugin(&probe, "focus-timer");
+    let pids = start_pids(&home, "focus-timer");
+    assert_eq!(pids.len(), 2, "the replacement session starts one process");
+    assert_ne!(pids[1], pid);
+    probe.shutdown_plugins();
+    wait_until_exited(pids[1]);
+}
+
+#[test]
+fn upgrading_waits_for_the_old_process_to_stop_before_starting_the_new_one() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "ignore-eof");
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let old_pid = start_pids(&home, "focus-timer")[0];
+    assert!(process_alive(old_pid));
+
+    rewrite_plugin_package(
+        &home,
+        "focus-timer",
+        "Plugin focus-timer",
+        "1.1.0",
+        &[],
+        false,
+    );
+    assert!(probe.refresh_plugins(), "the upgrade replaces the session");
+    let replacement = probe
+        .plugin_session("focus-timer")
+        .expect("the replacement session");
+    let worker = std::thread::spawn(move || {
+        plugin_runtime()
+            .block_on(replacement.ui())
+            .expect("the replacement answers ui")
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_alive(old_pid) {
+        assert_eq!(
+            start_pids(&home, "focus-timer").len(),
+            1,
+            "the replacement process must not start while the old one is still stopping"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the old ignore-eof process did not stop within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let view = worker.join().expect("replacement worker");
+    assert_eq!(view["blocks"][0]["label"], "fixture idle");
+    let pids = start_pids(&home, "focus-timer");
+    assert_eq!(pids.len(), 2, "the replacement starts after the old stop");
+    assert_eq!(pids[0], old_pid);
+    assert_ne!(pids[1], old_pid);
+    assert!(process_alive(pids[1]));
+    probe.shutdown_plugins();
+    wait_until_exited(pids[1]);
+}
+
+#[test]
+fn shutdown_awaits_pending_upgrade_stops_and_retires_the_replacement_session() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "ignore-eof");
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let old_pid = start_pids(&home, "focus-timer")[0];
+    assert!(process_alive(old_pid));
+
+    rewrite_plugin_package(
+        &home,
+        "focus-timer",
+        "Plugin focus-timer",
+        "1.1.0",
+        &[],
+        false,
+    );
+    assert!(probe.refresh_plugins(), "the upgrade replaces the session");
+    let replacement = probe
+        .plugin_session("focus-timer")
+        .expect("the replacement session");
+
+    probe.shutdown_plugins();
+    assert!(
+        !process_alive(old_pid),
+        "quit waits for the upgrade's pending stop instead of missing it"
+    );
+    let err = plugin_runtime()
+        .block_on(replacement.ui())
+        .expect_err("shutdown retires the replacement session");
+    assert!(err.to_string().contains("retired"), "{err}");
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![old_pid],
+        "shutdown starts no replacement process"
+    );
+}
+
+#[test]
+fn a_same_version_package_replacement_stops_the_old_process() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+    probe
+        .set_plugin_enabled("focus-timer", true)
+        .expect("enable");
+    start_plugin(&probe, "focus-timer");
+    let old_pid = start_pids(&home, "focus-timer")[0];
+
+    // An Installer reinstall replaces the executable in place at the same
+    // version, manifest and record path.
+    let executable = home
+        .plugin_path("focus-timer")
+        .join(relative_fixture_path());
+    std::thread::sleep(Duration::from_millis(20));
+    fs::remove_file(&executable).expect("remove the old executable");
+    copy_fixture_to(&executable);
+    assert!(
+        probe.refresh_plugins(),
+        "a replaced executable is a new session even at the same version"
+    );
+    wait_until_exited(old_pid);
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![old_pid],
+        "the replacement starts only on request"
+    );
+
+    start_plugin(&probe, "focus-timer");
+    let pids = start_pids(&home, "focus-timer");
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[1], old_pid);
+    probe.shutdown_plugins();
+    wait_until_exited(pids[1]);
+}
+
+#[gpui::test]
+fn open_window_is_available_only_with_the_manifest_capability(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin_with_window(&home, "windowed", &[], true);
+    install_executable_plugin(&home, "plain", &[]);
+    set_fixture_mode(&home, "windowed", "rich-view");
+    set_fixture_mode(&home, "plain", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"windowed":true,"plain":true}}}"#,
+    );
+    draw(cx);
+
+    click_in(cx, "rail-plugin-windowed");
+    wait_for_bounds(cx, "plugin-status-2");
+    assert!(
+        has_label(cx, "Open window"),
+        "a window-capable plugin exposes the action by its accessible name: {:?}",
+        page_labels(cx)
+    );
+    cx.debug_bounds("plugin-open-window")
+        .expect("the Open window action renders in the page header");
+
+    click_in(cx, "plugin-open-window");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while home.open_window_requests("windowed") == 0 {
+        assert!(Instant::now() < deadline, "open_window was not requested");
+        draw(cx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(home.open_window_requests("windowed"), 1);
+    assert_eq!(
+        start_pids(&home, "windowed").len(),
+        1,
+        "open_window uses the one running process"
+    );
+    assert!(
+        cx.debug_bounds("plugin-error").is_none(),
+        "a successful open_window keeps the view on screen"
+    );
+
+    click_in(cx, "rail-plugin-plain");
+    wait_for_bounds(cx, "plugin-title-plain");
+    assert!(
+        cx.debug_bounds("plugin-open-window").is_none(),
+        "a manifest without window: true has no Open window action"
+    );
+    assert!(
+        !has_label(cx, "Open window"),
+        "the accessible name is absent too: {:?}",
+        page_labels(cx)
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn open_window_errors_are_shown_and_retry_recovers_without_a_second_process(
+    cx: &mut TestAppContext,
+) {
+    let home = ScratchHome::new();
+    install_executable_plugin_with_window(&home, "windowed", &[], true);
+    set_fixture_mode(&home, "windowed", "rich-view open-window-fail");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"windowed":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-windowed");
+    wait_for_bounds(cx, "plugin-status-2");
+
+    click_in(cx, "plugin-open-window");
+    wait_for_bounds(cx, "plugin-error");
+    assert_eq!(home.open_window_requests("windowed"), 1);
+    assert!(
+        has_label_containing(cx, "open_window"),
+        "the page names the failed window request: {:?}",
+        page_labels(cx)
+    );
+    cx.debug_bounds("plugin-retry")
+        .expect("the error state offers Retry");
+    assert_eq!(
+        start_pids(&home, "windowed").len(),
+        1,
+        "a failed open_window starts no second process"
+    );
+    let ui_before = home.ui_requests("windowed");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.open_window_requests("windowed"),
+        1,
+        "the error page does not retry the window request"
+    );
+    assert_eq!(
+        home.ui_requests("windowed"),
+        ui_before,
+        "the error page parks polling"
+    );
+
+    click_in(cx, "plugin-retry");
+    wait_for_bounds(cx, "plugin-status-2");
+    assert_eq!(
+        start_pids(&home, "windowed").len(),
+        1,
+        "Retry reuses the same Store session and process"
+    );
+    assert_eq!(home.open_window_requests("windowed"), 1);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_malformed_view_shows_error_and_retry_rearms_the_same_process(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view bad-view-once");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-error");
+    cx.debug_bounds("plugin-retry")
+        .expect("the error state offers Retry");
+    assert_eq!(start_pids(&home, "focus-timer").len(), 1);
+    let ui_after_error = home.ui_requests("focus-timer");
+
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_after_error,
+        "an error page parks polling instead of retrying in a loop"
+    );
+    // Regaining OS focus only redraws the parked error; it does not silently
+    // retry the plugin.
+    cx.deactivate_window();
+    draw(cx);
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("plugin-error").is_some(),
+        "the error stays on screen after window reactivation"
+    );
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_after_error,
+        "window reactivation does not retry an error"
+    );
+
+    // Leaving and re-selecting does not silently restart the plugin either:
+    // Retry is the explicit recovery path.
+    click_in(cx, "rail-summary");
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("plugin-error").is_some(),
+        "the error stays until Retry is pressed"
+    );
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_after_error,
+        "re-selecting the errored plugin makes no automatic request"
+    );
+
+    click_in(cx, "plugin-retry");
+    wait_for_bounds(cx, "plugin-status-2");
+    assert_eq!(
+        start_pids(&home, "focus-timer").len(),
+        1,
+        "Retry reuses the Store-owned session and its one process"
+    );
+    assert_eq!(home.ui_requests("focus-timer"), ui_after_error + 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        home.ui_requests("focus-timer") > ui_after_error + 1,
+        "Retry re-arms the one-second poll"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn an_unknown_view_field_is_rejected_and_retry_recovers_the_same_process(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view bad-field-view-once");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-error");
+    assert!(
+        has_label_containing(cx, "unknown field"),
+        "the error names the unknown field: {:?}",
+        page_labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("plugin-block-markdown-0").is_none(),
+        "a view with an unknown field is rejected whole, never partially rendered"
+    );
+    cx.debug_bounds("plugin-retry")
+        .expect("an unknown view field still offers Retry");
+    assert_eq!(start_pids(&home, "focus-timer").len(), 1);
+    let ui_after_error = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_after_error,
+        "the unknown-field error parks polling"
+    );
+
+    click_in(cx, "plugin-retry");
+    wait_for_bounds(cx, "plugin-status-2");
+    assert_eq!(
+        start_pids(&home, "focus-timer").len(),
+        1,
+        "Retry reuses the one Store-owned process"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_crashed_plugin_shows_error_and_retry_starts_exactly_one_new_process(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view crash-on-ui-once");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-error");
+    cx.debug_bounds("plugin-retry")
+        .expect("the error state offers Retry");
+    let crashed = start_pids(&home, "focus-timer");
+    assert_eq!(crashed.len(), 1);
+    wait_until_exited(crashed[0]);
+    let ui_after_error = home.ui_requests("focus-timer");
+
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        crashed,
+        "a crashed plugin is not restarted automatically"
+    );
+
+    click_in(cx, "plugin-retry");
+    wait_for_bounds(cx, "plugin-status-2");
+    let restarted = start_pids(&home, "focus-timer");
+    assert_eq!(restarted.len(), 2, "Retry starts exactly one new process");
+    assert_eq!(restarted[0], crashed[0]);
+    assert_ne!(restarted[1], crashed[0]);
+    assert!(home.ui_requests("focus-timer") > ui_after_error);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    draw(cx);
+    let after_poll = home.ui_requests("focus-timer");
+    assert!(
+        after_poll > ui_after_error + 1,
+        "Retry re-arms polling on the recovered process"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+    wait_until_exited(restarted[1]);
+}
+
+#[gpui::test]
+fn a_timed_out_request_shows_error_and_retry_starts_one_new_process(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view hang-on-ui-once");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    let press_started = Instant::now();
+    press_without_waiting(cx, "rail-plugin-focus-timer");
+    assert!(
+        press_started.elapsed() < Duration::from_secs(2),
+        "the selection returns and paints Loading without waiting for the plugin"
+    );
+    assert!(cx.debug_bounds("plugin-loading").is_some());
+
+    wait_for_bounds_for(cx, "plugin-error", Duration::from_secs(15));
+    assert!(
+        has_label_containing(cx, "timed out"),
+        "the error names the timeout: {:?}",
+        page_labels(cx)
+    );
+    cx.debug_bounds("plugin-retry")
+        .expect("the timeout error state offers Retry");
+    let timed_out = start_pids(&home, "focus-timer");
+    assert_eq!(timed_out.len(), 1);
+    wait_until_exited(timed_out[0]);
+    let ui_after_error = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_after_error,
+        "the timeout error parks polling"
+    );
+
+    click_in(cx, "plugin-retry");
+    wait_for_bounds(cx, "plugin-status-2");
+    let restarted = start_pids(&home, "focus-timer");
+    assert_eq!(restarted.len(), 2, "Retry starts exactly one new process");
+    assert_ne!(restarted[1], timed_out[0]);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+    wait_until_exited(restarted[1]);
+}
+
+#[gpui::test]
+fn installer_removal_falls_back_to_repos_and_keeps_the_activation_preference(
+    cx: &mut TestAppContext,
+) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    let pid = start_pids(&home, "focus-timer")[0];
+
+    remove_package(&home, "plugin:focus-timer");
+    fs::remove_dir_all(home.plugin_path("focus-timer")).expect("remove installed package");
+    cx.update_entity(&store, |s, cx| {
+        assert!(s.refresh_plugins(), "removal changes the installed list");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-plugin-focus-timer").is_none(),
+        "a removed plugin leaves the rail"
+    );
+    assert!(
+        cx.debug_bounds("plugin-page").is_none(),
+        "the selected plugin's page falls back"
+    );
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "a removed selected plugin falls back to Repos"
+    );
+    assert_eq!(
+        cx.update_entity(&store, |s, _| {
+            s.settings().plugins.enabled.get("focus-timer").copied()
+        }),
+        Some(true),
+        "the activation preference is preserved"
+    );
+    wait_until_exited(pid);
+    let stopped = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        stopped,
+        "the hidden page stops polling"
+    );
+
+    // Reinstalling applies the remembered preference again, without starting a
+    // process until the plugin is selected.
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update_entity(&store, |s, cx| {
+        assert!(s.refresh_plugins(), "reinstall changes the installed list");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-plugin-focus-timer").is_some(),
+        "the remembered preference restores the rail entry"
+    );
+    assert!(cx.debug_bounds("plugin-page").is_none());
+    assert_eq!(
+        start_pids(&home, "focus-timer"),
+        vec![pid],
+        "reinstalling starts no process"
+    );
+
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    let restarted = start_pids(&home, "focus-timer");
+    assert_eq!(restarted.len(), 2);
+    assert_ne!(restarted[1], pid);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+    wait_until_exited(restarted[1]);
 }

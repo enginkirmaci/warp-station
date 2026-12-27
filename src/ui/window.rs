@@ -3698,6 +3698,10 @@ impl MainWindow {
             };
             if !selected_active {
                 self.section = Section::Repos;
+                self.active_plugin = None;
+                if let Some(page) = self.plugin_page.take() {
+                    page.update(cx, |page, cx| page.set_section_active(false, cx));
+                }
             }
         }
         let pomodoro_active = self.section == Section::Pomodoro;

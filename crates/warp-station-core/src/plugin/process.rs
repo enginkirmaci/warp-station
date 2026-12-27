@@ -8,7 +8,11 @@
 //! the protocol is never restarted in the background: the failed request
 //! reports a [`PluginError`], and a later request starts a fresh process. There
 //! is no automatic restart loop; [`stop`] closes stdin, gives the plugin a
-//! short grace period to exit, then terminates and reaps it.
+//! short grace period to exit, then terminates and reaps it. [`retire`]
+//! additionally marks the session (and every clone) permanently closed, so a
+//! clone held across a disable, removal or upgrade can never respawn a leaked
+//! process. A session created with [`replacing`] waits for its predecessor's
+//! stop before starting a process, so old and new versions never overlap.
 //!
 //! stdout is protocol-only. stderr is drained into tracing logs so a chatty
 //! plugin cannot block on a full pipe or corrupt a frame.
@@ -17,6 +21,8 @@
 //! [`invoke`]: PluginSession::invoke
 //! [`open_window`]: PluginSession::open_window
 //! [`stop`]: PluginSession::stop
+//! [`retire`]: PluginSession::retire
+//! [`replacing`]: PluginSession::replacing
 
 use crate::plugin::PluginError;
 use crate::process::{hide_console, kill_tree, terminate_tree};
@@ -25,6 +31,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -98,12 +105,17 @@ struct SessionInner {
     launch: PluginLaunch,
     request_timeout: Duration,
     stop_grace: Duration,
+    /// Permanently closed: no clone may start or reuse a process.
+    retired: AtomicBool,
     state: Mutex<SessionState>,
 }
 
 struct SessionState {
     process: Option<PluginProcess>,
     next_id: u64,
+    /// The previous session for this plugin id. Its process must be fully
+    /// stopped before this session starts one.
+    predecessor: Option<PluginSession>,
 }
 
 struct PluginProcess {
@@ -154,14 +166,41 @@ impl PluginSession {
         request_timeout: Duration,
         stop_grace: Duration,
     ) -> Self {
+        Self::build(launch, request_timeout, stop_grace, None)
+    }
+
+    /// Create a session that replaces `previous` for the same plugin id.
+    ///
+    /// The previous session is retired immediately: its clones fail requests
+    /// from now on. Before this session starts a process it waits for the
+    /// previous process to finish stopping, so an upgrade cannot overlap the
+    /// old and new plugin processes.
+    pub fn replacing(launch: PluginLaunch, previous: PluginSession) -> Self {
+        previous.close();
+        Self::build(
+            launch,
+            PLUGIN_REQUEST_TIMEOUT,
+            PLUGIN_STOP_GRACE,
+            Some(previous),
+        )
+    }
+
+    fn build(
+        launch: PluginLaunch,
+        request_timeout: Duration,
+        stop_grace: Duration,
+        predecessor: Option<PluginSession>,
+    ) -> Self {
         Self {
             inner: Arc::new(SessionInner {
                 launch,
                 request_timeout,
                 stop_grace,
+                retired: AtomicBool::new(false),
                 state: Mutex::new(SessionState {
                     process: None,
                     next_id: 1,
+                    predecessor,
                 }),
             }),
         }
@@ -170,6 +209,39 @@ impl PluginSession {
     /// The plugin id this session belongs to.
     pub fn plugin_id(&self) -> &str {
         &self.inner.launch.plugin_id
+    }
+
+    /// Whether the session has been retired: every future request on any clone
+    /// fails and no process is started.
+    pub fn is_retired(&self) -> bool {
+        self.inner.retired.load(Ordering::SeqCst)
+    }
+
+    /// Mark the session retired without waiting for the running process to
+    /// stop. No queued or stale clone can start or reuse a process afterwards;
+    /// [`retire`](Self::retire) is the awaited form that also stops the
+    /// process. Prefer [`retire`](Self::retire) unless the caller must
+    /// invalidate clones synchronously and track the stop separately.
+    pub fn close(&self) {
+        self.inner.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Retire the session and stop its process, if any: mark every clone
+    /// closed synchronously, then close stdin, wait for the plugin to exit and
+    /// terminate and reap it after the grace period. Idempotent; a retired
+    /// session never starts another process.
+    pub async fn retire(&self) -> Result<(), PluginError> {
+        self.close();
+        let previous = {
+            let mut state = self.inner.state.lock().await;
+            state.predecessor.take()
+        };
+        if let Some(previous) = previous {
+            // The chain of replaced sessions is finite at runtime, but the
+            // compiler needs an indirection for the recursive async call.
+            Box::pin(previous.retire()).await?;
+        }
+        self.stop().await
     }
 
     /// Request the plugin's current declarative view, `{"blocks": [...]}`.
@@ -203,10 +275,12 @@ impl PluginSession {
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, PluginError> {
         let mut state = self.inner.state.lock().await;
+        self.ensure_not_retired()?;
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
 
         self.ensure_process(&mut state).await?;
+        self.ensure_not_retired()?;
 
         let outcome = match state.process.as_mut() {
             Some(process) => self.exchange(process, id, method, params).await,
@@ -237,16 +311,31 @@ impl PluginSession {
     /// Make sure a live process is available, starting one if needed. An
     /// exited process is reaped and replaced only when a request needs it.
     async fn ensure_process(&self, state: &mut SessionState) -> Result<(), PluginError> {
+        if let Some(previous) = state.predecessor.take() {
+            let plugin_id = previous.plugin_id().to_string();
+            if let Err(error) = previous.retire().await {
+                state.predecessor = Some(previous);
+                return Err(PluginError::new(format!(
+                    "plugin '{plugin_id}' could not be stopped before its replacement started: {error}"
+                )));
+            }
+            self.ensure_not_retired()?;
+        }
+        self.ensure_not_retired()?;
         let liveness = match state.process.as_mut() {
             Some(process) => process.child.try_wait(),
             None => {
+                self.ensure_not_retired()?;
                 let process = self.spawn().await?;
                 state.process = Some(process);
                 return Ok(());
             }
         };
         match liveness {
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                self.ensure_not_retired()?;
+                return Ok(());
+            }
             Ok(Some(_status)) => {
                 if let Some(process) = state.process.take() {
                     process.retire().await;
@@ -263,8 +352,19 @@ impl PluginSession {
                 return Err(PluginError::new(message));
             }
         }
+        self.ensure_not_retired()?;
         let process = self.spawn().await?;
         state.process = Some(process);
+        Ok(())
+    }
+
+    fn ensure_not_retired(&self) -> Result<(), PluginError> {
+        if self.is_retired() {
+            return Err(PluginError::new(format!(
+                "plugin '{}' session has been retired",
+                self.inner.launch.plugin_id
+            )));
+        }
         Ok(())
     }
 

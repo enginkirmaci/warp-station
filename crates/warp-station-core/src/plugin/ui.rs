@@ -30,6 +30,7 @@ pub enum PluginActionKind {
 
 /// One row of a plugin's `list` block.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginListItem {
     pub title: String,
     #[serde(default)]
@@ -44,6 +45,7 @@ pub struct PluginListItem {
 
 /// One button of a plugin's `actions` block.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginAction {
     pub id: String,
     pub label: String,
@@ -55,7 +57,7 @@ pub struct PluginAction {
 
 /// One allowed view block.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PluginBlock {
     Markdown {
         text: String,
@@ -75,6 +77,7 @@ pub enum PluginBlock {
 
 /// A plugin's current page: an ordered list of allowed blocks.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginView {
     pub blocks: Vec<PluginBlock>,
 }

@@ -614,6 +614,11 @@ fn plugin_view_rejects_unknown_blocks_and_missing_fields() {
         json!({"blocks": [{"type": "actions", "items": [{"label": "Start"}]}]}),
         json!({"blocks": [{"type": "status", "label": "x", "tone": "loud"}]}),
         json!({"blocks": [{"type": "actions", "items": [{"id": "x", "label": "X", "kind": "ghost"}]}]}),
+        json!({"blocks": [], "extra": true}),
+        json!({"blocks": [{"type": "markdown", "text": "x", "extra": 1}]}),
+        json!({"blocks": [{"type": "status", "label": "x", "extra": 1}]}),
+        json!({"blocks": [{"type": "list", "items": [{"title": "Row", "extra": true}]}]}),
+        json!({"blocks": [{"type": "actions", "items": [{"id": "x", "label": "X", "extra": true}]}]}),
         json!({}),
         json!({"blocks": "not-an-array"}),
     ];

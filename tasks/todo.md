@@ -268,16 +268,16 @@ dependencies, install into Station's plugin directory, keep local-plugin source 
 for reinstall, and make channel `update` cover plugin packages.
 
 **Acceptance criteria:**
-- [ ] `packages list` plugin paketlerini kanal, suite bundle ve kayıtlı `local-plugin` kaynaklarından gösterir; `packages on plugin:<id>` paketi Station'ın plugin klasörüne (`~/.warp/station/plugins/<id>/`) kurar, eksik `requires` app paketlerini otomatik kurar.
-- [ ] `plugin:pomodoro` gibi bağımlı bir paket `app:warp-pomodoro` kurulmadan kurulmaz; `packages off` bağımlı bir paket varken hedef bağımlılığı reddeder; bağımlıyı kapatmak bağımlılığı kaldırmaz; plugin verisi ve yerel kaynak kaydı korunur.
-- [ ] Kayıtlı `local-plugin` kaynağından `off` sonrası `on` yeniden kurulum yapar; kaynak klasör yoksa açık hata verir; `packages off` kurulu plugin kopyasını kaldırır, uygulama kaydı/`packages.json` tutarlı kalır.
-- [ ] Kanal `update` plugin paketlerini de günceller ve app seçicileri mevcut anlamda kalır; app komutları regresyona uğramaz; testler plugin kaynaklarını, bağımlılık sırasını, reddi ve yerel yeniden kurulumu kapsar.
+- [x] `packages list` plugin paketlerini kanal, suite bundle ve kayıtlı `local-plugin` kaynaklarından gösterir; `packages on plugin:<id>` paketi Station'ın plugin klasörüne (`~/.warp/station/plugins/<id>/`) kurar, eksik `requires` app paketlerini otomatik kurar.
+- [x] `plugin:pomodoro` gibi bağımlı bir paket `app:warp-pomodoro` kurulmadan kurulmaz; `packages off` bağımlı bir paket varken hedef bağımlılığı reddeder; bağımlıyı kapatmak bağımlılığı kaldırmaz; plugin verisi ve yerel kaynak kaydı korunur.
+- [x] Kayıtlı `local-plugin` kaynağından `off` sonrası `on` yeniden kurulum yapar; kaynak klasör yoksa açık hata verir; `packages off` kurulu plugin kopyasını kaldırır, uygulama kaydı/`packages.json` tutarlı kalır.
+- [x] Kanal `update` plugin paketlerini de günceller ve app seçicileri mevcut anlamda kalır; app komutları regresyona uğramaz; testler plugin kaynaklarını, bağımlılık sırasını, reddi ve yerel yeniden kurulumu kapsar.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: fixture kanal/bundle'dan `packages on plugin:pomodoro` ve `off` çalıştırılır; `packages.json` ile plugin klasörü incelenir.
+- [x] `cargo test -p warp-installer` (54 unit + 13 CLI + 42 packages + 31 plugins testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: fixture kanal/bundle'dan `packages on plugin:pomodoro` ve `off` çalıştırılır; `packages.json` ile plugin klasörü incelenir (CLI fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 4, Task 5, Task 6, Task 7, Task 8.
 
@@ -287,8 +287,10 @@ for reinstall, and make channel `update` cover plugin packages.
 - `tools/warp-installer/src/engine/channel.rs`
 - `tools/warp-installer/src/engine/cli.rs`
 - `tools/warp-installer/tests/packages.rs`
+- `tools/warp-installer/src/engine/plugins.rs` (plugin manifest/cycle helpers)
+- `tools/warp-installer/tests/plugins.rs` (channel plugin update/publish cycle tests)
 
-**Estimated scope:** Medium (5 files; installer-heavy)
+**Estimated scope:** Medium (7 files; installer-heavy)
 
 ## Checkpoint B: Plugin package lifecycle
 
@@ -447,18 +449,18 @@ error/retry after failure/timeout/crash, and package removal/activation changes 
 a plugin page is open or processes are running.
 
 **Acceptance criteria:**
-- [ ] Manifest `window: true` ise sayfa başlığında erişilebilir "Open window" eylemi vardır ve `open_window` ister; değilse görünmez; hata sayfada görünür, ikinci süreç açılmaz.
-- [ ] Etkinleştirme kapatılınca yönetilen süreç durur, rail/sayfa kalkar; yeniden etkinleştirme rail'i geri getirir, ilk seçime kadar süreç başlatmaz; Installer’ın `off` işlemi süreci temizler, etkinleştirme tercihi korunur.
-- [ ] Çöken, zaman aşımına uğrayan veya bozuk görünüm döndüren plugin sayfada açık hata + Retry gösterir; Retry tek süreç başlatır/yeniden kullanır, otomatik yeniden başlatma döngüsü yoktur; UI thread bloklanmaz.
-- [ ] `tests/plugin_probe.rs` open window, hata/retry, deactivate/reactivate, Installer-remove ve tek-instance senaryolarını kapsar; mevcut probe'lar yeşil kalır.
+- [x] Manifest `window: true` ise sayfa başlığında erişilebilir "Open window" eylemi vardır ve `open_window` ister; değilse görünmez; hata sayfada görünür, ikinci süreç açılmaz.
+- [x] Etkinleştirme kapatılınca yönetilen süreç durur, rail/sayfa kalkar; yeniden etkinleştirme rail'i geri getirir, ilk seçime kadar süreç başlatmaz; Installer’ın `off` işlemi süreci temizler, etkinleştirme tercihi korunur.
+- [x] Çöken, zaman aşımına uğrayan veya bozuk görünüm döndüren plugin sayfada açık hata + Retry gösterir; Retry tek süreç başlatır/yeniden kullanır, otomatik yeniden başlatma döngüsü yoktur; UI thread bloklanmaz.
+- [x] `tests/plugin_probe.rs` open window, hata/retry, deactivate/reactivate, Installer-remove ve tek-instance senaryolarını kapsar; mevcut probe'lar yeşil kalır.
 
 **Verification:**
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo test --locked --test pomodoro_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: fixture plugin ile open_window çağrısını, hata/retry'ı ve Installer-remove sonrası temizliği gözle.
+- [x] `cargo test --locked --test plugin_probe` (36 test geçti)
+- [x] `cargo test --locked --test pomodoro_probe` (9 test geçti; tam app suite de geçti)
+- [x] `cargo build --locked`
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --locked --all-targets -- -D warnings`
+- [x] Manual check: fixture plugin ile open_window çağrısını, hata/retry'ı ve Installer-remove sonrası temizliği gözle (plugin_probe fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 13.
 
@@ -467,8 +469,12 @@ a plugin page is open or processes are running.
 - `src/ui/window.rs`
 - `src/store/plugins.rs`
 - `tests/plugin_probe.rs`
+- `crates/warp-station-core/src/plugin/process.rs`, `plugin/ui.rs` (retirement, strict view parsing)
+- `crates/warp-station-core/tests/{plugin_process,plugin_contract}.rs`
+- `crates/warp-station-core/tests/support/plugin_fixture.rs` (test modes)
+- `src/ui/mod.rs` (probe-visible button names)
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (10 files across UI/core/tests; 3 core + 7 app)
 
 ## Task 15: Activate first-party Pomodoro as a plugin package with dependency and legacy migration
 
