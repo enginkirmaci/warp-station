@@ -1121,8 +1121,21 @@ impl Store {
         self.history_generation += 1;
     }
 
+    /// Persist a settings change and report a failed write to the caller.
+    ///
+    /// Ordinary page autosaves may log and carry on through
+    /// [`Self::update_settings`], but an action whose success is reported to
+    /// the user (plugin activation, Add plugin) must be able to roll back
+    /// against a write that did not land.
+    pub fn try_update_settings(&self, mutate: impl FnOnce(&mut AppSettings)) -> Result<(), String> {
+        self.settings
+            .update(mutate)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    }
+
     pub fn update_settings(&self, mutate: impl FnOnce(&mut AppSettings)) {
-        if let Err(err) = self.settings.update(mutate) {
+        if let Err(err) = self.try_update_settings(mutate) {
             tracing::warn!("could not save settings: {err}");
         }
     }

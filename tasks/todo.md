@@ -377,28 +377,30 @@ plugin** (now installing through the shared package layer and activating); Suite
 activation rows are gated to installed app packages; Remove leaves Station.
 
 **Acceptance criteria:**
-- [ ] Ayarlar → Plugins bölümü yalnızca kurulu plugin paketlerini listeler; ad/sürüm, gerekli paketler ve etkinleştirme anahtarı vardır; kurulu olmayan/bağımlılığı eksik plugin etkinleştirilemez ve neden gösterilir.
-- [ ] **Add plugin** korunur: klasör seçimi/doğrulama sonrası paket katmanı üzerinden `local-plugin` kurulumu yapar ve plugin'i etkinleştirir; girdi Installer'ın görebileceği paket kaydında görünür; başarısızlıkta kısmi kayıt olmaz.
-- [ ] Plugins bölümünde **Remove** eylemi yoktur (kaldırma `warp-installer packages off plugin:<id>`); Suite apps satırları yalnızca ilgili app paketi kuruluysa görünür ve mevcut aktivasyon ayarlarını korur; paket kaydı değişimleri yansır.
-- [ ] Plugin varyantı `SettingsPage`'in toplu `save` yoluyla ezilmez; Settings filtre/erişilebilirlik/tema kuralları korunur; `tests/settings_probe.rs` güncellenir.
+- [x] Ayarlar → Plugins bölümü yalnızca kurulu plugin paketlerini listeler; ad/sürüm, gerekli paketler ve etkinleştirme anahtarı vardır; kurulu olmayan/bağımlılığı eksik plugin etkinleştirilemez ve neden gösterilir.
+- [x] **Add plugin** korunur: klasör seçimi/doğrulama sonrası paket katmanı üzerinden `local-plugin` kurulumu yapar ve plugin'i etkinleştirir; girdi Installer'ın görebileceği paket kaydında görünür; başarısızlıkta kısmi kayıt olmaz.
+- [x] Plugins bölümünde **Remove** eylemi yoktur (kaldırma `warp-installer packages off plugin:<id>`); Suite apps satırları yalnızca ilgili app paketi kuruluysa görünür ve mevcut aktivasyon ayarlarını korur; paket kaydı değişimleri yansır.
+- [x] Plugin varyantı `SettingsPage`'in toplu `save` yoluyla ezilmez; Settings filtre/erişilebilirlik/tema kuralları korunur; `tests/settings_probe.rs` güncellenir.
 
 **Verification:**
-- [ ] `cargo test --locked --test settings_probe`
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'da Plugins satırları, Add plugin ve Suite apps görünürlüğünü incele.
+- [x] `cargo test --locked --test settings_probe` (25 test geçti)
+- [x] `cargo test --locked --test plugin_probe` (45 test geçti)
+- [x] `cargo build --locked`
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --locked --all-targets -- -D warnings`
+- [x] Manual check: scratch HOME'da Plugins satırları, Add plugin ve Suite apps görünürlüğünü incele (probe fixture'larıyla doğrulandı).
 
 **Dependencies:** Task 9, Task 11.
 
 **Files likely touched:**
 - `src/ui/settings.rs`
 - `src/store/plugins.rs`
+- `src/store/mod.rs`
+- `crates/warp-station-core/src/settings.rs` (fallible settings write semantics)
 - `tests/settings_probe.rs`
 - `tests/plugin_probe.rs`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (6 files)
 
 ## Checkpoint C: Activation core
 

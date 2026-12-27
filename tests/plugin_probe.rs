@@ -20,7 +20,7 @@ use warp_station::store::plugins::plugin_runtime;
 use warp_station::ui::window::MainWindow;
 use warp_station_core::plugin::{PackageId, PluginActivation, RegistryState};
 use warp_station_core::settings::SettingsService;
-use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
+use warpui_kit_platform::packages::{PackageKind, PackageRecord, PackageRegistry, PackageSource};
 
 /// Serializes the HOME-swapping probes against each other.
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -319,6 +319,45 @@ fn remove_package(home: &ScratchHome, id: &str) {
         .expect("remove package record");
 }
 
+/// A local plugin source folder outside Station's install root: a real
+/// manifest and (optionally) a fixture executable, the way a user hands one to
+/// Add plugin.
+fn local_plugin_source(
+    home: &ScratchHome,
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+) -> PathBuf {
+    let dir = home.path().join("sources").join(id);
+    copy_fixture_to(&dir.join(relative_fixture_path()));
+    write_manifest(
+        &dir,
+        id,
+        name,
+        version,
+        requires,
+        Some(&relative_fixture_text()),
+        false,
+    );
+    dir
+}
+
+/// A local app-backed plugin source: a manifest with requirements and no
+/// executable, relying on a Station adapter that local plugins cannot use.
+fn local_app_backed_source(home: &ScratchHome, id: &str, name: &str, requires: &[&str]) -> PathBuf {
+    let dir = home.path().join("sources").join(id);
+    write_manifest(&dir, id, name, "1.0.0", requires, None, false);
+    dir
+}
+
+/// Make the settings file unwritable without changing what the service loaded:
+/// a directory where the file was makes the atomic save fail on every platform.
+fn break_settings_writes(path: &Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir_all(path).expect("settings write obstacle");
+}
+
 /// Write a healthy executable plugin package and its installed registry record.
 fn install_executable_plugin(home: &ScratchHome, id: &str, requires: &[&str]) -> PathBuf {
     install_executable_plugin_with_window(home, id, requires, false)
@@ -434,6 +473,11 @@ fn click_in(cx: &mut gpui::VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("{selector} renders"));
     cx.simulate_click(bounds.center(), gpui::Modifiers::default());
     draw(cx);
+}
+
+/// A per-test dynamic selector for the UI helpers that take `&'static str`.
+fn leaked(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
 }
 
 /// Press a control without draining the executor afterward, so a probe can see
@@ -2639,4 +2683,520 @@ fn installer_removal_falls_back_to_repos_and_keeps_the_activation_preference(
     assert_ne!(restarted[1], pid);
     cx.update_entity(&store, |s, _| s.shutdown_plugins());
     wait_until_exited(restarted[1]);
+}
+
+#[test]
+fn adding_a_local_plugin_copies_it_registers_the_package_and_activates_it() {
+    let home = ScratchHome::new();
+    register(&home, app_record("app:companion"));
+    let source = local_plugin_source(
+        &home,
+        "local-demo",
+        "Local Demo",
+        "1.0.0",
+        &["app:companion"],
+    );
+    let mut probe = ProbeStore::new(
+        &home,
+        r#"{
+            "schema_version": 1,
+            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7},
+            "plugins": {"later_flag": true},
+            "future_section": {"flag": true}
+        }"#,
+    );
+
+    let plugin_id = probe
+        .add_local_plugin(&source)
+        .expect("a valid local plugin is added");
+    assert_eq!(plugin_id, "local-demo");
+
+    let installed = home.plugin_path("local-demo");
+    let registry = home.registry().load().expect("registry loads");
+    let record = registry
+        .installed(&PackageId::plugin("local-demo").expect("plugin id"))
+        .expect("the added plugin is an installed package record");
+    assert_eq!(record.kind, PackageKind::Plugin);
+    let expected_source = source.canonicalize().expect("canonical source");
+    match &record.source {
+        PackageSource::LocalPlugin { folder } => {
+            assert_eq!(
+                folder, &expected_source,
+                "the record keeps the source folder for packages on"
+            );
+        }
+        other => panic!("expected a local-plugin source, got {other:?}"),
+    }
+    assert_eq!(
+        record.install_dir.as_deref(),
+        Some(installed.as_path()),
+        "the record names the installed plugin folder"
+    );
+    assert!(
+        record.files.iter().all(|path| path.is_absolute()),
+        "recorded files are absolute: {:?}",
+        record.files
+    );
+    assert!(
+        record.files.contains(&installed.join("plugin.json")),
+        "plugin.json is one of the recorded files: {:?}",
+        record.files
+    );
+    let expected_executable = installed.join(relative_fixture_path());
+    assert_eq!(
+        record.executable.as_deref(),
+        Some(expected_executable.as_path()),
+        "the record names the installed executable"
+    );
+    assert_eq!(
+        record.requires,
+        vec![PackageId::parse("app:companion").expect("requirement id")]
+    );
+    assert!(installed.join("plugin.json").is_file());
+    assert!(expected_executable.is_file());
+    assert!(
+        source.join("plugin.json").is_file(),
+        "copying never removes the user's source folder"
+    );
+
+    let view = probe
+        .installed_plugin("local-demo")
+        .expect("the added package is listed");
+    assert_eq!(view.name(), "Local Demo");
+    assert_eq!(view.version(), "1.0.0");
+    assert!(
+        view.is_active(),
+        "Add plugin activates: {:?}",
+        view.activation
+    );
+    let saved = probe.settings_json();
+    assert_eq!(saved["plugins"]["enabled"]["local-demo"], true);
+    assert_eq!(saved["plugins"]["later_flag"], true);
+    assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
+    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+    assert_eq!(saved["future_section"]["flag"], true);
+    assert_eq!(
+        registry
+            .installed_packages()
+            .filter(|record| record.kind == PackageKind::Plugin)
+            .count(),
+        1,
+        "Station writes only the local plugin's own record"
+    );
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn adding_a_local_plugin_rejects_invalid_reserved_and_duplicate_sources() {
+    let home = ScratchHome::new();
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version": 1}"#);
+
+    let empty = home.path().join("sources").join("empty");
+    fs::create_dir_all(&empty).expect("empty source folder");
+    let err = probe
+        .add_local_plugin(&empty)
+        .expect_err("a folder without plugin.json is rejected");
+    assert!(err.contains("plugin.json"), "{err}");
+
+    let invalid = home.path().join("sources").join("invalid");
+    fs::create_dir_all(&invalid).expect("invalid source folder");
+    fs::write(invalid.join("plugin.json"), "{ not json").expect("bad manifest");
+    let err = probe
+        .add_local_plugin(&invalid)
+        .expect_err("an invalid manifest is rejected");
+    assert!(err.contains("invalid plugin.json"), "{err}");
+
+    let missing_executable = home.path().join("sources").join("missing-exe");
+    write_manifest(
+        &missing_executable,
+        "missing-exe",
+        "Missing Exe",
+        "1.0.0",
+        &[],
+        Some("bin/absent"),
+        false,
+    );
+    let err = probe
+        .add_local_plugin(&missing_executable)
+        .expect_err("a missing executable is rejected");
+    assert!(err.contains("missing"), "{err}");
+
+    let reserved = local_plugin_source(&home, "pomodoro", "Local Pomodoro", "1.0.0", &[]);
+    let err = probe
+        .add_local_plugin(&reserved)
+        .expect_err("the first-party pomodoro id is reserved");
+    assert!(err.contains("reserved"), "{err}");
+
+    install_executable_plugin(&home, "duplicate", &[]);
+    let duplicate = local_plugin_source(&home, "duplicate", "Duplicate", "2.0.0", &[]);
+    let err = probe
+        .add_local_plugin(&duplicate)
+        .expect_err("an installed id cannot be added again");
+    assert!(err.contains("already installed"), "{err}");
+
+    let registry = home.registry().load().expect("registry loads");
+    let reserved_id = PackageId::plugin("pomodoro").expect("plugin id");
+    assert!(registry.record(&reserved_id).is_none());
+    assert!(registry.known_local_source(&reserved_id).is_none());
+    for id in ["empty", "invalid", "missing-exe", "pomodoro"] {
+        assert!(
+            !home.plugin_path(id).exists(),
+            "a rejected source leaves no installed folder for {id}"
+        );
+    }
+    assert_eq!(
+        registry
+            .installed_packages()
+            .filter(|record| record.kind == PackageKind::Plugin)
+            .count(),
+        1,
+        "only the pre-existing package record remains"
+    );
+    assert!(
+        fs::read_to_string(home.plugin_path("duplicate").join("plugin.json"))
+            .expect("installed manifest")
+            .contains("1.0.0"),
+        "the rejected duplicate did not overwrite the installed package"
+    );
+    assert_eq!(
+        probe.settings_json()["plugins"]["enabled"]["duplicate"],
+        serde_json::Value::Null,
+        "a rejected add writes no activation"
+    );
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn adding_a_plugin_with_a_missing_requirement_rolls_back_the_record_files_and_activation() {
+    let home = ScratchHome::new();
+    let source = local_plugin_source(
+        &home,
+        "needs-companion",
+        "Needs Companion",
+        "1.0.0",
+        &["app:missing-app"],
+    );
+    let mut probe = ProbeStore::new(
+        &home,
+        r#"{"schema_version": 1, "plugins": {"enabled": {"other": true}, "later_flag": true}}"#,
+    );
+
+    let err = probe
+        .add_local_plugin(&source)
+        .expect_err("a missing requirement blocks activation and the add");
+    assert!(err.contains("requires missing package"), "{err}");
+    assert!(
+        err.contains("app:missing-app"),
+        "the error names the missing package: {err}"
+    );
+    assert!(
+        !home.plugin_path("needs-companion").exists(),
+        "the copied package folder is rolled back"
+    );
+    let registry = home.registry().load().expect("registry loads");
+    let id = PackageId::plugin("needs-companion").expect("plugin id");
+    assert!(registry.record(&id).is_none(), "the record is rolled back");
+    assert!(
+        registry.known_local_source(&id).is_none(),
+        "the known local source is rolled back with the record"
+    );
+    assert!(
+        probe.installed_plugin("needs-companion").is_none(),
+        "the failed add is not listed"
+    );
+    let saved = probe.settings_json();
+    assert_eq!(
+        saved["plugins"]["enabled"]["needs-companion"],
+        serde_json::Value::Null,
+        "no activation entry survives the rollback"
+    );
+    assert_eq!(saved["plugins"]["enabled"]["other"], true);
+    assert_eq!(saved["plugins"]["later_flag"], true);
+}
+
+#[test]
+fn adding_an_app_backed_local_plugin_without_an_adapter_rolls_back() {
+    let home = ScratchHome::new();
+    register(&home, app_record("app:companion"));
+    let source = local_app_backed_source(
+        &home,
+        "app-backed-local",
+        "App Backed Local",
+        &["app:companion"],
+    );
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version": 1}"#);
+
+    let err = probe
+        .add_local_plugin(&source)
+        .expect_err("an app-backed local plugin needs a built-in adapter");
+    assert!(err.contains("no built-in adapter"), "{err}");
+    assert!(!home.plugin_path("app-backed-local").exists());
+    let registry = home.registry().load().expect("registry loads");
+    let id = PackageId::plugin("app-backed-local").expect("plugin id");
+    assert!(registry.record(&id).is_none());
+    assert!(registry.known_local_source(&id).is_none());
+    assert!(probe.installed_plugin("app-backed-local").is_none());
+    assert_eq!(
+        probe.settings_json()["plugins"]["enabled"]["app-backed-local"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn adding_a_plugin_rolls_back_when_the_activation_cannot_be_saved() {
+    let home = ScratchHome::new();
+    let source = local_plugin_source(&home, "rollback", "Rollback", "1.0.0", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version": 1}"#);
+    break_settings_writes(&probe.settings_path);
+
+    let err = probe
+        .add_local_plugin(&source)
+        .expect_err("an activation that cannot be saved fails the add");
+    assert!(
+        err.contains("could not save plugin activation"),
+        "the write failure is reported: {err}"
+    );
+    assert!(
+        !home.plugin_path("rollback").exists(),
+        "the copied package folder is rolled back"
+    );
+    let registry = home.registry().load().expect("registry loads");
+    let id = PackageId::plugin("rollback").expect("plugin id");
+    assert!(registry.record(&id).is_none());
+    assert!(registry.known_local_source(&id).is_none());
+    assert!(probe.installed_plugin("rollback").is_none());
+    assert!(
+        probe.settings().plugins.enabled.is_empty(),
+        "a failed save leaves no activation in memory either"
+    );
+}
+
+#[test]
+fn plugin_activation_reports_a_settings_write_failure_and_keeps_the_previous_state() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "no-save", &[]);
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version": 1}"#);
+    break_settings_writes(&probe.settings_path);
+
+    let err = probe
+        .set_plugin_enabled("no-save", true)
+        .expect_err("a failed settings write is not reported as success");
+    assert!(err.contains("could not save plugin activation"), "{err}");
+    let view = probe.installed_plugin("no-save").expect("installed");
+    assert!(!view.enabled, "the preference is unchanged");
+    assert!(
+        !view.is_active(),
+        "the plugin is not active after the failed write: {:?}",
+        view.activation
+    );
+    assert!(!probe.settings().plugins.enabled.contains_key("no-save"));
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn disabling_a_plugin_reports_a_settings_write_failure_and_keeps_it_active() {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "no-save", &[]);
+    let mut probe = ProbeStore::new(
+        &home,
+        r#"{"schema_version": 1, "plugins": {"enabled": {"no-save": true}}}"#,
+    );
+    assert!(
+        probe
+            .installed_plugin("no-save")
+            .is_some_and(|view| view.is_active())
+    );
+    break_settings_writes(&probe.settings_path);
+
+    let err = probe
+        .set_plugin_enabled("no-save", false)
+        .expect_err("a failed settings write is not reported as success");
+    assert!(err.contains("could not save plugin activation"), "{err}");
+    let view = probe.installed_plugin("no-save").expect("installed");
+    assert!(view.enabled, "the previous preference survives the failure");
+    assert!(
+        view.is_active(),
+        "the plugin stays active after the failed disable: {:?}",
+        view.activation
+    );
+    assert_eq!(
+        probe.settings().plugins.enabled.get("no-save").copied(),
+        Some(true)
+    );
+    probe.shutdown_plugins();
+}
+
+#[gpui::test]
+fn settings_plugins_list_installed_packages_and_toggle_activation_into_the_rail(
+    cx: &mut TestAppContext,
+) {
+    let home = ScratchHome::new();
+    register(&home, app_record("app:companion"));
+    install_executable_plugin(&home, "focus-timer", &["app:companion"]);
+    install_executable_plugin(&home, "blocked", &["app:missing-app"]);
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(cx, &home, r#"{"schema_version": 1}"#);
+    draw(cx);
+    click_in(cx, "rail-settings");
+    click_in(cx, "settings-plugins");
+
+    assert!(
+        cx.debug_bounds("settings-row-plugin-focus-timer").is_some(),
+        "the installed package's row is listed"
+    );
+    assert!(
+        cx.debug_bounds("settings-row-plugin-blocked").is_some(),
+        "a blocked installed package still has its row"
+    );
+    assert!(
+        cx.debug_bounds("switch-Enable Plugin focus-timer")
+            .is_some(),
+        "the installed package has its activation switch"
+    );
+    assert!(
+        cx.debug_bounds("switch-Enable Plugin blocked").is_some(),
+        "the blocked package has a switch"
+    );
+    assert!(
+        !page_labels(cx).iter().any(|label| label == "Remove"),
+        "Plugins offers no Remove control: {:?}",
+        page_labels(cx)
+    );
+
+    // A blocked plugin's switch is disabled: clicking cannot enable it.
+    click_in(cx, leaked("switch-Enable Plugin blocked".to_string()));
+    assert_eq!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("blocked")
+            .map(|view| view.enabled)),
+        Some(false),
+        "the blocked plugin's preference is untouched"
+    );
+    assert!(
+        cx.update_entity(&store, |s, _| s.plugin_activation("blocked").is_some_and(
+            |activation| matches!(activation, PluginActivation::Blocked { .. })
+        )),
+        "the plugin stays blocked"
+    );
+    assert_eq!(
+        cx.update_entity(&store, |s, _| s
+            .settings()
+            .plugins
+            .enabled
+            .get("blocked")
+            .copied()),
+        None,
+        "a disabled switch writes no activation entry"
+    );
+
+    // Enabling through the Settings switch persists and reaches the rail
+    // without a restart.
+    click_in(cx, leaked("switch-Enable Plugin focus-timer".to_string()));
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("focus-timer")
+            .is_some_and(|view| view.is_active())),
+        "the plugin is active after the switch"
+    );
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("settings.json")).expect("saved settings"),
+    )
+    .expect("valid settings json");
+    assert_eq!(saved["plugins"]["enabled"]["focus-timer"], true);
+    assert!(
+        cx.debug_bounds("rail-plugin-focus-timer").is_some(),
+        "an enabled plugin appears in the rail at once"
+    );
+
+    // The Installer removes the package while Settings is open: the row and
+    // rail entry go, the activation preference stays for a reinstall.
+    remove_package(&home, "plugin:focus-timer");
+    fs::remove_dir_all(home.plugin_path("focus-timer")).expect("remove installed package");
+    cx.update_entity(&store, |s, cx| {
+        let changed = s.refresh_plugins();
+        cx.notify();
+        assert!(changed, "removal changes the plugin state");
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-row-plugin-focus-timer").is_none(),
+        "a removed package's row leaves Settings"
+    );
+    assert!(cx.debug_bounds("rail-plugin-focus-timer").is_none());
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("settings.json")).expect("saved settings"),
+    )
+    .expect("valid settings json");
+    assert_eq!(
+        saved["plugins"]["enabled"]["focus-timer"], true,
+        "the activation preference survives removal"
+    );
+
+    // Reinstalling brings the row and its remembered active state back.
+    install_executable_plugin(&home, "focus-timer", &["app:companion"]);
+    cx.update_entity(&store, |s, cx| {
+        s.check_plugins(cx);
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-row-plugin-focus-timer").is_some(),
+        "the reinstalled package's row returns"
+    );
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("focus-timer")
+            .is_some_and(|view| view.is_active())),
+        "the remembered preference applies when the package returns"
+    );
+    assert!(cx.debug_bounds("rail-plugin-focus-timer").is_some());
+
+    // Turning it off through the same switch stops the activation and the rail
+    // entry, and persists the explicit false.
+    click_in(cx, leaked("switch-Enable Plugin focus-timer".to_string()));
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("focus-timer")
+            .is_some_and(|view| !view.is_active())),
+        "the plugin is inactive after disabling"
+    );
+    assert!(cx.debug_bounds("rail-plugin-focus-timer").is_none());
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("settings.json")).expect("saved settings"),
+    )
+    .expect("valid settings json");
+    assert_eq!(saved["plugins"]["enabled"]["focus-timer"], false);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_failed_activation_write_is_shown_in_settings(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(cx, &home, r#"{"schema_version": 1}"#);
+    draw(cx);
+    click_in(cx, "rail-settings");
+    click_in(cx, "settings-plugins");
+    break_settings_writes(&home.path().join("settings.json"));
+
+    click_in(cx, leaked("switch-Enable Plugin focus-timer".to_string()));
+    draw(cx);
+    assert!(
+        has_label_containing(cx, "could not save plugin activation"),
+        "the failed write is shown inline: {:?}",
+        page_labels(cx)
+    );
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("focus-timer")
+            .is_some_and(|view| !view.is_active())),
+        "the plugin stays inactive after the failed write"
+    );
+    assert!(
+        !page_labels(cx).iter().any(|label| label == "Remove"),
+        "Plugins still offers no Remove control"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }

@@ -675,16 +675,18 @@ impl SettingsService {
     /// Apply `mutate` to a clone of the current settings and persist the whole
     /// graph as one transition, so concurrent section updates stack instead of
     /// racing.
+    ///
+    /// The in-memory graph changes only after the save succeeds: a caller that
+    /// gets an error from a failed write must still see (and be able to roll
+    /// back against) the previous state instead of reporting success on
+    /// unsaved settings.
     pub fn update(&self, mutate: impl FnOnce(&mut AppSettings)) -> anyhow::Result<AppSettings> {
-        let updated = {
-            let mut guard = self.state.lock().unwrap();
-            let mut next = guard.clone();
-            mutate(&mut next);
-            *guard = next.clone();
-            next
-        };
-        self.store.save(&updated)?;
-        Ok(updated)
+        let mut guard = self.state.lock().unwrap();
+        let mut next = guard.clone();
+        mutate(&mut next);
+        self.store.save(&next)?;
+        *guard = next.clone();
+        Ok(next)
     }
 }
 

@@ -3,14 +3,211 @@
 
 use gpui::TestAppContext;
 use gpui::prelude::*;
+use std::path::{Path, PathBuf};
 use warp_station::net::{NetCommand, TemplateOp};
 use warp_station::store::Store;
 use warp_station::ui::settings::SettingsPage;
+use warp_station_core::plugin::PackageId;
+use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
 
 mod common;
 
 /// Serializes the HOME-swapping probes against each other.
 static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn scratch_home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "warp-station-settings-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".warp")).expect("scratch .warp");
+    // SAFETY: process-global env; serialized against the sibling HOME probes
+    unsafe {
+        std::env::set_var("HOME", &home);
+        #[cfg(windows)]
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+    }
+    home
+}
+
+fn platform_key() -> &'static str {
+    if cfg!(windows) { "windows" } else { "linux" }
+}
+
+fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
+fn write_plugin_manifest(
+    dir: &Path,
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    executable: Option<&str>,
+) {
+    let mut manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": id,
+        "name": name,
+        "description": format!("{name} test plugin"),
+        "version": version,
+        "requires": requires,
+        "window": false,
+    });
+    if let Some(executable) = executable {
+        manifest["executable"] = serde_json::json!({ platform_key(): executable });
+    }
+    std::fs::create_dir_all(dir).expect("create plugin package dir");
+    std::fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write plugin.json");
+}
+
+fn write_dummy_executable(path: &Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create executable parent");
+    }
+    std::fs::write(path, "plugin executable placeholder").expect("write dummy executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = std::fs::metadata(path)
+            .expect("dummy executable metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("chmod dummy executable");
+    }
+}
+
+fn relative_plugin_executable() -> PathBuf {
+    PathBuf::from("bin").join(format!("plugin{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn relative_plugin_executable_text() -> String {
+    relative_plugin_executable()
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn register_app_package(_home: &Path, id: &str) {
+    let record = PackageRecord::new(
+        PackageId::parse(id).expect("app package id"),
+        "Suite App",
+        "1.0.0",
+        platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register app package");
+}
+
+fn remove_app_package(_home: &Path, id: &str) {
+    let id = PackageId::parse(id).expect("app package id");
+    PackageRegistry::open()
+        .update(|file| {
+            file.remove(&id);
+            Ok(())
+        })
+        .expect("remove app package");
+}
+
+/// An installed Station plugin package with a runnable-looking dummy
+/// executable; enabling it never starts a process until the rail selects it.
+fn write_installed_plugin(
+    home: &Path,
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+) -> PathBuf {
+    let dir = home.join(".warp").join("station").join("plugins").join(id);
+    let relative = relative_plugin_executable();
+    let executable = dir.join(&relative);
+    write_dummy_executable(&executable);
+    write_plugin_manifest(
+        &dir,
+        id,
+        name,
+        version,
+        requires,
+        Some(&relative_plugin_executable_text()),
+    );
+    let mut record = PackageRecord::new(
+        PackageId::plugin(id).expect("plugin package id"),
+        name,
+        version,
+        platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    record.install_dir = Some(dir.clone());
+    record.executable = Some(executable.clone());
+    record.files = vec![dir.join("plugin.json"), executable];
+    record.requires = requires
+        .iter()
+        .map(|required| PackageId::parse(required).expect("requirement id"))
+        .collect();
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register installed plugin");
+    dir
+}
+
+/// A source folder a user hands to Add plugin: manifest plus executable,
+/// outside Station's installed plugin root.
+fn write_plugin_source(home: &Path, id: &str, name: &str, version: &str) -> PathBuf {
+    let dir = home.join("sources").join(id);
+    let relative = relative_plugin_executable();
+    write_dummy_executable(&dir.join(&relative));
+    write_plugin_manifest(
+        &dir,
+        id,
+        name,
+        version,
+        &[],
+        Some(&relative_plugin_executable_text()),
+    );
+    dir
+}
+
+fn settings_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read saved settings"))
+        .expect("valid settings json")
+}
+
+fn page_labels(cx: &mut gpui::VisualTestContext) -> Vec<String> {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_string))
+            .collect()
+    })
+}
+
+fn has_label_containing(cx: &mut gpui::VisualTestContext, needle: &str) -> bool {
+    page_labels(cx).iter().any(|label| label.contains(needle))
+}
 
 /// The Platforms section carries the Azure controls, and the switch saves the
 /// integration flag immediately — the same row the live page shows.
@@ -1414,7 +1611,7 @@ fn the_settings_head_keeps_its_actions_inside_the_pane(cx: &mut TestAppContext) 
     cx.run_until_parked();
     // the window the app actually opens at, at the owner's desktop scale: the
     // head only overflowed at this width, not at the maximized test default.
-    // The height is taller than the owner's so all ten rail rows can be
+    // The height is taller than the owner's so all eleven rail rows can be
     // clicked: the overflow this checks is horizontal.
     cx.simulate_scale_factor_change(1.1667);
     cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1000.)));
@@ -1434,6 +1631,7 @@ fn the_settings_head_keeps_its_actions_inside_the_pane(cx: &mut TestAppContext) 
         "settings-tools",
         "settings-ai",
         "settings-apps",
+        "settings-plugins",
         "settings-platforms",
     ] {
         assert!(
@@ -1723,7 +1921,7 @@ fn scan_folders_area_shows_a_root_added_while_the_page_was_open(cx: &mut TestApp
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The rail's grouping contract: three family headings over ten sections, each
+/// The rail's grouping contract: three family headings over eleven sections, each
 /// section's topic headings, the rows that moved between sections, and the
 /// switches that keep their children on screen while they are off.
 #[gpui_kit::gpui::test]
@@ -1747,6 +1945,11 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
     }
     let scratch = home.join(".warp").join("settings.json");
     std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
+    // Suite apps rows are activation of installed app packages; this probe is
+    // about the rail and section contents, so the three packages are present.
+    register_app_package(&home, "app:warp-notes");
+    register_app_package(&home, "app:warp-pomodoro");
+    register_app_package(&home, "app:warp-snapit");
 
     let (net_tx, _net_rx) = async_channel::unbounded();
     let store = cx.new(|_cx| {
@@ -1786,6 +1989,7 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
         "settings-tools",
         "settings-ai",
         "settings-apps",
+        "settings-plugins",
         "settings-platforms",
     ] {
         assert!(
@@ -2188,6 +2392,389 @@ fn a_filtered_row_still_autosaves(cx: &mut TestAppContext) {
         "a surviving row's switch still autosaves while the filter is on (got {json})"
     );
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Suite apps switches are activation of installed app packages: an absent
+/// package hides its row, installing it brings the row back with the saved
+/// preference, and removing it again keeps that preference for the reinstall.
+#[gpui_kit::gpui::test]
+fn suite_apps_rows_follow_installed_app_packages_and_keep_preferences(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("suite-apps");
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(
+        &scratch,
+        r#"{
+            "schema_version": 1,
+            "warp_notes": {"enable_warp_notes": false},
+            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7}
+        }"#,
+    )
+    .expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-apps");
+
+    // No app package is installed: no activation row and no child field.
+    assert!(wcx.debug_bounds("settings-row-Enable warp-notes").is_none());
+    assert!(
+        wcx.debug_bounds("settings-field-Notes store path")
+            .is_none()
+    );
+    assert!(wcx.debug_bounds("settings-row-Enable Pomodoro").is_none());
+    if cfg!(windows) {
+        assert!(
+            wcx.debug_bounds("settings-row-Start SnapIt automatically")
+                .is_none()
+        );
+    }
+
+    // Installing the app packages while Settings is open brings the rows back.
+    register_app_package(&home, "app:warp-notes");
+    register_app_package(&home, "app:warp-pomodoro");
+    if cfg!(windows) {
+        register_app_package(&home, "app:warp-snapit");
+    }
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.debug_bounds("settings-row-Enable warp-notes").is_some(),
+        "the installed notes package brings its switch back"
+    );
+    assert!(
+        wcx.debug_bounds("settings-field-Notes store path")
+            .is_some(),
+        "the notes field comes with its switch"
+    );
+    assert!(wcx.debug_bounds("settings-row-Enable Pomodoro").is_some());
+    if cfg!(windows) {
+        assert!(
+            wcx.debug_bounds("settings-row-Start SnapIt automatically")
+                .is_some(),
+            "the installed SnapIt package brings its switch back"
+        );
+    }
+    assert_eq!(
+        settings_json(&scratch)["pomodoro"]["later_pomodoro"],
+        7,
+        "opening and refreshing never rewrites the old Pomodoro value"
+    );
+
+    // The saved-off notes preference is what the switch shows: flipping it
+    // turns notes on and writes only the activation flag.
+    let notes = wcx
+        .debug_bounds("switch-Enable warp-notes")
+        .expect("notes switch");
+    wcx.simulate_click(notes.center(), gpui::Modifiers::default());
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        settings_json(&scratch)["warp_notes"]["enable_warp_notes"],
+        true
+    );
+
+    // Removing the package hides the row and keeps the preference.
+    remove_app_package(&home, "app:warp-notes");
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(wcx.debug_bounds("settings-row-Enable warp-notes").is_none());
+    assert!(
+        wcx.debug_bounds("settings-field-Notes store path")
+            .is_none()
+    );
+    assert_eq!(
+        settings_json(&scratch)["warp_notes"]["enable_warp_notes"],
+        true,
+        "removing the app package never clears the activation preference"
+    );
+
+    // Reinstalling reapplies it: the switch is checked, so flipping it turns
+    // notes off.
+    register_app_package(&home, "app:warp-notes");
+    wcx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(wcx.debug_bounds("settings-row-Enable warp-notes").is_some());
+    let notes = wcx
+        .debug_bounds("switch-Enable warp-notes")
+        .expect("reinstalled notes switch");
+    wcx.simulate_click(notes.center(), gpui::Modifiers::default());
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        settings_json(&scratch)["warp_notes"]["enable_warp_notes"],
+        false,
+        "the remembered preference was the switch's starting state"
+    );
+    assert_eq!(
+        settings_json(&scratch)["pomodoro"]["enable_pomodoro"],
+        false,
+        "the legacy Pomodoro preference stays untouched"
+    );
+    assert_eq!(settings_json(&scratch)["pomodoro"]["later_pomodoro"], 7);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Settings page's bulk save rebuilds its own sections, but never the
+/// plugin activation map: an unrelated edit must leave plugins.enabled and the
+/// legacy/unknown fields exactly as they were. An installed active plugin
+/// stays active across that save.
+#[gpui_kit::gpui::test]
+fn settings_bulk_save_does_not_clobber_plugin_activation_or_unknown_fields(
+    cx: &mut TestAppContext,
+) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("bulk-save-plugins");
+    write_installed_plugin(&home, "demo", "Demo Plugin", "1.0.0", &[]);
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(
+        &scratch,
+        r#"{
+            "schema_version": 1,
+            "general": {"show_tooltips": true},
+            "plugins": {
+                "enabled": {"demo": true},
+                "installed": ["legacy-plugin"],
+                "later_flag": true
+            },
+            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7},
+            "future_section": {"flag": true}
+        }"#,
+    )
+    .expect("scratch settings");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("demo")
+            .is_some_and(|view| view.is_active())),
+        "the fixture plugin is active before the save"
+    );
+
+    // Flip a General switch: the page writes the whole graph.
+    let tooltips = wcx
+        .debug_bounds("switch-Show tooltips")
+        .expect("Show tooltips switch");
+    wcx.simulate_click(tooltips.center(), gpui::Modifiers::default());
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+
+    let saved = settings_json(&scratch);
+    assert_eq!(saved["general"]["show_tooltips"], false);
+    assert_eq!(
+        saved["plugins"]["enabled"]["demo"], true,
+        "the bulk save leaves plugin activation alone"
+    );
+    assert_eq!(saved["plugins"]["later_flag"], true);
+    assert_eq!(saved["plugins"]["installed"][0], "legacy-plugin");
+    assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
+    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
+    assert_eq!(saved["future_section"]["flag"], true);
+    assert_eq!(saved["schema_version"], 1);
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("demo")
+            .is_some_and(|view| view.is_active())),
+        "the plugin stays active across the unrelated save"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Add plugin keeps the path field + Browse + Add flow: a bad folder shows an
+/// inline error and writes nothing; the folder picker fills the field and Add
+/// installs the package through the shared registry, activates it and shows
+/// its row. There is no Remove control.
+#[gpui_kit::gpui::test]
+fn add_plugin_installs_a_picked_local_plugin_and_shows_errors_inline(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("add-plugin-ui");
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, r#"{"schema_version": 1}"#).expect("scratch settings");
+    let invalid = home.join("not-a-plugin");
+    std::fs::create_dir_all(&invalid).expect("invalid source folder");
+    let source = write_plugin_source(&home, "local-ui", "Local UI", "1.0.0");
+
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-plugins");
+    assert!(
+        wcx.debug_bounds("settings-field-Plugin folder").is_some(),
+        "the Add plugin path field renders"
+    );
+    assert!(wcx.debug_bounds("plugin-browse").is_some());
+    assert!(wcx.debug_bounds("plugin-add").is_some());
+    assert!(
+        wcx.debug_bounds("settings-row-Add plugin").is_some(),
+        "the Add plugin area is its own row"
+    );
+
+    type_into(
+        &mut wcx,
+        "settings-field-Plugin folder",
+        &invalid.to_string_lossy(),
+    );
+    click(&mut wcx, "plugin-add");
+    assert!(
+        wcx.debug_bounds("settings-plugin-error").is_some(),
+        "a folder without plugin.json reports an inline error"
+    );
+    assert!(
+        has_label_containing(&mut wcx, "plugin.json"),
+        "the error names what is missing: {:?}",
+        page_labels(&mut wcx)
+    );
+    assert!(
+        PackageRegistry::open()
+            .load()
+            .expect("registry loads")
+            .installed_packages()
+            .next()
+            .is_none(),
+        "a failed add writes no package record"
+    );
+    assert!(
+        !home
+            .join(".warp")
+            .join("station")
+            .join("plugins")
+            .join("not-a-plugin")
+            .exists()
+    );
+    assert_eq!(
+        settings_json(&scratch)["plugins"]["enabled"]["local-ui"],
+        serde_json::Value::Null,
+        "a failed add writes no activation"
+    );
+    assert!(
+        !wcx.update_entity(&store, |s, _| s.installed_plugin("local-ui").is_some()),
+        "a failed add lists nothing"
+    );
+
+    // Browse uses the platform folder picker, like the other app dialogs.
+    click(&mut wcx, "plugin-browse");
+    assert!(wcx.did_prompt_for_paths(), "Browse opens the folder picker");
+    wcx.simulate_path_prompt_response(|options| {
+        assert!(options.directories, "the picker selects folders");
+        assert!(!options.files, "the picker does not select files");
+        assert!(!options.multiple, "one plugin folder at a time");
+        Some(vec![source.clone()])
+    });
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "plugin-add");
+
+    let registry = PackageRegistry::open().load().expect("registry loads");
+    let record = registry
+        .installed(&PackageId::plugin("local-ui").expect("plugin id"))
+        .expect("Add plugin registers a local-plugin package");
+    match &record.source {
+        PackageSource::LocalPlugin { folder } => {
+            assert_eq!(
+                folder,
+                &source.canonicalize().expect("canonical source"),
+                "the record keeps the picked source folder"
+            );
+        }
+        other => panic!("expected a local-plugin source, got {other:?}"),
+    }
+    assert!(
+        home.join(".warp")
+            .join("station")
+            .join("plugins")
+            .join("local-ui")
+            .join("plugin.json")
+            .is_file(),
+        "the package is copied under the Station plugin root"
+    );
+    assert!(
+        wcx.update_entity(&store, |s, _| s
+            .installed_plugin("local-ui")
+            .is_some_and(|view| view.is_active())),
+        "Add plugin activates the new package"
+    );
+    assert_eq!(
+        settings_json(&scratch)["plugins"]["enabled"]["local-ui"],
+        true
+    );
+    assert!(
+        wcx.debug_bounds("settings-plugin-error").is_none(),
+        "a successful add clears the inline error"
+    );
+    assert!(
+        wcx.debug_bounds(Box::leak(
+            "settings-row-plugin-local-ui".to_string().into_boxed_str()
+        ))
+        .is_some(),
+        "the new plugin's row appears"
+    );
+    assert!(
+        !wcx.update(|window, _| {
+            use gpui_kit::test::TestQueryExt as _;
+            window
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.label().map(str::to_string))
+                .any(|label| label == "Remove")
+        }),
+        "Plugins offers no Remove control"
+    );
+
+    wcx.update_entity(&store, |s, _| s.shutdown_plugins());
     let _ = std::fs::remove_dir_all(&home);
 }
 

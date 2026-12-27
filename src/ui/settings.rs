@@ -18,15 +18,20 @@
 //! leaves the section.
 
 use crate::net::TemplateOp;
+use crate::store::plugins::InstalledPlugin;
 use crate::store::{Pane, Store};
 use crate::theme;
 use crate::ui::{A11y, resize};
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Focusable, FontWeight, SharedString, Window, div, px};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::switch::Switch;
 use std::cell::RefCell;
 use std::rc::Rc;
 use warp_station_core::paths;
+use warp_station_core::plugin::PackageId;
 use warp_station_core::settings::AppSettings;
 use warpui_kit_core::prompt_template::{PromptTemplateAction, PromptTemplateManager};
 use warpui_kit_core::settings as kit_settings;
@@ -55,12 +60,13 @@ enum Section {
     ExternalTools,
     Ai,
     SuiteApps,
+    Plugins,
     Platforms,
 }
 
 /// The sections in list order: value, family, row id, title, what it holds. A
 /// family heading is drawn once, above its family's first section.
-const SECTIONS: [(Section, &str, &str, &str, &str); 10] = [
+const SECTIONS: [(Section, &str, &str, &str, &str); 11] = [
     (
         Section::General,
         "Application",
@@ -123,6 +129,13 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 10] = [
         "settings-apps",
         "Suite apps",
         "Notes, Pomodoro and SnapIt",
+    ),
+    (
+        Section::Plugins,
+        "Apps and tools",
+        "settings-plugins",
+        "Plugins",
+        "Add, enable and manage plugins",
     ),
     (
         Section::Platforms,
@@ -209,6 +222,9 @@ pub struct SettingsPage {
     warp_notes_enabled: bool,
     // Pomodoro (warp-pomodoro)
     pomodoro_enabled: bool,
+    // Plugins (installed packages from the shared registry)
+    plugin_folder: Entity<InputState>,
+    plugin_error: Option<String>,
     // The shared prompt-template manager: rows, badges and the embedded
     // markdown editor.
     template_manager: Entity<PromptTemplateManager>,
@@ -334,6 +350,39 @@ fn scan_folders_to_adopt(
         return None;
     }
     Some(live.to_vec())
+}
+
+/// Whether the shared registry has an installed package for this app id. The
+/// Suite apps activation rows are gated on it; an unreadable registry has no
+/// verified installed package, so the rows stay closed.
+fn app_package_installed(store: &Store, app_id: &str) -> bool {
+    PackageId::app(app_id)
+        .ok()
+        .and_then(|id| store.package_snapshot().installed(&id))
+        .is_some()
+}
+
+/// The visible name and metadata line of one installed plugin row: version,
+/// required packages and, when activation is blocked, the Store's reason.
+fn plugin_row_text(plugin: &InstalledPlugin) -> (String, String) {
+    let label = plugin.name().to_string();
+    let mut desc = format!("Version {}", plugin.version());
+    if plugin.requires().is_empty() {
+        desc.push_str(" · No required packages");
+    } else {
+        let requires = plugin
+            .requires()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        desc.push_str(&format!(" · Requires {requires}"));
+    }
+    if let Some(reason) = plugin.reason() {
+        desc.push_str(" · ");
+        desc.push_str(reason);
+    }
+    (label, desc)
 }
 
 /// A family heading in the settings rail: the list's quiet step, drawn once
@@ -875,6 +924,9 @@ impl SettingsPage {
             variant_picker,
             warp_notes_enabled: settings.warp_notes.enable_warp_notes,
             pomodoro_enabled: settings.pomodoro.enable_pomodoro,
+            plugin_folder: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Folder containing plugin.json")),
+            plugin_error: None,
             template_manager,
             template_loaded_seen: None,
             template_seed_session: None,
@@ -928,6 +980,14 @@ impl SettingsPage {
             })
             .detach();
         }
+        // The Add plugin path is an action input, not a setting: typing only
+        // redraws the Add button's enabled state, never autosaves.
+        cx.subscribe(&page.plugin_folder, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         store.update(cx, |s, cx| {
             s.load_models_for(selected_harness, false, cx);
             s.load_harnesses(cx);
@@ -1339,6 +1399,175 @@ impl SettingsPage {
         if need_seed {
             self.template_seeded = true;
         }
+    }
+}
+
+impl SettingsPage {
+    /// The Add plugin block: path field, Browse… and Add, with the inline
+    /// result of the last add or activation attempt. The folder path is an
+    /// action input, not a setting; only the picker or the Add action reads it.
+    fn add_plugin_row(&self, first: bool, window: &Window, cx: &mut Context<Self>) -> FilteredRow {
+        let can_add = !Self::value(&self.plugin_folder, cx).trim().is_empty();
+        let field = div()
+            .debug_selector(|| "settings-field-Plugin folder".into())
+            .flex_1()
+            .min_w_0()
+            .child(warpui_kit_core::field::custom(
+                "settings-field-plugin-folder",
+                &self.plugin_folder,
+                window,
+                cx,
+                |input| {
+                    input
+                        .aria_label("Plugin folder")
+                        .font_family(SharedString::from(theme::code_font()))
+                        .text_size(px(theme::font_mono_meta()))
+                },
+            ));
+        let browse = div()
+            .id("plugin-browse")
+            .debug_selector(|| "plugin-browse".into())
+            .a11y_button("Browse for a plugin folder")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .h(warpui_kit_core::shell::control_height())
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::panel())
+            .flex()
+            .items_center()
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text())
+            .hover(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(|_this, _, window, cx| {
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Select plugin folder".into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let folder = match picked.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(None)) => None,
+                        Ok(Err(error)) => {
+                            tracing::warn!("plugin folder picker failed: {error}");
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    let Some(folder) = folder else {
+                        return;
+                    };
+                    let text = folder.to_string_lossy().to_string();
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.plugin_folder.update(cx, |state, cx| {
+                            state.set_value(text.as_str(), window, cx);
+                        });
+                        this.plugin_error = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }))
+            .child("Browse…");
+        let add = div()
+            .id("plugin-add")
+            .debug_selector(|| "plugin-add".into())
+            .a11y_button("Add plugin")
+            .flex_shrink_0()
+            .h(warpui_kit_core::shell::control_height())
+            .px_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::panel())
+            .flex()
+            .items_center()
+            .text_size(px(theme::font_control()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if can_add {
+                theme::text()
+            } else {
+                theme::text_muted()
+            })
+            .when(can_add, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_plugin_from_field(window, cx);
+                    }))
+            })
+            .child("Add");
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(field)
+                    .child(browse)
+                    .child(add),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(
+                        "Choose a folder containing plugin.json; its package is copied under Station's plugins folder and activated.",
+                    ),
+            );
+        if let Some(error) = &self.plugin_error {
+            column = column.child(
+                div()
+                    .id("settings-plugin-error-label")
+                    .debug_selector(|| "settings-plugin-error".into())
+                    .aria_label(format!("Plugin error: {error}"))
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::DANGER)
+                    .child(error.clone())
+                    .test_support(),
+            );
+        }
+        FilteredRow::new(
+            "Add plugin",
+            kit_settings::stack_row("settings-row-Add plugin", "Add plugin", column, first),
+        )
+    }
+
+    /// Validate the path and add the local plugin through the Store, clearing
+    /// the field and the inline error on success and keeping the path plus the
+    /// Store's reason on failure.
+    fn add_plugin_from_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = Self::value(&self.plugin_folder, cx).trim().to_string();
+        if folder.is_empty() {
+            self.plugin_error = Some("Choose a folder containing plugin.json".into());
+            cx.notify();
+            return;
+        }
+        let added = self.store.update(cx, |store, cx| {
+            let added = store.add_local_plugin(std::path::Path::new(&folder));
+            cx.notify();
+            added
+        });
+        match added {
+            Ok(_) => {
+                self.plugin_folder.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.plugin_error = None;
+            }
+            Err(error) => self.plugin_error = Some(error),
+        }
+        cx.notify();
     }
 }
 
@@ -2185,49 +2414,64 @@ impl SettingsPage {
                 ));
             }
             Section::SuiteApps => {
-                // the suite's siblings: warp-notes, warp-pomodoro and, on
-                // Windows, SnapIt
-                rows.switch_row(
-                    "set-notes",
-                    "Enable warp-notes",
-                    "settings-row-Enable warp-notes".to_string(),
-                    self.warp_notes_enabled,
-                    rows.is_empty(),
-                    cx.listener(|this, _, _, cx| {
-                        this.warp_notes_enabled = !this.warp_notes_enabled;
-                        this.save(cx);
-                        cx.notify();
-                    }),
-                );
-                rows.children(
-                    vec![field_row(
-                        "Notes store path",
-                        &self.notes_store_path,
-                        false,
-                        window,
-                        cx,
-                    )],
-                    !self.warp_notes_enabled,
-                );
-                rows.switch_row(
-                    "set-pomodoro",
-                    "Enable Pomodoro",
-                    "settings-row-Enable Pomodoro".to_string(),
-                    self.pomodoro_enabled,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.pomodoro_enabled = !this.pomodoro_enabled;
-                        this.save(cx);
-                        cx.notify();
-                    }),
-                );
-                if cfg!(windows) {
+                // The suite's siblings are activation of installed app
+                // packages: a row exists only while its app package is
+                // installed, and its saved preference survives an uninstall so
+                // the reinstall restores it. Pomodoro's row stays until Task 15
+                // moves it to the first-party plugin package.
+                let (notes_installed, pomodoro_installed, snapit_installed) = {
+                    let store = self.store.read(cx);
+                    (
+                        app_package_installed(store, "warp-notes"),
+                        app_package_installed(store, "warp-pomodoro"),
+                        app_package_installed(store, "warp-snapit"),
+                    )
+                };
+                if notes_installed {
+                    rows.switch_row(
+                        "set-notes",
+                        "Enable warp-notes",
+                        "settings-row-Enable warp-notes".to_string(),
+                        self.warp_notes_enabled,
+                        rows.is_empty(),
+                        cx.listener(|this, _, _, cx| {
+                            this.warp_notes_enabled = !this.warp_notes_enabled;
+                            this.save(cx);
+                            cx.notify();
+                        }),
+                    );
+                    rows.children(
+                        vec![field_row(
+                            "Notes store path",
+                            &self.notes_store_path,
+                            false,
+                            window,
+                            cx,
+                        )],
+                        !self.warp_notes_enabled,
+                    );
+                }
+                if pomodoro_installed {
+                    rows.switch_row(
+                        "set-pomodoro",
+                        "Enable Pomodoro",
+                        "settings-row-Enable Pomodoro".to_string(),
+                        self.pomodoro_enabled,
+                        rows.is_empty(),
+                        cx.listener(|this, _, _, cx| {
+                            this.pomodoro_enabled = !this.pomodoro_enabled;
+                            this.save(cx);
+                            cx.notify();
+                        }),
+                    );
+                }
+                if cfg!(windows) && snapit_installed {
                     rows.switch_row(
                         "set-snapit",
                         "Start SnapIt automatically",
                         "settings-row-Start SnapIt automatically".to_string(),
                         self.snapit_auto_start,
-                        false,
+                        rows.is_empty(),
                         cx.listener(|this, _, _, cx| {
                             this.snapit_auto_start = !this.snapit_auto_start;
                             this.save(cx);
@@ -2235,6 +2479,80 @@ impl SettingsPage {
                         }),
                     );
                 }
+            }
+            Section::Plugins => {
+                let (registry_error, plugins) = {
+                    let store = self.store.read(cx);
+                    (
+                        store.plugin_registry_state().error().map(str::to_string),
+                        store.installed_plugins().to_vec(),
+                    )
+                };
+                if let Some(message) = registry_error {
+                    rows.row_with_desc(
+                        "settings-plugins-unreadable",
+                        "Plugins unavailable",
+                        format!(
+                            "The package registry could not be read; plugin activation is closed until it is repaired: {message}"
+                        ),
+                        div(),
+                        rows.is_empty(),
+                    );
+                } else if plugins.is_empty() {
+                    rows.row_with_desc(
+                        "settings-plugins-empty",
+                        "No plugins installed",
+                        "Install a plugin package with Warp Installer, or add a local plugin below",
+                        div(),
+                        rows.is_empty(),
+                    );
+                } else {
+                    for plugin in &plugins {
+                        let first = rows.is_empty();
+                        let plugin_id = plugin.id().to_string();
+                        let selector_id = plugin_id.clone();
+                        let toggle_id = plugin_id;
+                        let name = plugin.name().to_string();
+                        let (label, desc) = plugin_row_text(plugin);
+                        let blocked = plugin.reason().is_some();
+                        let checked = plugin.enabled;
+                        let switch =
+                            Switch::new(SharedString::from(format!("plugin-toggle-{toggle_id}")))
+                                .checked(checked)
+                                .disabled(blocked && !checked)
+                                .accessibility_label(format!("Enable {name}"))
+                                .on_click(cx.listener(move |this, enabled, _window, cx| {
+                                    let plugin_id = toggle_id.clone();
+                                    let result = this.store.update(cx, |store, cx| {
+                                        let result = store.set_plugin_enabled(&plugin_id, *enabled);
+                                        cx.notify();
+                                        result
+                                    });
+                                    this.plugin_error = result.err();
+                                    cx.notify();
+                                }));
+                        let switch_box = div()
+                            .debug_selector({
+                                let name = name.clone();
+                                move || format!("switch-Enable {name}")
+                            })
+                            .flex_shrink_0()
+                            .child(switch)
+                            .into_any_element();
+                        rows.filtered(FilteredRow::new(
+                            label.clone(),
+                            kit_settings::row_with_desc(
+                                SharedString::from(format!("settings-row-plugin-{selector_id}")),
+                                label,
+                                desc,
+                                switch_box,
+                                first,
+                            ),
+                        ));
+                    }
+                }
+                let first = rows.is_empty();
+                rows.filtered(self.add_plugin_row(first, window, cx));
             }
             Section::Platforms => {
                 // the two hosts Station reads a repository's work from
@@ -3166,5 +3484,48 @@ mod tests {
         assert_eq!(scan_folders_to_adopt(&seed, &live, &edited, false), None);
         // nothing new to show
         assert_eq!(scan_folders_to_adopt(&seed, &seed, &seed, false), None);
+    }
+
+    /// A plugin row carries its name, version, required packages and the
+    /// Store's blocked reason in the visible metadata line.
+    #[test]
+    fn a_plugin_row_shows_version_requires_and_the_blocked_reason() {
+        use warp_station_core::plugin::{PluginActivation, PluginPackage};
+
+        let package = PluginPackage {
+            package_id: PackageId::plugin("focus-timer").expect("plugin id"),
+            plugin_id: "focus-timer".into(),
+            name: "Focus Timer".into(),
+            description: String::new(),
+            version: "1.2.3".into(),
+            requires: vec![
+                PackageId::parse("app:warp-pomodoro").expect("app requirement"),
+                PackageId::parse("plugin:base").expect("plugin requirement"),
+            ],
+            package_dir: std::path::PathBuf::from("/tmp/plugins/focus-timer"),
+            data_dir: std::path::PathBuf::from("/tmp/plugin-data/focus-timer"),
+            executable: None,
+            app_backed: false,
+            window: false,
+            error: None,
+        };
+        let view = InstalledPlugin {
+            package,
+            enabled: false,
+            activation: PluginActivation::Blocked {
+                reason: "requires missing package(s): app:missing".into(),
+            },
+        };
+        let (label, desc) = plugin_row_text(&view);
+        assert_eq!(label, "Focus Timer");
+        assert!(desc.contains("Version 1.2.3"), "{desc}");
+        assert!(
+            desc.contains("Requires app:warp-pomodoro, plugin:base"),
+            "{desc}"
+        );
+        assert!(
+            desc.contains("requires missing package(s): app:missing"),
+            "the Store's reason is part of the row: {desc}"
+        );
     }
 }

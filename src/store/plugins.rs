@@ -13,12 +13,16 @@
 use super::Store;
 use gpui::Context;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use warp_station_core::plugin::{
-    PackageId, PackageSnapshot, PluginActivation, PluginLaunch, PluginPackage, PluginSession,
-    RegistryState,
+    PLUGIN_MANIFEST_FILE, PackageId, PackageSnapshot, PluginActivation, PluginLaunch,
+    PluginManifest, PluginPackage, PluginRoots, PluginSession, RegistryState,
 };
+use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
 
 /// The tokio runtime that owns plugin process sessions.
 ///
@@ -281,11 +285,147 @@ impl Store {
         if enabled && let PluginActivation::Blocked { reason } = &view.activation {
             return Err(reason.clone());
         }
-        self.update_settings(|settings| {
+        let saved = self.try_update_settings(|settings| {
             settings.plugins.enabled.insert(bare.clone(), enabled);
         });
+        if let Err(err) = saved {
+            return Err(format!("could not save plugin activation: {err}"));
+        }
         self.refresh_plugins();
         Ok(())
+    }
+
+    /// Add a local plugin package through the shared package registry and
+    /// activate it, as the Settings **Add plugin** action does.
+    ///
+    /// The folder is validated with the real `plugin.json` contract (including
+    /// the reserved first-party id check), copied under
+    /// `~/.warp/station/plugins/<id>/`, and registered as the one package record
+    /// Station is allowed to write: a `local-plugin` record whose source is the
+    /// user's folder. On any failure — invalid package, duplicate id, a refused
+    /// activation or a settings write that does not land — the copied files,
+    /// the package record and the known local source are rolled back, so a
+    /// failed add never leaves a partial package or activation behind.
+    pub fn add_local_plugin(&mut self, folder: &Path) -> Result<String, String> {
+        let source = folder
+            .canonicalize()
+            .map_err(|err| format!("cannot read plugin folder {}: {err}", folder.display()))?;
+        if !source.is_dir() {
+            return Err(format!("{} is not a folder", folder.display()));
+        }
+        let manifest = PluginManifest::from_package(&source)
+            .map_err(|err| format!("cannot add plugin from {}: {err}", source.display()))?;
+        manifest
+            .validate_local_install()
+            .map_err(|err| format!("cannot add plugin from {}: {err}", source.display()))?;
+        let plugin_id = manifest.id.clone();
+        let package_id = PackageId::plugin(&plugin_id)
+            .map_err(|err| format!("plugin '{plugin_id}' has an invalid package id: {err}"))?;
+        let install_dir = PluginRoots::station().package_dir(&plugin_id);
+        let registry = PackageRegistry::open();
+        let file = registry
+            .load()
+            .map_err(|err| format!("package registry is unreadable: {err:#}"))?;
+        if file.installed(&package_id).is_some() {
+            return Err(format!(
+                "plugin '{plugin_id}' is already installed; remove it first with `warp-installer packages off {package_id}`"
+            ));
+        }
+        if file.known_local_source(&package_id).is_some() {
+            return Err(format!(
+                "plugin '{plugin_id}' is already a known local plugin in the package registry; reinstall it with `warp-installer packages on {package_id}`"
+            ));
+        }
+        if install_dir.exists() {
+            return Err(format!(
+                "plugin '{plugin_id}' is already installed at {}",
+                install_dir.display()
+            ));
+        }
+
+        let relative_files = local_package_files(&source)?;
+        let manifest_file = Path::new(PLUGIN_MANIFEST_FILE);
+        if !relative_files
+            .iter()
+            .any(|relative| relative == manifest_file)
+        {
+            return Err(format!(
+                "plugin '{plugin_id}' package is missing {PLUGIN_MANIFEST_FILE}"
+            ));
+        }
+        let executable = if manifest.executable.is_empty() {
+            None
+        } else {
+            let resolved = manifest
+                .executable_path(&source)
+                .map_err(|err| format!("cannot add plugin '{plugin_id}': {err}"))?;
+            let relative = resolved.strip_prefix(&source).map_err(|_| {
+                format!(
+                    "plugin '{plugin_id}' executable {} resolves outside the package",
+                    resolved.display()
+                )
+            })?;
+            let relative = relative.to_path_buf();
+            if !relative_files.iter().any(|file| file == &relative) {
+                return Err(format!(
+                    "plugin '{plugin_id}' declared executable {} is not one of its package files",
+                    relative.display()
+                ));
+            }
+            Some(install_dir.join(relative))
+        };
+
+        copy_local_plugin_package(&source, &install_dir, &relative_files)?;
+        let files: Vec<PathBuf> = relative_files
+            .iter()
+            .map(|relative| install_dir.join(relative))
+            .collect();
+        let mut record = PackageRecord::new(
+            package_id.clone(),
+            manifest.name.clone(),
+            manifest.version.clone(),
+            local_platform(),
+            PackageSource::LocalPlugin {
+                folder: source.clone(),
+            },
+        );
+        record.files = files;
+        record.executable = executable;
+        record.install_dir = Some(install_dir.clone());
+        record.requires = manifest.requires.clone();
+
+        let registration = registry.update(|file| {
+            if file.installed(&package_id).is_some() {
+                anyhow::bail!("plugin '{plugin_id}' is already installed");
+            }
+            if file.known_local_source(&package_id).is_some() {
+                anyhow::bail!("plugin '{plugin_id}' is already known to the package registry");
+            }
+            file.insert(record.clone())?;
+            Ok(())
+        });
+        if let Err(err) = registration {
+            return Err(match fs::remove_dir_all(&install_dir) {
+                Ok(()) => format!("could not register plugin '{plugin_id}': {err:#}"),
+                Err(cleanup) => format!(
+                    "could not register plugin '{plugin_id}': {err:#}; could not remove {}: {cleanup}",
+                    install_dir.display()
+                ),
+            });
+        }
+
+        if let Err(reason) = self.set_plugin_enabled(&plugin_id, true) {
+            let rollback = rollback_local_plugin(&registry, &package_id, &record, &install_dir);
+            self.refresh_plugins();
+            return Err(match rollback {
+                Ok(()) => format!("cannot activate plugin '{plugin_id}': {reason}"),
+                Err(rollback_err) => format!(
+                    "cannot activate plugin '{plugin_id}': {reason}; rollback failed: {rollback_err}"
+                ),
+            });
+        }
+        self.refresh_plugins();
+        Ok(plugin_id)
     }
 
     /// The reusable process session for an active executable plugin. `None`
@@ -476,6 +616,154 @@ fn executable_stamp(launch: &PluginLaunch) -> ExecutableStamp {
         #[cfg(unix)]
         ino: std::os::unix::fs::MetadataExt::ino(&metadata),
     }
+}
+
+fn local_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
+/// Recursively list a local plugin source's regular files, relative and
+/// sorted. Symlinks and special entries are refused: an installed package is
+/// exactly the regular files copied under Station's plugin root.
+fn local_package_files(source: &Path) -> Result<Vec<PathBuf>, String> {
+    fn visit(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let mut entries = fs::read_dir(dir)
+            .map_err(|err| format!("read {}: {err}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read {}: {err}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if entry.file_name() == std::ffi::OsStr::new(".git") {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|err| format!("inspect {}: {err}", path.display()))?;
+            if metadata.file_type().is_symlink() {
+                let relative = path.strip_prefix(base).unwrap_or(&path);
+                return Err(format!(
+                    "plugin package contains symlink {}; packages carry regular files only",
+                    relative.display()
+                ));
+            }
+            if metadata.is_dir() {
+                visit(base, &path, out)?;
+            } else if metadata.is_file() {
+                let relative = path
+                    .strip_prefix(base)
+                    .map_err(|_| format!("{} is outside {}", path.display(), base.display()))?;
+                out.push(relative.to_path_buf());
+            } else {
+                return Err(format!(
+                    "plugin package contains unsupported entry {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    visit(source, source, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn staging_suffix() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos:x}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Copy the validated package into a temporary sibling of `install_dir` and
+/// rename it into place only once every file is there. A failed copy leaves
+/// neither a staging folder nor a half-populated installed package.
+fn copy_local_plugin_package(
+    source: &Path,
+    install_dir: &Path,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    let Some(root) = install_dir.parent() else {
+        return Err(format!(
+            "plugin folder {} has no parent for staging",
+            install_dir.display()
+        ));
+    };
+    fs::create_dir_all(root).map_err(|err| format!("create {}: {err}", root.display()))?;
+    let plugin_id = install_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("plugin");
+    let staging = root.join(format!(".staging-{plugin_id}-{}", staging_suffix()));
+    let result = (|| -> Result<(), String> {
+        for relative in files {
+            let from = source.join(relative);
+            let to = staging.join(relative);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("create {}: {err}", parent.display()))?;
+            }
+            fs::copy(&from, &to)
+                .map_err(|err| format!("copy {} -> {}: {err}", from.display(), to.display()))?;
+        }
+        if install_dir.exists() {
+            return Err(format!(
+                "plugin folder {} already exists",
+                install_dir.display()
+            ));
+        }
+        fs::rename(&staging, install_dir)
+            .map_err(|err| format!("move plugin package into {}: {err}", install_dir.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+/// Undo an Add plugin registration after activation failed: remove the record
+/// and its known local source if the record is still ours, and remove the
+/// installed files. A record another writer replaced is left alone.
+fn rollback_local_plugin(
+    registry: &PackageRegistry,
+    package_id: &PackageId,
+    record: &PackageRecord,
+    install_dir: &Path,
+) -> Result<(), String> {
+    let mut removed = false;
+    registry
+        .update(|file| {
+            if file.record(package_id) == Some(record) {
+                file.remove(package_id);
+                file.remove_local_source(package_id);
+                removed = true;
+            }
+            Ok(())
+        })
+        .map_err(|err| format!("could not roll back package '{package_id}': {err:#}"))?;
+    if !removed {
+        return Ok(());
+    }
+    if install_dir.exists() {
+        fs::remove_dir_all(install_dir).map_err(|err| {
+            format!(
+                "could not remove plugin folder {}: {err}",
+                install_dir.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn normalize_plugin_id(plugin_id: &str) -> Option<&str> {
