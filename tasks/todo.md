@@ -3,7 +3,7 @@
 Source spec: [SPEC-installer-packages.md](../SPEC-installer-packages.md) (delta)
 Base spec: [SPEC.md](../SPEC.md) — Station Plugin Desteği — V1
 Plan: [tasks/plan.md](plan.md)
-Durum: plan onaylandı; uygulama devam ediyor.
+Durum: uygulama tamamlandı (2026-12-27); bağımsız doğrulamalar yeşil, insan nihai incelemesi bekliyor.
 
 ## Phase 0 — Completed V1 baseline
 
@@ -161,9 +161,9 @@ consistent, migrating existing legacy state.
 
 ## Checkpoint A: Installer package foundation
 
-- [ ] `warpui-kit-platform` ve `warp-installer` testleri, fmt ve clippy yeşil; kit paket API'si ve CLI çalışır.
-- [ ] App paketleri kanal, suite bundle ve local-build kaynaklarından listelenip açılıp kapatılabiliyor; tekil suite paketi kaldırma diğer paketleri bozmuyor.
-- [ ] Eski Installer komutları, `apps.json` ve durum dosyalarıyla uyum korunmuş; geçiş testleri geçiyor; `on/off` aktivasyonu değiştirmiyor.
+- [x] `warpui-kit-platform` ve `warp-installer` testleri, fmt ve clippy yeşil; kit paket API'si ve CLI çalışır.
+- [x] App paketleri kanal, suite bundle ve local-build kaynaklarından listelenip açılıp kapatılabiliyor; tekil suite paketi kaldırma diğer paketleri bozmuyor.
+- [x] Eski Installer komutları, `apps.json` ve durum dosyalarıyla uyum korunmuş; geçiş testleri geçiyor; `on/off` aktivasyonu değiştirmiyor.
 - [ ] İnsan incelemesi: paket kaydı/CLI sözleşmesi ve göç davranışı onaylanmadan plugin yaşam döngüsüne geçilmez.
 
 ## Phase 2 — Plugin packages and full lifecycle
@@ -294,9 +294,9 @@ for reinstall, and make channel `update` cover plugin packages.
 
 ## Checkpoint B: Plugin package lifecycle
 
-- [ ] Plugin paketleri suite kaynağı olarak build/package, channel publish, suite release, `update` ve `packages on/off` hattından geçiyor.
-- [ ] `plugin:pomodoro` → `app:warp-pomodoro` bağımlılığı kuruluyor; bağımlıyı kaldırma reddi, yerel plugin yeniden kurulumu ve veri koruma testleri geçiyor.
-- [ ] Eski app komutları/yayınları ve eski bundle davranışı regresyonsuz; kit + Installer test/fmt/clippy yeşil.
+- [x] Plugin paketleri suite kaynağı olarak build/package, channel publish, suite release, `update` ve `packages on/off` hattından geçiyor.
+- [x] `plugin:pomodoro` → `app:warp-pomodoro` bağımlılığı kuruluyor; bağımlıyı kaldırma reddi, yerel plugin yeniden kurulumu ve veri koruma testleri geçiyor.
+- [x] Eski app komutları/yayınları ve eski bundle davranışı regresyonsuz; kit + Installer test/fmt/clippy yeşil.
 - [ ] İnsan incelemesi: plugin paket sözleşmesi ve publish/install davranışı onaylanmadan Station aktivasyonuna geçilmez.
 
 ## Phase 3 — Station activation and runtime core
@@ -404,9 +404,9 @@ activation rows are gated to installed app packages; Remove leaves Station.
 
 ## Checkpoint C: Activation core
 
-- [ ] Station paket kaydını okuyor; kurulu plugin/uygulama görünürlüğü, aktivasyon haritası, bağımlılık kapısı ve çalışırken yenileme testleri geçiyor.
-- [ ] Add plugin paket katmanı üzerinden kuruyor ve etkinleştiriyor; Remove Installer'a taşınmış; Installer `on` aktivasyonu değiştirmiyor.
-- [ ] `plugin_probe`, `settings_probe` ve mevcut suite'ler yeşil; app aktivasyon satırları yalnızca kurulu paketlerde görünüyor.
+- [x] Station paket kaydını okuyor; kurulu plugin/uygulama görünürlüğü, aktivasyon haritası, bağımlılık kapısı ve çalışırken yenileme testleri geçiyor.
+- [x] Add plugin paket katmanı üzerinden kuruyor ve etkinleştiriyor; Remove Installer'a taşınmış; Installer `on` aktivasyonu değiştirmiyor.
+- [x] `plugin_probe`, `settings_probe` ve mevcut suite'ler yeşil; app aktivasyon satırları yalnızca kurulu paketlerde görünüyor.
 - [ ] İnsan incelemesi: aktivasyon sahipliği ve Settings davranışı onaylanmadan rail/sayfa işlerine geçilmez.
 
 ## Phase 4 — Plugin UI and Pomodoro
@@ -515,9 +515,9 @@ old Suite apps toggle is removed with the legacy preference migrated.
 
 ## Checkpoint D: Station experience
 
-- [ ] Kurulu + etkin pluginler rail'de görünüyor; canlı sayfa, eylemler, kendi penceresi, hata/retry ve deactivate/remove yaşam döngüsü fixture plugin ile çalışıyor.
-- [ ] İlk seçimde tek süreç, gizliyken poll durması, Installer değişikliklerinin çalışırken yansıması ve veri/aktivasyon tercihlerinin korunması doğrulanmış.
-- [ ] Pomodoro birinci taraf plugin paketi bağımlılığı, etkinleştirme, zengin sayfa ve eski ayar geçişiyle çalışıyor; Suite apps'tan eski satır kalkmış; `pomodoro_probe`/`plugin_probe`/`settings_probe` yeşil.
+- [x] Kurulu + etkin pluginler rail'de görünüyor; canlı sayfa, eylemler, kendi penceresi, hata/retry ve deactivate/remove yaşam döngüsü fixture plugin ile çalışıyor.
+- [x] İlk seçimde tek süreç, gizliyken poll durması, Installer değişikliklerinin çalışırken yansıması ve veri/aktivasyon tercihlerinin korunması doğrulanmış.
+- [x] Pomodoro birinci taraf plugin paketi bağımlılığı, etkinleştirme, zengin sayfa ve eski ayar geçişiyle çalışıyor; Suite apps'tan eski satır kalkmış; `pomodoro_probe`/`plugin_probe`/`settings_probe` yeşil.
 - [ ] İnsan incelemesi: Station deneyimi ve V1 ile uzlaşma onaylanmadan doküman/nihai doğrulamaya geçilmez.
 
 ## Phase 5 — Documentation and final verification
@@ -558,24 +558,24 @@ installation plus Station activation, then run the complete quality gates in bot
 repos and the end-to-end scratch-HOME smoke.
 
 **Acceptance criteria:**
-- [ ] Station `README.md` kullanıcıya kurulumun Warp Installer'dan, aktivasyonun Suite apps/Plugins bölümlerinden yapıldığını anlatır; `docs/plugins.md` plugin paketi `requires`/app-backed kuralları, local-plugin davranışı, `~/.warp/packages.json` sınırı ve kurulum/aktivasyon ayrımını güncel anlatır.
-- [ ] Dokümanlar V1 spec'inden bu delta ile değişen akışları (kurulum sahibi, Remove, paket bağımlılığı, Pomodoro) doğru yansıtır; V1'de kalan yanlış ifadeler düzeltilir.
-- [ ] İki repoda format, clippy, test ve build kapıları yeşil; kit/engine sürüm satırları suite sürecine göre tutarlı; test sayısı azalmaz, yeni bastırma/stub/atlanan test yoktur.
-- [ ] Uçtan uca smoke: scratch HOME'da fixture kanal/bundle'dan app + plugin kur, Station'da aktive et, Installer `off` ile kaldır; Pomodoro paketi/bağımlılığı ve eski ayar geçişi; eski Installer komutları; kullanıcı verisi/aktivasyon tercihi korunur.
+- [x] Station `README.md` kullanıcıya kurulumun Warp Installer'dan, aktivasyonun Suite apps/Plugins bölümlerinden yapıldığını anlatır; `docs/plugins.md` plugin paketi `requires`/app-backed kuralları, local-plugin davranışı, `~/.warp/packages.json` sınırı ve kurulum/aktivasyon ayrımını güncel anlatır.
+- [x] Dokümanlar V1 spec'inden bu delta ile değişen akışları (kurulum sahibi, Remove, paket bağımlılığı, Pomodoro) doğru yansıtır; V1'de kalan yanlış ifadeler düzeltilir.
+- [x] İki repoda format, clippy, test ve build kapıları yeşil; kit/engine sürüm satırları suite sürecine göre tutarlı; test sayısı azalmaz, yeni bastırma/stub/atlanan test yoktur.
+- [x] Uçtan uca smoke: scratch HOME'da fixture kanal/bundle'dan app + plugin kur, Station'da aktive et, Installer `off` ile kaldır; Pomodoro paketi/bağımlılığı ve eski ayar geçişi; eski Installer komutları; kullanıcı verisi/aktivasyon tercihi korunur.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo test -p warpui-kit-platform`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite)
-- [ ] `cargo build --locked` ve `cargo test --locked` (warp-station)
-- [ ] `cargo test --manifest-path crates/warp-station-core/Cargo.toml`
-- [ ] `cargo test --locked --test plugin_probe --test pomodoro_probe --test settings_probe`
-- [ ] `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] `cargo test --locked --test theme_probe --test family_shapes_probe --test palette_probe -- --test-threads=1`
-- [ ] `python3 scripts/version.py check` ve `python3 scripts/meta/version.py check`
-- [ ] Manual check: scratch HOME'da uçtan uca app+plugin kurulum/aktivasyon/kaldırma ve Pomodoro/legacy smoke.
+- [x] `cargo test -p warp-installer` (140 passed: 54 unit + 13 CLI + 42 packages + 31 plugins)
+- [x] `cargo test -p warpui-kit-platform` (153 unit passed; 2 doc-tests passed, 1 pre-existing ignored)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo clippy -p warpui-kit-platform --all-targets -- -D warnings`
+- [x] `cargo fmt --all --check` (warp-suite; exit 0)
+- [x] `cargo build --locked` ve `cargo test --locked` (warp-station; 688 app tests passed)
+- [x] `cargo test --manifest-path crates/warp-station-core/Cargo.toml` (453 passed)
+- [x] `cargo test --locked --test plugin_probe --test pomodoro_probe --test settings_probe` (47 + 15 + 26 passed)
+- [x] `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
+- [x] `cargo test --locked --test theme_probe --test family_shapes_probe --test palette_probe -- --test-threads=1` (3 + 3 + 12 passed)
+- [x] `python3 scripts/version.py check` (Station 0.1.209) ve `python3 scripts/meta/version.py check` (suite 0.2.266, kit 0.2.228, engine 0.2.4)
+- [x] Manual check: scratch HOME'da uçtan uca app+plugin kurulum/aktivasyon/kaldırma ve Pomodoro/legacy smoke (Installer CLI smoke + Station headless probe'ları).
 
 **Dependencies:** Task 15, Task 16.
 
@@ -587,7 +587,11 @@ repos and the end-to-end scratch-HOME smoke.
 
 ## Checkpoint E: Complete
 
-- [ ] `SPEC-installer-packages.md` başarı kriterlerinin tamamı sağlanmış; V1 spec'inin delta ile değişmeyen tüm davranışları korunmuş.
-- [ ] Her iki repoda test/fmt/clippy/build kapıları yeşil; sürüm satırları tutarlı; test sayısı düşmemiş; yeni bastırma/stub/atlanan test yok.
-- [ ] Uçtan uca scratch-HOME smoke'u ve manuel kontroller tamamlanmış; dokümantasyon uygulamayla tutarlı.
+- [x] `SPEC-installer-packages.md` başarı kriterlerinin tamamı sağlanmış; V1 spec'inin delta ile değişmeyen tüm davranışları korunmuş.
+- [x] Her iki repoda test/fmt/clippy/build kapıları yeşil; sürüm satırları tutarlı; test sayısı düşmemiş; yeni bastırma/stub/atlanan test yok.
+- [x] Uçtan uca scratch-HOME smoke'u ve manuel kontroller tamamlanmış; dokümantasyon uygulamayla tutarlı.
 - [ ] İnsan nihai incelemesi ve planın kapatılması.
+
+> Not: Kullanıcı 2026-12-27'de checkpoint'lerde durulmamasını istedi; incelemeler
+> bağımsız subagent'larla ve otomatik kapılarla yapıldı. İnsan nihai incelemesi
+> kullanıcıya aittir.

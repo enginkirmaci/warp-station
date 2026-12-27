@@ -24,6 +24,66 @@ cargo test           # unit tests, live git parity checks and headless UI probes
 The first build fetches GPUI and its dependencies and takes a while. It needs
 the usual Wayland/Vulkan development packages.
 
+## Install and activate
+
+Warp Station does not install packages itself. **Warp Installer**
+(`warp-installer`, in the [warp suite](https://github.com/enginkirmaci/warp-suite))
+owns what is installed on this machine — app and plugin package files,
+dependencies and the shared `~/.warp/packages.json` record. Station reads that
+record and owns activation only: the switches in **Settings → Plugins** and
+**Settings → Suite apps**. There is no Packages screen and no plugin
+marketplace.
+
+```sh
+warp-installer packages list                 # installed and available packages
+warp-installer packages on plugin:pomodoro   # install a plugin and its missing dependencies
+warp-installer packages on app:warp-notes    # install an app package
+warp-installer packages off plugin:pomodoro  # remove the installed files and record
+```
+
+- **Plugins.** Settings → Plugins lists each installed `plugin:*` package with
+  its version, required packages and an activation switch. A newly installed
+  plugin stays off until you enable it; the first-party Pomodoro is the
+  exception (see below). Enabling adds the rail entry — the plugin process
+  starts only when its page is first opened, never at activation or launch.
+  Disabling stops the managed process and removes the rail entry. Neither
+  action deletes the plugin's data under `~/.warp/station/plugin-data/<id>/`
+  or removes your saved preference. A package that is broken, misses a
+  required package or has no runtime is listed with the reason and cannot be
+  enabled.
+- **Suite apps.** Settings → Suite apps is activation for the installed app
+  packages that Station has a switch for: warp-notes, and SnapIt on Windows. A
+  row exists only while its app package is installed; removing the package
+  hides the row, keeps the saved preference, and reinstalling brings the row
+  back with that preference.
+- **Pomodoro** is the first-party `plugin:pomodoro` package, which requires the
+  `app:warp-pomodoro` package; `warp-installer packages on plugin:pomodoro`
+  installs both. Its switch lives in Plugins (the old Suite apps row is gone).
+  An explicit `plugins.enabled.pomodoro` choice wins; until you make one, the
+  legacy `pomodoro.enable_pomodoro` value is used — default **on** — and that
+  old key stays in the file, hidden. The rich page, passive selection, Start /
+  Pause / Skip / Reset, **Open Pomodoro** and the `~/.warp/pomodoro` data are
+  unchanged.
+- **Add plugin.** Settings → Plugins → Add plugin adds a local folder whose
+  root contains `plugin.json`. Station validates the package, copies its files
+  to `~/.warp/station/plugins/<id>/`, records it in `~/.warp/packages.json` as
+  a `local-plugin` package (the only package record Station ever writes) and
+  activates it. The source folder is never written to; a refused or failed add
+  leaves no files, record or activation behind.
+- **Remove** belongs to Warp Installer: `warp-installer packages off <package-id>`
+  removes the package's installed files and record, and refuses while another
+  installed package requires it. Station picks the change up on startup, on
+  regaining focus, when Settings opens and on its once-a-second check, so no
+  restart is needed: the rail entry and page disappear and a managed process
+  stops, while your activation preference, the plugin's data and a local
+  plugin's source folder and `local-plugin` registration stay. Reinstalling
+  the package applies the saved choice again; a removed local plugin comes
+  back from its recorded folder with `warp-installer packages on plugin:<id>`.
+
+[docs/plugins.md](docs/plugins.md) is the plugin author and operator guide:
+package format, `requires` and app-backed rules, the runtime protocol and the
+declarative UI blocks.
+
 ## What it does
 
 - **Repositories** in a rail, each opening as a tab: Changes, History,
@@ -67,10 +127,17 @@ the usual Wayland/Vulkan development packages.
   The titlebar **Open Warp Agent** tile launches the GUI directly and relies
   on the GUI's single-instance behavior to focus an existing window.
 - **The Pomodoro page** is a live view of the sibling
-  [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) timer: the
-  countdown, phase, cycle dots and the day's focus counts, with Start/Pause and
-  Reset driving that app over its door. Its durations, history and
-  notifications live there, never here.
+  [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) timer, provided
+  by the first-party `plugin:pomodoro` package (requiring the
+  `app:warp-pomodoro` package): the countdown, phase, cycle dots and the day's
+  focus counts, with Start/Pause and Reset driving that app over its door. Its
+  durations, history and notifications live there, never here.
+- **Plugins.** Installed `plugin:*` packages from Warp Installer — or a local
+  folder added through Settings → Plugins → Add plugin — are activated in
+  Settings → Plugins. Active plugins appear in the rail between Summary and
+  Tools and draw the declarative page their own process returns; see
+  [Install and activate](#install-and-activate) and
+  [docs/plugins.md](docs/plugins.md).
 - **Worktrees** for a repository are listed with their branch, path,
   uncommitted count and distance from upstream; a chat can be started inside
   one by opening the Warp Agent window on that checkout and sending one
@@ -84,7 +151,12 @@ Everything lives under `~/.warp`:
 
 | Path | What |
 | --- | --- |
-| `~/.warp/station/settings.json` | this app's versioned settings |
+| `~/.warp/station/settings.json` | this app's versioned settings, including plugin activation (`plugins.enabled`) and the Suite apps switches |
+| `~/.warp/packages.json` | the shared package registry: what Warp Installer has installed (Station writes only a local plugin's `local-plugin` record; activation is never stored here) |
+| `~/.warp/station/plugins/<id>/` | installed plugin package copies |
+| `~/.warp/station/plugin-data/<id>/` | each plugin's private data, created before launch and kept on removal |
+| `~/.warp/pomodoro/` | Pomodoro's own settings, history and snapshot, shared with warp-pomodoro |
+| `~/.warp/apps.json` | the suite app executable registry, written by Warp Installer |
 | `~/.warp/station/cache/` | the repository and model caches (disposable) |
 | `~/.warp/station/cache/ai_tags.json` | the README AI-tag cache, keyed by README content hash (regenerable) |
 | `~/.warp/station/assistant/` | the prompt templates |
@@ -92,9 +164,10 @@ Everything lives under `~/.warp`:
 | `~/.warp/snapit/` | the SnapIt settings and layouts, shared with warp-snapit |
 | `~/notes` | the notes store, shared with warp-notes |
 
-Repo tags live in `settings.json`, so the cache is disposable. These paths are
-the current layout; the app reads and writes only them and leaves older
-locations untouched.
+Repo tags live in `settings.json`, so the cache is disposable. Package install
+state lives in `packages.json`; activation preferences live in `settings.json`
+and never in the package registry. These paths are the current layout; the app
+reads and writes only them and leaves older locations untouched.
 
 ## License
 

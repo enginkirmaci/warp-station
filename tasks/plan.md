@@ -5,7 +5,7 @@ Base spec: [SPEC.md](../SPEC.md) — Station Plugin Desteği — V1
 Capability map: [spec/capability-map-installer-packages.md](../spec/capability-map-installer-packages.md)
 Task list target: [tasks/todo.md](todo.md) — bu repoda harici issue tracker tanımı yok.
 Tarih: 2026-12-26
-Durum: onaylandı (2026-12-26); uygulama devam ediyor
+Durum: uygulama tamamlandı (2026-12-27); bağımsız doğrulamalar yeşil, insan nihai incelemesi bekliyor
 
 ## Overview
 

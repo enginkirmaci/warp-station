@@ -1,6 +1,6 @@
 # Spec Delta: Installer-Managed Packages (Apps + Plugins)
 
-Status: approved (2026-12-26)
+Status: implemented (2026-12-27; approved 2026-12-26)
 Tarih: 2026-12-26
 Ana spec: [SPEC.md](SPEC.md) — Station Plugin Desteği — V1
 Capability map: [spec/capability-map-installer-packages.md](spec/capability-map-installer-packages.md)
