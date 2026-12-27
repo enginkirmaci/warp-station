@@ -14,6 +14,7 @@ use crate::ui::formatters::FormattersDrawer;
 use crate::ui::icon;
 use crate::ui::nuget::NugetDrawer;
 use crate::ui::overview::{self, RepoVerb};
+use crate::ui::plugins::{self, PluginPage};
 use crate::ui::pomodoro::PomodoroPage;
 use crate::ui::pr_issues::ActivityVerb;
 use crate::ui::resize;
@@ -26,6 +27,7 @@ use gpui::{
     App, ClipboardItem, Context, Entity, Focusable as _, FontWeight, MouseButton, Render,
     SharedString, Window, WindowControlArea, div, px,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_station_core::activity::{ActivityItem, ActivityRun};
 use warp_station_core::model::WorktreeRow;
@@ -39,6 +41,7 @@ enum Section {
     Repos,
     Summary,
     Pomodoro,
+    Plugin,
     Tools,
     About,
     Settings,
@@ -749,6 +752,15 @@ pub struct MainWindow {
     settings_page: Entity<crate::ui::settings::SettingsPage>,
     summary_page: Entity<SummaryPage>,
     pomodoro_page: Entity<PomodoroPage>,
+    /// The bare plugin id whose embedded page is selected; `None` until a
+    /// plugin rail entry is picked.
+    active_plugin: Option<String>,
+    /// The selected plugin's embedded page, built lazily on first selection.
+    plugin_page: Option<Entity<PluginPage>>,
+    /// The window's focus and visibility as its own observers last reported
+    /// them, so a page built later starts with the same polling gate.
+    window_active: bool,
+    window_visible: bool,
     global_search: Entity<InputState>,
     /// The search popup's keyboard cursor: the row `Enter` opens, counted in
     /// draw order across the popup's groups. A new term resets it to the
@@ -907,6 +919,10 @@ impl MainWindow {
             settings_page,
             summary_page,
             pomodoro_page,
+            active_plugin: None,
+            plugin_page: None,
+            window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
             global_search,
             search_cursor: 0,
             search_openable: Vec::new(),
@@ -961,15 +977,27 @@ impl MainWindow {
         // a minimized or unfocused window parks the Pomodoro poll; the
         // activation and visibility observers resume it on the way back
         cx.observe_window_activation(window, |this, window, cx| {
-            this.pomodoro_page.update(cx, |page, cx| {
-                page.set_window_state(window.is_window_active(), window.is_visible(), cx)
-            });
+            let active = window.is_window_active();
+            let visible = window.is_visible();
+            this.window_active = active;
+            this.window_visible = visible;
+            this.pomodoro_page
+                .update(cx, |page, cx| page.set_window_state(active, visible, cx));
+            if let Some(page) = &this.plugin_page {
+                page.update(cx, |page, cx| page.set_window_state(active, visible, cx));
+            }
         })
         .detach();
         cx.observe_window_visibility(window, |this, _, window, cx| {
-            this.pomodoro_page.update(cx, |page, cx| {
-                page.set_window_state(window.is_window_active(), window.is_visible(), cx)
-            });
+            let active = window.is_window_active();
+            let visible = window.is_visible();
+            this.window_active = active;
+            this.window_visible = visible;
+            this.pomodoro_page
+                .update(cx, |page, cx| page.set_window_state(active, visible, cx));
+            if let Some(page) = &this.plugin_page {
+                page.update(cx, |page, cx| page.set_window_state(active, visible, cx));
+            }
         })
         .detach();
         this
@@ -3501,6 +3529,60 @@ impl MainWindow {
             }))
     }
 
+    /// Select one plugin's embedded page. The page is built the first time the
+    /// plugin is picked; the Store's reusable session starts its process only
+    /// when the visible page sends its first `ui` request.
+    fn open_plugin(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let selected_active = self
+            .store
+            .read(cx)
+            .installed_plugin(plugin_id)
+            .is_some_and(|plugin| plugin.is_active());
+        if !selected_active {
+            self.section = Section::Repos;
+            cx.notify();
+            return;
+        }
+        self.section = Section::Plugin;
+        if self.active_plugin.as_deref() != Some(plugin_id) {
+            if let Some(page) = &self.plugin_page {
+                page.update(cx, |page, cx| page.set_section_active(false, cx));
+            }
+            self.active_plugin = Some(plugin_id.to_string());
+            let store = self.store.clone();
+            let id = plugin_id.to_string();
+            let page = cx.new(|cx| PluginPage::new(store, id, cx));
+            let active = self.window_active;
+            let visible = self.window_visible;
+            page.update(cx, |page, cx| page.set_window_state(active, visible, cx));
+            self.plugin_page = Some(page);
+        }
+        cx.notify();
+    }
+
+    /// One active third-party plugin in the rail: the standard plugin icon, a
+    /// single-line manifest name, and the selected state only while its page
+    /// is the visible section.
+    fn plugin_rail_item(
+        &self,
+        plugin: &plugins::InstalledPlugin,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let plugin_id = plugin.id().to_string();
+        let label = plugin.name().to_string();
+        let selector = format!("rail-plugin-{plugin_id}");
+        let selected = self.section == Section::Plugin
+            && self.active_plugin.as_deref() == Some(plugin_id.as_str());
+        let item_id = SharedString::from(selector.clone());
+        let click_id = plugin_id.clone();
+        shell::rail_item(item_id, plugins::PLUGIN_ICON, label, selected)
+            .whitespace_nowrap()
+            .debug_selector(move || selector.clone())
+            .on_click(cx.listener(move |this, _, _, cx| this.open_plugin(&click_id, cx)))
+            .test_support()
+            .into_any_element()
+    }
+
     fn render_rail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let attention = self
             .store
@@ -3515,6 +3597,7 @@ impl MainWindow {
             .store
             .read(cx)
             .settings_with(|settings| settings.pomodoro.enable_pomodoro);
+        let active_plugins = plugins::rail_plugins(self.store.read(cx));
         let mut rail = shell::rail()
             .debug_selector(|| "app-rail".into())
             .child(
@@ -3563,6 +3646,9 @@ impl MainWindow {
                 cx,
             ));
         }
+        for plugin in &active_plugins {
+            rail = rail.child(self.plugin_rail_item(plugin, cx));
+        }
         rail.child(self.rail_item(
             Section::Tools,
             "rail-tools",
@@ -3599,15 +3685,43 @@ impl MainWindow {
         {
             self.section = Section::Repos;
         }
+        // A plugin that was disabled, removed or lost a required package takes
+        // its rail entry away and drops the selected page back to Repos.
+        if self.section == Section::Plugin {
+            let selected_active = match self.active_plugin.as_deref() {
+                Some(id) => self
+                    .store
+                    .read(cx)
+                    .installed_plugin(id)
+                    .is_some_and(|plugin| plugin.is_active()),
+                None => false,
+            };
+            if !selected_active {
+                self.section = Section::Repos;
+            }
+        }
         let pomodoro_active = self.section == Section::Pomodoro;
         self.pomodoro_page
             .update(cx, |page, cx| page.set_section_active(pomodoro_active, cx));
+        let plugin_active = self.section == Section::Plugin;
+        if let Some(page) = &self.plugin_page {
+            page.update(cx, |page, cx| page.set_section_active(plugin_active, cx));
+        }
 
         let body = div().flex().flex_1().min_w_0().min_h_0();
         match self.section {
             Section::Repos => body.child(self.repos_page.clone()).into_any_element(),
             Section::Summary => body.child(self.summary_page.clone()).into_any_element(),
             Section::Pomodoro => body.child(self.pomodoro_page.clone()).into_any_element(),
+            Section::Plugin => {
+                let page = self.plugin_page.as_ref().filter(|page| {
+                    self.active_plugin.as_deref() == Some(page.read(cx).plugin_id())
+                });
+                match page {
+                    Some(page) => body.child(page.clone()).into_any_element(),
+                    None => body.child(self.repos_page.clone()).into_any_element(),
+                }
+            }
             Section::Tools => body.child(self.render_tools(window, cx)).into_any_element(),
             Section::About => body.child(self.render_about(cx)).into_any_element(),
             Section::Settings => body.child(self.settings_page.clone()).into_any_element(),

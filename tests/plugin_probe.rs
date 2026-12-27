@@ -111,6 +111,26 @@ impl ScratchHome {
         read_jsonl(&self.plugin_data_path(id).join("starts.jsonl"))
     }
 
+    fn requests(&self, id: &str) -> Vec<serde_json::Value> {
+        read_jsonl(&self.plugin_data_path(id).join("requests.jsonl"))
+    }
+
+    fn ui_requests(&self, id: &str) -> usize {
+        self.requests(id)
+            .iter()
+            .filter(|request| request["method"] == "ui")
+            .count()
+    }
+
+    fn invoked_actions(&self, id: &str) -> Vec<String> {
+        self.requests(id)
+            .iter()
+            .filter(|request| request["method"] == "invoke")
+            .filter_map(|request| request["params"]["action"].as_str())
+            .map(str::to_string)
+            .collect()
+    }
+
     fn registry(&self) -> PackageRegistry {
         // Through the shared API's live `~/.warp/packages.json` location.
         PackageRegistry::open()
@@ -330,6 +350,135 @@ fn start_plugin(store: &Store, id: &str) {
         .block_on(session.ui())
         .expect("fixture plugin answers ui");
     assert_eq!(view["blocks"][0]["label"], "fixture idle");
+}
+
+/// One package's `fixture-mode` file selects the view its fake process sends.
+fn set_fixture_mode(home: &ScratchHome, id: &str, mode: &str) {
+    fs::write(home.plugin_path(id).join("fixture-mode"), mode).expect("write fixture mode");
+}
+
+fn draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+/// Open a scratch-window probe over the scratch package registry and settings.
+fn open_probe_window<'a>(
+    cx: &'a mut TestAppContext,
+    home: &ScratchHome,
+    settings_json: &str,
+) -> (
+    gpui::Entity<Store>,
+    async_channel::Receiver<NetCommand>,
+    &'a mut gpui::VisualTestContext,
+) {
+    let settings_path = home.path().join("settings.json");
+    fs::write(&settings_path, settings_json).expect("write scratch settings");
+    let settings = Arc::new(SettingsService::at(settings_path));
+    let (net_tx, net_rx) = async_channel::unbounded();
+    let store = cx.new(|_| Store::with_settings(net_tx, settings));
+    let handle = store.clone();
+    let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    draw(cx);
+    (store, net_rx, cx)
+}
+
+fn click_in(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    draw(cx);
+}
+
+/// Press a control without draining the executor afterward, so a probe can see
+/// the busy state of a request that is still in flight.
+fn press_without_waiting(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    let position = bounds.center();
+    let modifiers = gpui::Modifiers::default();
+    cx.update(|window, cx| {
+        use gpui::InputEvent as _;
+        window.dispatch_event(
+            gpui::MouseDownEvent {
+                position,
+                modifiers,
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::MouseUpEvent {
+                position,
+                modifiers,
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+fn page_labels(cx: &mut gpui::VisualTestContext) -> Vec<String> {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_string))
+            .collect()
+    })
+}
+
+fn has_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
+    page_labels(cx).iter().any(|candidate| candidate == label)
+}
+
+fn has_label_containing(cx: &mut gpui::VisualTestContext, needle: &str) -> bool {
+    page_labels(cx)
+        .iter()
+        .any(|candidate| candidate.contains(needle))
+}
+
+fn wait_for_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        draw(cx);
+        if has_label(cx, label) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_bounds(
+    cx: &mut gpui::VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        draw(cx);
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {selector}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]
@@ -1144,4 +1293,569 @@ fn opening_settings_refreshes_the_package_registry(cx: &mut TestAppContext) {
             .is_some()),
         "opening Settings reads the package registry"
     );
+}
+
+#[gpui::test]
+fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "alpha", &[]);
+    install_executable_plugin(&home, "beta", &[]);
+    install_executable_plugin(&home, "inactive", &[]);
+    install_executable_plugin(&home, "broken", &["app:missing-app"]);
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (_store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{
+            "schema_version": 1,
+            "plugins": {"enabled": {
+                "alpha": true,
+                "beta": true,
+                "inactive": false,
+                "broken": true
+            }}
+        }"#,
+    );
+    draw(cx);
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("rail-plugin-alpha").is_some(),
+        "an installed, enabled plugin gets a rail entry"
+    );
+    assert!(cx.debug_bounds("rail-plugin-beta").is_some());
+    assert!(
+        cx.debug_bounds("rail-plugin-inactive").is_none(),
+        "a disabled plugin has no rail entry"
+    );
+    assert!(
+        cx.debug_bounds("rail-plugin-broken").is_none(),
+        "a blocked plugin has no rail entry"
+    );
+
+    let summary = cx.debug_bounds("rail-summary").expect("the Summary item");
+    let pomodoro = cx.debug_bounds("rail-pomodoro").expect("the Pomodoro item");
+    let alpha = cx.debug_bounds("rail-plugin-alpha").expect("alpha's item");
+    let beta = cx.debug_bounds("rail-plugin-beta").expect("beta's item");
+    let tools = cx.debug_bounds("rail-tools").expect("the Tools item");
+    assert!(
+        summary.origin.y < pomodoro.origin.y,
+        "Pomodoro {pomodoro:?} sits below Summary {summary:?}"
+    );
+    assert!(
+        pomodoro.origin.y < alpha.origin.y,
+        "an active plugin {alpha:?} sits below Pomodoro {pomodoro:?}"
+    );
+    assert!(
+        alpha.origin.y < beta.origin.y,
+        "active plugins keep the Store's dependency order: alpha {alpha:?}, beta {beta:?}"
+    );
+    assert!(
+        beta.origin.y < tools.origin.y,
+        "active plugins sit above Tools {tools:?}"
+    );
+    assert_eq!(alpha.origin.x, summary.origin.x, "the rail is one column");
+    assert!(
+        has_label(cx, "Plugin alpha"),
+        "the rail entry carries the plugin's accessible name: {:?}",
+        page_labels(cx)
+    );
+    assert!(has_label(cx, "Plugin beta"));
+}
+
+#[gpui::test]
+fn active_plugins_take_the_rail_position_when_pomodoro_is_off(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "alpha", &[]);
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (_store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{
+            "schema_version": 1,
+            "pomodoro": {"enable_pomodoro": false},
+            "plugins": {"enabled": {"alpha": true}}
+        }"#,
+    );
+    draw(cx);
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("rail-pomodoro").is_none(),
+        "the saved-off Pomodoro keeps its rail item hidden"
+    );
+    let summary = cx.debug_bounds("rail-summary").expect("the Summary item");
+    let alpha = cx.debug_bounds("rail-plugin-alpha").expect("alpha's item");
+    let tools = cx.debug_bounds("rail-tools").expect("the Tools item");
+    assert!(
+        summary.origin.y < alpha.origin.y && alpha.origin.y < tools.origin.y,
+        "an active plugin still sits between Summary and Tools"
+    );
+}
+
+#[gpui::test]
+fn opening_a_plugin_page_shows_loading_then_the_view(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    assert!(
+        home.starts("focus-timer").is_empty(),
+        "an enabled plugin does not start before its rail entry is selected"
+    );
+
+    // Press the rail entry without draining the executor: the page's first
+    // `ui` request is still pending, so the loading state is what draws.
+    press_without_waiting(cx, "rail-plugin-focus-timer");
+    assert!(cx.debug_bounds("plugin-page").is_some(), "the page opens");
+    assert!(
+        cx.debug_bounds("plugin-loading").is_some(),
+        "the page shows Loading before the first answer"
+    );
+    assert!(cx.debug_bounds("plugin-status-2").is_none());
+
+    draw(cx);
+    wait_for_bounds(cx, "plugin-status-2");
+    assert!(
+        cx.debug_bounds("plugin-loading").is_none(),
+        "the loading state leaves once the view lands"
+    );
+    assert_eq!(
+        home.starts("focus-timer").len(),
+        1,
+        "the first selection starts exactly one process"
+    );
+    assert!(home.ui_requests("focus-timer") >= 1);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn selecting_a_plugin_starts_once_and_scopes_the_page(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "alpha", &[]);
+    install_executable_plugin(&home, "beta", &[]);
+    set_fixture_mode(&home, "alpha", "rich-view");
+    set_fixture_mode(&home, "beta", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"alpha":true,"beta":true}}}"#,
+    );
+    draw(cx);
+    assert!(
+        home.starts("alpha").is_empty() && home.starts("beta").is_empty(),
+        "activation never starts a plugin process"
+    );
+
+    click_in(cx, "rail-plugin-alpha");
+    wait_for_bounds(cx, "plugin-title-alpha");
+    assert_eq!(
+        home.starts("alpha").len(),
+        1,
+        "the first selection starts one process"
+    );
+    assert!(
+        home.starts("beta").is_empty(),
+        "another active plugin stays idle"
+    );
+    assert!(cx.debug_bounds("plugin-title-beta").is_none());
+
+    let first_alpha_ui = home.ui_requests("alpha");
+    click_in(cx, "rail-plugin-alpha");
+    draw(cx);
+    assert_eq!(
+        home.starts("alpha").len(),
+        1,
+        "selecting the same plugin again starts no second process"
+    );
+
+    click_in(cx, "rail-summary");
+    draw(cx);
+    assert!(cx.debug_bounds("plugin-page").is_none());
+    click_in(cx, "rail-plugin-alpha");
+    wait_for_bounds(cx, "plugin-title-alpha");
+    assert_eq!(
+        home.starts("alpha").len(),
+        1,
+        "returning to the plugin reuses its process"
+    );
+    assert!(
+        home.ui_requests("alpha") > first_alpha_ui,
+        "reopening asks for a fresh view on the same process"
+    );
+
+    click_in(cx, "rail-plugin-beta");
+    wait_for_bounds(cx, "plugin-title-beta");
+    assert!(
+        cx.debug_bounds("plugin-title-alpha").is_none(),
+        "the page is scoped to the selected plugin"
+    );
+    assert_eq!(home.starts("beta").len(), 1);
+    assert_eq!(home.starts("alpha").len(), 1);
+
+    click_in(cx, "rail-plugin-alpha");
+    wait_for_bounds(cx, "plugin-title-alpha");
+    assert_eq!(
+        home.starts("alpha").len(),
+        1,
+        "switching back reuses alpha's single process"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn plugin_page_renders_blocks_and_invokes_rows_and_actions(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-block-markdown-0");
+
+    let markdown = cx
+        .debug_bounds("plugin-block-markdown-0")
+        .expect("the markdown block");
+    let list = cx
+        .debug_bounds("plugin-block-list-1")
+        .expect("the list block");
+    let status = cx
+        .debug_bounds("plugin-status-2")
+        .expect("the status block");
+    let actions = cx
+        .debug_bounds("plugin-block-actions-3")
+        .expect("the actions block");
+    assert!(
+        markdown.origin.y < list.origin.y,
+        "blocks render in view order"
+    );
+    assert!(list.origin.y < status.origin.y);
+    assert!(status.origin.y < actions.origin.y);
+
+    cx.debug_bounds("plugin-list-row-1-0")
+        .expect("the row carrying an action");
+    cx.debug_bounds("plugin-list-row-1-1")
+        .expect("the plain row");
+    cx.debug_bounds("plugin-action-3-start")
+        .expect("the primary action");
+    cx.debug_bounds("plugin-action-3-slow")
+        .expect("the secondary action");
+    cx.debug_bounds("plugin-action-3-disabled")
+        .expect("the disabled action");
+
+    assert!(has_label(cx, "Row action"), "{:?}", page_labels(cx));
+    assert!(has_label(cx, "Plain row"));
+    assert!(
+        has_label(cx, "fixture idle"),
+        "the status label is exposed: {:?}",
+        page_labels(cx)
+    );
+    assert!(
+        has_label(cx, "Plugin focus-timer"),
+        "the manifest name is the accessible rail/page name: {:?}",
+        page_labels(cx)
+    );
+
+    click_in(cx, "plugin-list-row-1-0");
+    assert_eq!(
+        home.invoked_actions("focus-timer"),
+        vec!["row-action".to_string()],
+        "a row carrying an action sends invoke"
+    );
+    assert!(
+        wait_for_label(cx, "action row-action #1"),
+        "the returned view replaces the page: {:?}",
+        page_labels(cx)
+    );
+
+    click_in(cx, "plugin-action-3-start");
+    assert_eq!(
+        home.invoked_actions("focus-timer"),
+        vec!["row-action".to_string(), "start".to_string()],
+        "an action button sends invoke"
+    );
+    assert!(
+        wait_for_label(cx, "action start #2"),
+        "the returned view replaces the page: {:?}",
+        page_labels(cx)
+    );
+
+    click_in(cx, "plugin-action-3-disabled");
+    assert_eq!(
+        home.invoked_actions("focus-timer").len(),
+        2,
+        "a plugin-disabled action sends nothing"
+    );
+    assert!(has_label(cx, "action start #2"));
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn action_controls_are_busy_and_ignore_clicks_while_in_flight(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-action-3-slow");
+    let ui_before = home.ui_requests("focus-timer");
+
+    press_without_waiting(cx, "plugin-action-3-slow");
+    assert!(
+        cx.debug_bounds("plugin-busy").is_some(),
+        "the page names the in-flight action"
+    );
+    assert!(
+        home.invoked_actions("focus-timer").is_empty(),
+        "the slow request has not finished yet"
+    );
+
+    // Every control is busy while the request is in flight: this press is
+    // ignored instead of queueing a second invoke.
+    press_without_waiting(cx, "plugin-action-3-start");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        wait_for_label(cx, "action slow #1"),
+        "the slow view lands: {:?}",
+        page_labels(cx)
+    );
+    assert_eq!(
+        home.invoked_actions("focus-timer"),
+        vec!["slow".to_string()],
+        "the second press sent nothing while the first was in flight"
+    );
+    assert!(
+        cx.debug_bounds("plugin-busy").is_none(),
+        "the busy state clears when the view lands"
+    );
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        ui_before,
+        "the action triggered invoke, not a poll"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn plugin_polling_runs_once_a_second_only_while_visible(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    let initial = home.ui_requests("focus-timer");
+    assert_eq!(initial, 1, "opening the page asks once at once");
+
+    cx.executor().advance_clock(Duration::from_millis(999));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        initial,
+        "no lap runs before the second is up"
+    );
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        initial + 1,
+        "one poll lap runs after one second"
+    );
+
+    cx.deactivate_window();
+    draw(cx);
+    let parked = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        parked,
+        "an unfocused window makes no poll laps"
+    );
+    assert!(
+        cx.debug_bounds("plugin-status-2").is_some(),
+        "the last known view stays on screen"
+    );
+
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        home.ui_requests("focus-timer") > parked,
+        "reactivation resumes the poll at once"
+    );
+
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    draw(cx);
+    let hidden = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        hidden,
+        "a hidden window makes no poll laps"
+    );
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        home.ui_requests("focus-timer") > hidden,
+        "becoming visible again resumes the poll"
+    );
+
+    click_in(cx, "rail-summary");
+    draw(cx);
+    let left = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        left,
+        "a hidden plugin section makes no poll laps"
+    );
+    assert!(cx.debug_bounds("plugin-page").is_none());
+
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    assert!(
+        home.ui_requests("focus-timer") > left,
+        "reopening the section asks at once"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn plugin_page_distinguishes_empty_and_error_states(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "empty-plugin", &[]);
+    install_executable_plugin(&home, "bad-plugin", &[]);
+    set_fixture_mode(&home, "empty-plugin", "empty-view");
+    set_fixture_mode(&home, "bad-plugin", "bad-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"empty-plugin":true,"bad-plugin":true}}}"#,
+    );
+    draw(cx);
+
+    click_in(cx, "rail-plugin-empty-plugin");
+    wait_for_bounds(cx, "plugin-empty");
+    assert!(cx.debug_bounds("plugin-loading").is_none());
+    assert!(cx.debug_bounds("plugin-error").is_none());
+    assert!(cx.debug_bounds("plugin-status-0").is_none());
+    assert!(cx.debug_bounds("plugin-block-markdown-0").is_none());
+
+    click_in(cx, "rail-plugin-bad-plugin");
+    wait_for_bounds(cx, "plugin-error");
+    assert!(cx.debug_bounds("plugin-loading").is_none());
+    assert!(cx.debug_bounds("plugin-empty").is_none());
+    assert!(
+        cx.debug_bounds("plugin-block-markdown-0").is_none(),
+        "a rejected view renders no partial block"
+    );
+    assert!(
+        has_label_containing(cx, "invalid plugin view"),
+        "the error message names the invalid view: {:?}",
+        page_labels(cx)
+    );
+
+    let failed = home.ui_requests("bad-plugin");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("bad-plugin"),
+        failed,
+        "an error page does not poll in a restart loop"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn deactivating_the_selected_plugin_removes_its_rail_entry_and_falls_back(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    install_executable_plugin(&home, "focus-timer", &[]);
+    set_fixture_mode(&home, "focus-timer", "rich-view");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"focus-timer":true}}}"#,
+    );
+    draw(cx);
+    click_in(cx, "rail-plugin-focus-timer");
+    wait_for_bounds(cx, "plugin-status-2");
+    let pid = start_pids(&home, "focus-timer")[0];
+
+    cx.update_entity(&store, |s, cx| {
+        s.set_plugin_enabled("focus-timer", false)
+            .expect("disable the plugin");
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("rail-plugin-focus-timer").is_none(),
+        "a disabled plugin leaves the rail"
+    );
+    assert!(
+        cx.debug_bounds("plugin-page").is_none(),
+        "the selected plugin page falls back"
+    );
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "a disabled selected plugin falls back to Repos"
+    );
+    wait_until_exited(pid);
+
+    let stopped = home.ui_requests("focus-timer");
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.ui_requests("focus-timer"),
+        stopped,
+        "the hidden page stops polling"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }

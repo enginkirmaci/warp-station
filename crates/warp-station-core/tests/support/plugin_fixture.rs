@@ -40,6 +40,9 @@ fn main() {
     let flag = |name: &str| mode.split_whitespace().any(|word| word == name);
     let ignore_eof = flag("ignore-eof");
     let exit_after_reply = flag("exit-after-reply");
+    let rich_view = flag("rich-view");
+    let empty_view = flag("empty-view");
+    let bad_view = flag("bad-view");
     if flag("ignore-term") {
         ignore_sigterm();
     }
@@ -124,7 +127,7 @@ fn main() {
                     let response = format!(
                         "{{\"id\":{},\"ok\":true,\"result\":{}}}",
                         id.wrapping_add(1),
-                        view("fixture wrong id")
+                        view("fixture wrong id", rich_view, empty_view, bad_view)
                     );
                     if let Err(err) = respond(&stdout, &response) {
                         eprintln!("fixture: cannot answer: {err}");
@@ -139,19 +142,25 @@ fn main() {
                     }
                     continue;
                 }
+                Some("slow") => {
+                    thread::sleep(Duration::from_millis(350));
+                }
                 _ => {}
             }
         }
         let response = match method.as_str() {
             "ui" => format!(
                 "{{\"id\":{id},\"ok\":true,\"result\":{}}}",
-                view("fixture idle")
+                view("fixture idle", rich_view, empty_view, bad_view)
             ),
             "invoke" => {
                 handled += 1;
                 let action = action.unwrap_or_default();
                 let label = format!("action {action} #{handled}");
-                format!("{{\"id\":{id},\"ok\":true,\"result\":{}}}", view(&label))
+                format!(
+                    "{{\"id\":{id},\"ok\":true,\"result\":{}}}",
+                    view(&label, rich_view, empty_view, bad_view)
+                )
             }
             "open_window" => format!("{{\"id\":{id},\"ok\":true,\"result\":{{}}}}"),
             other => format!(
@@ -238,7 +247,22 @@ fn append_line(path: &Path, line: &str) -> io::Result<()> {
     file.flush()
 }
 
-fn view(label: &str) -> String {
+fn view(label: &str, rich: bool, empty: bool, bad: bool) -> String {
+    if bad {
+        // A valid block followed by an unsupported one: the whole view must be
+        // rejected, never rendered partially.
+        return "{\"blocks\":[{\"type\":\"markdown\",\"text\":\"partial view must not render\"},{\"type\":\"chart\"}]}".to_string();
+    }
+    if empty {
+        return "{\"blocks\":[]}".to_string();
+    }
+    if rich {
+        return format!(
+            "{{\"blocks\":[{{\"type\":\"markdown\",\"text\":{}}},{{\"type\":\"list\",\"items\":[{{\"title\":\"Row action\",\"subtitle\":\"Runs a row action\",\"badge\":\"beta\",\"tone\":\"accent\",\"action\":\"row-action\"}},{{\"title\":\"Plain row\",\"subtitle\":\"No action here\"}}]}},{{\"type\":\"status\",\"label\":{},\"tone\":\"success\"}},{{\"type\":\"actions\",\"items\":[{{\"id\":\"start\",\"label\":\"Start\",\"kind\":\"primary\"}},{{\"id\":\"slow\",\"label\":\"Slow\"}},{{\"id\":\"disabled\",\"label\":\"Disabled\",\"disabled\":true}}]}}]}}",
+            json_string("## Fixture\n\nHello from the plugin."),
+            json_string(label)
+        );
+    }
     format!(
         "{{\"blocks\":[{{\"type\":\"status\",\"label\":{}}},{{\"type\":\"actions\",\"items\":[{{\"id\":\"start\",\"label\":\"Start\",\"kind\":\"primary\"}}]}}]}}",
         json_string(label)

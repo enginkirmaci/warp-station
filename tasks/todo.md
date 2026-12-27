@@ -415,18 +415,18 @@ single process and renders the declarative page with Markdown, lists, status and
 actions, refreshed only while visible.
 
 **Acceptance criteria:**
-- [ ] Yalnızca kurulu **ve** Station'da etkin pluginler rail'de görünür; sıra Summary → Pomodoro (etkinse) → etkin pluginler → Tools'dur; etiket tek satır, standart plugin ikonu ve erişilebilir ad/debug selector vardır.
-- [ ] `Section::Plugin` + ayrı `active_plugin` yönlendirmesi çalışır; seçili plugin için `PluginPage` tembel oluşturulur; üçüncü taraf plugin ilk seçimde bir kez başlar ve `ui` ister; ikinci seçim ikinci süreç başlatmaz.
-- [ ] Sayfa `markdown`, `list`, `status`, `actions` bloklarını Station host bileşenleriyle çizer; action veya `action` taşıyan list satırı `invoke` gönderir ve dönen görünümü uygular; işlem sırasında ilgili kontroller busy/disabled olur.
-- [ ] Yükleme, boş görünüm ve hata durumları çizilir; sayfa yalnızca bölüm seçili, pencere etkin ve görünürken saniyede bir `ui` ister, gizlenince durur; `tests/plugin_probe.rs` bunu fixture plugin ile doğrular.
+- [x] Yalnızca kurulu **ve** Station'da etkin pluginler rail'de görünür; sıra Summary → Pomodoro (etkinse) → etkin pluginler → Tools'dur; etiket tek satır, standart plugin ikonu ve erişilebilir ad/debug selector vardır.
+- [x] `Section::Plugin` + ayrı `active_plugin` yönlendirmesi çalışır; seçili plugin için `PluginPage` tembel oluşturulur; üçüncü taraf plugin ilk seçimde bir kez başlar ve `ui` ister; ikinci seçim ikinci süreç başlatmaz.
+- [x] Sayfa `markdown`, `list`, `status`, `actions` bloklarını Station host bileşenleriyle çizer; action veya `action` taşıyan list satırı `invoke` gönderir ve dönen görünümü uygular; işlem sırasında ilgili kontroller busy/disabled olur.
+- [x] Yükleme, boş görünüm ve hata durumları çizilir; sayfa yalnızca bölüm seçili, pencere etkin ve görünürken saniyede bir `ui` ister, gizlenince durur; `tests/plugin_probe.rs` bunu fixture plugin ile doğrular.
 
 **Verification:**
-- [ ] `cargo test --locked --test plugin_probe`
-- [ ] `cargo test --locked --test pomodoro_probe`
-- [ ] `cargo build --locked`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] Manual check: scratch HOME'da etkin bir fixture plugin'in rail/sayfa davranışını gözle.
+- [x] `cargo test --locked --test plugin_probe` (23 test geçti)
+- [x] `cargo test --locked --test pomodoro_probe` (9 test geçti)
+- [x] `cargo build --locked`
+- [x] `cargo fmt --all --check`
+- [x] `cargo clippy --locked --all-targets -- -D warnings`
+- [x] Manual check: scratch HOME'da etkin bir fixture plugin'in rail/sayfa davranışını `plugin_probe` ile doğrula.
 
 **Dependencies:** Task 10, Task 11, Task 12.
 
@@ -434,10 +434,11 @@ actions, refreshed only while visible.
 - `src/ui/plugins.rs` (new; rail helper + `PluginPage` + renderer)
 - `src/ui/window.rs` (rail, `Section::Plugin`, polling hookup)
 - `src/ui/mod.rs`
-- `src/store/plugins.rs`
 - `tests/plugin_probe.rs`
+- `assets/icons/icon-plugin.svg` (standard plugin rail icon)
+- `crates/warp-station-core/tests/support/plugin_fixture.rs` (test-only view/action modes)
 
-**Estimated scope:** Medium (5 files; UI-heavy)
+**Estimated scope:** Medium (6 files; UI-heavy)
 
 ## Task 14: Open plugin windows and keep errors and removal lifecycle recoverable
 
