@@ -21,7 +21,6 @@ pub mod nuget;
 pub mod opencode;
 pub mod paths;
 pub mod plugin;
-pub mod pomodoro;
 pub mod process;
 pub mod rate;
 pub mod refresh;

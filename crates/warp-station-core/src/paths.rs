@@ -67,11 +67,16 @@ impl AppPaths {
     pub fn plugin_data_dir(plugin_id: &str) -> PathBuf {
         Self::plugin_data_root().join(plugin_id)
     }
-    /// The Pomodoro timer's own folder, `~/.warp/pomodoro`: warp-pomodoro owns
-    /// its settings, history and live snapshot there, and publishes the door
-    /// endpoint beside them while it runs (the Pomodoro section reads it).
-    pub fn pomodoro_dir() -> PathBuf {
-        suite::app_dir("pomodoro")
+    /// The root holding private loadable copies of native plugin libraries,
+    /// `~/.warp/station/plugin-cache`. Packages stay replaceable while a
+    /// library is loaded from its cache copy.
+    pub fn plugin_cache_root() -> PathBuf {
+        Self::app_dir().join("plugin-cache")
+    }
+    /// One native plugin's private cache directory,
+    /// `~/.warp/station/plugin-cache/<id>/`.
+    pub fn plugin_cache_dir(plugin_id: &str) -> PathBuf {
+        Self::plugin_cache_root().join(plugin_id)
     }
 }
 
@@ -154,20 +159,26 @@ mod tests {
             AppPaths::plugin_data_dir("example"),
             root.join("station").join("plugin-data").join("example")
         );
+        assert_eq!(
+            AppPaths::plugin_cache_root(),
+            root.join("station").join("plugin-cache")
+        );
+        assert_eq!(
+            AppPaths::plugin_cache_dir("example"),
+            root.join("station").join("plugin-cache").join("example")
+        );
         assert_eq!(AppPaths::notes_dir(), home().join("notes"));
     }
 
     #[test]
-    fn the_flow_cache_and_pomodoro_folder_sit_in_their_known_places() {
+    fn the_flow_cache_sits_in_its_known_place() {
         let _guard = crate::test_support::HOME_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let root = AppPaths::user_data_root();
         assert_eq!(
             AppPaths::flow_cache_file(),
             AppPaths::app_dir().join("cache").join("flow.json")
         );
-        assert_eq!(AppPaths::pomodoro_dir(), root.join("pomodoro"));
     }
 }
 

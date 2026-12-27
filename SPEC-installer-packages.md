@@ -6,6 +6,14 @@ Ana spec: [SPEC.md](SPEC.md) — Station Plugin Desteği — V1
 Capability map: [spec/capability-map-installer-packages.md](spec/capability-map-installer-packages.md)
 Modüller: `installer-packages`, `plugin-delivery`, `station-packages`
 
+> **Superseded in part:** `plugin:pomodoro` artık `app:warp-pomodoro` bağımlılığı
+> olmayan native bir paket olarak gelir; paket kaynağı Station reposundaki
+> `plugins/pomodoro` Cargo crate'idir ve Installer native kütüphaneyi derleyip
+> paketler. Bu değişiklikler [SPEC-pomodoro-native-plugin.md](SPEC-pomodoro-native-plugin.md)
+> delta'sındadır; `app:warp-pomodoro` app pin'i ve app paketi bu delta ile
+> kaldırılmıştır. Diğer paket/kurulum/aktivasyon sözleşmeleri bu spec'teki gibi
+> kalır.
+
 Bu delta, `SPEC.md`'de tanımlanan plugin desteğini Warp Installer ile
 bütünleştirir ve Warp Installer'a uygulama + plugin paketleri için birleşik bir
 kurulum/aç-kapat (kur/kaldır) yüzeyi ekler. Gerçek aktivasyon Station'da, mevcut

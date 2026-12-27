@@ -1,20 +1,24 @@
 //! The plugin package manifest: `plugin.json` parsing and validation.
 //!
 //! The manifest carries only the package's identity, metadata, platform
-//! executables, package requirements and window capability. A plugin describes
-//! its UI at runtime through the plugin protocol; it is never declared here.
+//! executables, native libraries, package requirements and window capability.
+//! A plugin describes its UI at runtime through the plugin protocol; it is never
+//! declared here.
 //!
-//! A plugin either ships an executable for the current platform or is
-//! app-backed: it declares at least one canonical package requirement and
-//! relies on Station's built-in adapter for its runtime code. Requirements use
-//! the shared `PackageId` grammar (`app:<slug>` or `plugin:<slug>`); the
-//! reserved `pomodoro` id is still a valid `plugin:pomodoro` requirement.
+//! A plugin's runtime source is exactly one of three forms: a process plugin
+//! that ships an `executable` for the current platform, a native plugin that
+//! ships a `library` for the current platform plus `abi_version: 1`, or an
+//! app-backed plugin with no executable or library but at least one canonical
+//! package requirement that relies on Station's built-in adapter for its
+//! runtime code. Requirements use the shared `PackageId` grammar
+//! (`app:<slug>` or `plugin:<slug>`); the reserved `pomodoro` id is still a
+//! valid `plugin:pomodoro` requirement.
 //!
 //! The general [`PluginManifest::parse`] and [`PluginManifest::from_package`]
 //! entry points accept the first-party `pomodoro` package id: that package is
-//! an app-backed manifest loaded like any other. Local third-party installation
-//! (Station's Add plugin flow) must call
-//! [`PluginManifest::validate_local_install`], which rejects the reserved id.
+//! loaded like any other. Local third-party installation (Station's Add plugin
+//! flow) must call [`PluginManifest::validate_local_install`], which rejects the
+//! reserved id and native library manifests.
 
 use crate::plugin::PluginError;
 use serde::Deserialize;
@@ -31,6 +35,21 @@ pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const RESERVED_PLUGIN_ID: &str = "pomodoro";
 /// Longest plugin id accepted, in ASCII bytes.
 pub const MAX_PLUGIN_ID_LEN: usize = 40;
+/// The native plugin ABI version this host understands. Native manifests must
+/// declare this value and the loaded library's `warp_plugin_abi_version` export
+/// must return it.
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 1;
+
+/// Which runtime source a manifest declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginRuntimeKind {
+    /// A process plugin launched from the platform `executable`.
+    Executable,
+    /// A native plugin loaded into the host from the platform `library`.
+    NativeLibrary,
+    /// A manifest with neither runtime that relies on a built-in host adapter.
+    AppBacked,
+}
 
 /// One validated `plugin.json` manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,10 +62,19 @@ pub struct PluginManifest {
     /// Relative executable paths keyed by the platform keys `linux` and
     /// `windows`. When `executable` is declared, the current platform's key is
     /// always present after parsing; the map is empty for an app-backed
-    /// plugin that omits `executable` and declares `requires`.
+    /// plugin or a native library plugin.
     pub executable: BTreeMap<String, String>,
+    /// Relative native library paths keyed by the platform keys `linux` and
+    /// `windows`. When `library` is declared, the current platform's key is
+    /// always present after parsing; the map is empty for executable and
+    /// app-backed plugins.
+    pub library: BTreeMap<String, String>,
+    /// The native ABI version declared beside `library`; always `Some(1)` for a
+    /// native manifest and `None` otherwise.
+    pub abi_version: Option<u32>,
     /// Canonical package ids this plugin requires, in manifest order. Empty
-    /// for a self-contained plugin; non-empty whenever `executable` is absent.
+    /// for a self-contained plugin; non-empty whenever both `executable` and
+    /// `library` are absent.
     pub requires: Vec<PackageId>,
     pub window: bool,
 }
@@ -69,6 +97,10 @@ struct RawManifest {
     version: Option<String>,
     #[serde(default)]
     executable: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_library")]
+    library: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    abi_version: Option<u32>,
     #[serde(default)]
     requires: Option<Vec<String>>,
     #[serde(default)]
@@ -77,11 +109,12 @@ struct RawManifest {
 
 impl PluginManifest {
     /// Parse and validate a manifest from JSON. This checks structure, ids,
-    /// requirements, path shape and, when declared, the current platform's
-    /// executable entry; use [`Self::from_package`] to also require a declared
-    /// executable file to exist on disk. This is the general entry point used
-    /// by the first-party `pomodoro` package; local installation must also
-    /// call [`Self::validate_local_install`].
+    /// requirements, runtime-source exclusivity, path shape and, when
+    /// declared, the current platform's executable or library entry; use
+    /// [`Self::from_package`] to also require a declared runtime file to exist
+    /// on disk. This is the general entry point used by first-party packages;
+    /// local installation must also call
+    /// [`Self::validate_local_install`].
     pub fn parse(json: &str) -> Result<Self, PluginError> {
         let raw: RawManifest = serde_json::from_str(json)
             .map_err(|err| PluginError::new(format!("invalid plugin.json: {err}")))?;
@@ -103,8 +136,19 @@ impl PluginManifest {
         let description = raw.description.unwrap_or_default().trim().to_string();
 
         let requires = validate_requirements(raw.requires, &id)?;
-        let executable = match raw.executable {
-            Some(executable) => {
+        if raw.executable.is_some() && raw.library.is_some() {
+            return Err(PluginError::new(
+                "plugin.json cannot declare both executable and library",
+            ));
+        }
+
+        let (executable, library, abi_version) = match (raw.executable, raw.library) {
+            (Some(executable), None) => {
+                if raw.abi_version.is_some() {
+                    return Err(PluginError::new(
+                        "plugin.json abi_version is only allowed with a library",
+                    ));
+                }
                 let platform = platform_key()?;
                 if !executable.contains_key(platform) {
                     return Err(PluginError::new(format!(
@@ -114,16 +158,52 @@ impl PluginManifest {
                 for (platform, path) in &executable {
                     validate_executable_path(platform, path)?;
                 }
-                executable
+                (executable, BTreeMap::new(), None)
             }
-            None => {
-                if requires.is_empty() {
+            (None, Some(library)) => {
+                let abi_version = match raw.abi_version {
+                    Some(version) if version == NATIVE_PLUGIN_ABI_VERSION => version,
+                    Some(version) => {
+                        return Err(PluginError::new(format!(
+                            "plugin.json abi_version {version} is not supported (expected {NATIVE_PLUGIN_ABI_VERSION})"
+                        )));
+                    }
+                    None => {
+                        return Err(PluginError::new(
+                            "plugin.json library requires abi_version 1",
+                        ));
+                    }
+                };
+                if raw.window {
                     return Err(PluginError::new(
-                        "plugin.json must declare an executable or a non-empty requires list",
+                        "plugin.json window: true is not allowed for a library plugin",
                     ));
                 }
-                BTreeMap::new()
+                let platform = platform_key()?;
+                if !library.contains_key(platform) {
+                    return Err(PluginError::new(format!(
+                        "plugin.json has no library for {platform}"
+                    )));
+                }
+                for (platform, path) in &library {
+                    validate_library_path(platform, path)?;
+                }
+                (BTreeMap::new(), library, Some(abi_version))
             }
+            (None, None) => {
+                if raw.abi_version.is_some() {
+                    return Err(PluginError::new(
+                        "plugin.json abi_version is only allowed with a library",
+                    ));
+                }
+                if requires.is_empty() {
+                    return Err(PluginError::new(
+                        "plugin.json must declare an executable, a library, or a non-empty requires list",
+                    ));
+                }
+                (BTreeMap::new(), BTreeMap::new(), None)
+            }
+            (Some(_), Some(_)) => unreachable!("both runtime sources were rejected above"),
         };
 
         Ok(Self {
@@ -133,41 +213,73 @@ impl PluginManifest {
             description,
             version,
             executable,
+            library,
+            abi_version,
             requires,
             window: raw.window,
         })
     }
 
     /// Read `plugin.json` from `package_dir`, validate it and, when the
-    /// manifest declares an executable, require the current platform's
-    /// executable to exist inside the package. App-backed manifests omit
-    /// `executable` and load without one. Like [`Self::parse`], this accepts
-    /// the first-party `pomodoro` package; local installation must also call
+    /// manifest declares an executable or library, require the current
+    /// platform's file to exist inside the package. App-backed manifests omit
+    /// both and load without one. Like [`Self::parse`], this accepts the
+    /// first-party `pomodoro` package; local installation must also call
     /// [`Self::validate_local_install`].
     pub fn from_package(package_dir: &Path) -> Result<Self, PluginError> {
-        let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE);
-        let json = std::fs::read_to_string(&manifest_path).map_err(|err| {
-            PluginError::new(format!("cannot read {}: {err}", manifest_path.display()))
-        })?;
-        let manifest = Self::parse(&json)?;
-        if !manifest.executable.is_empty() {
-            manifest.executable_path(package_dir)?;
+        let manifest = Self::read_manifest(package_dir)?;
+        match manifest.runtime_kind() {
+            PluginRuntimeKind::Executable => {
+                manifest.executable_path(package_dir)?;
+            }
+            PluginRuntimeKind::NativeLibrary => {
+                manifest.library_path(package_dir)?;
+            }
+            PluginRuntimeKind::AppBacked => {}
         }
         Ok(manifest)
     }
 
+    /// Read and parse `plugin.json` without checking that the declared runtime
+    /// file exists. Package views use this after a file check failure to keep
+    /// the manifest's metadata and runtime kind visible beside the error.
+    pub(crate) fn read_manifest(package_dir: &Path) -> Result<Self, PluginError> {
+        let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE);
+        let json = std::fs::read_to_string(&manifest_path).map_err(|err| {
+            PluginError::new(format!("cannot read {}: {err}", manifest_path.display()))
+        })?;
+        Self::parse(&json)
+    }
+
     /// Check that this manifest may be installed as a local third-party
     /// plugin. Station's Add plugin flow reserves the first-party `pomodoro`
-    /// id and must call this before installing; the first-party Pomodoro
-    /// package itself uses the general [`Self::parse`] and
-    /// [`Self::from_package`] entry points instead.
+    /// id and only accepts process plugins or app-backed manifests; native
+    /// library plugins come from trusted suite packages through the Installer.
+    /// The first-party Pomodoro package itself uses the general
+    /// [`Self::parse`] and [`Self::from_package`] entry points instead.
     pub fn validate_local_install(&self) -> Result<(), PluginError> {
+        if self.runtime_kind() == PluginRuntimeKind::NativeLibrary {
+            return Err(PluginError::new(
+                "native library plugins can only be installed from suite packages",
+            ));
+        }
         if self.id == RESERVED_PLUGIN_ID {
             return Err(PluginError::new(format!(
                 "plugin id '{RESERVED_PLUGIN_ID}' is reserved for a built-in plugin"
             )));
         }
         Ok(())
+    }
+
+    /// Which runtime source this manifest declares.
+    pub fn runtime_kind(&self) -> PluginRuntimeKind {
+        if !self.library.is_empty() {
+            PluginRuntimeKind::NativeLibrary
+        } else if !self.executable.is_empty() {
+            PluginRuntimeKind::Executable
+        } else {
+            PluginRuntimeKind::AppBacked
+        }
     }
 
     /// Resolve the current platform's executable inside `package_dir`. The
@@ -179,32 +291,7 @@ impl PluginManifest {
         let relative = self.executable.get(platform).ok_or_else(|| {
             PluginError::new(format!("plugin manifest has no executable for {platform}"))
         })?;
-
-        let root = package_dir.canonicalize().map_err(|err| {
-            PluginError::new(format!(
-                "cannot resolve plugin package {}: {err}",
-                package_dir.display()
-            ))
-        })?;
-        let resolved = package_dir.join(relative).canonicalize().map_err(|err| {
-            PluginError::new(format!("plugin executable {relative:?} is missing: {err}"))
-        })?;
-        if !resolved.starts_with(&root) {
-            return Err(PluginError::new(format!(
-                "plugin executable {relative:?} resolves outside the package"
-            )));
-        }
-
-        let metadata = std::fs::metadata(&resolved).map_err(|err| {
-            PluginError::new(format!(
-                "plugin executable {relative:?} cannot be read: {err}"
-            ))
-        })?;
-        if !metadata.is_file() {
-            return Err(PluginError::new(format!(
-                "plugin executable {relative:?} is not a file"
-            )));
-        }
+        let (resolved, metadata) = resolve_package_file(package_dir, relative, "executable")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -216,6 +303,64 @@ impl PluginManifest {
         }
 
         Ok(resolved)
+    }
+
+    /// Resolve the current platform's native library inside `package_dir`. The
+    /// path must stay inside the package even after symlinks are resolved and
+    /// name a regular file; no execute bit is required. Executable and
+    /// app-backed manifests have no library and return an error.
+    pub fn library_path(&self, package_dir: &Path) -> Result<PathBuf, PluginError> {
+        let platform = platform_key()?;
+        let relative = self.library.get(platform).ok_or_else(|| {
+            PluginError::new(format!("plugin manifest has no library for {platform}"))
+        })?;
+        let (resolved, _metadata) = resolve_package_file(package_dir, relative, "library")?;
+        Ok(resolved)
+    }
+}
+
+fn resolve_package_file(
+    package_dir: &Path,
+    relative: &str,
+    kind: &str,
+) -> Result<(PathBuf, std::fs::Metadata), PluginError> {
+    let root = package_dir.canonicalize().map_err(|err| {
+        PluginError::new(format!(
+            "cannot resolve plugin package {}: {err}",
+            package_dir.display()
+        ))
+    })?;
+    let resolved = package_dir
+        .join(relative)
+        .canonicalize()
+        .map_err(|err| PluginError::new(format!("plugin {kind} {relative:?} is missing: {err}")))?;
+    if !resolved.starts_with(&root) {
+        return Err(PluginError::new(format!(
+            "plugin {kind} {relative:?} resolves outside the package"
+        )));
+    }
+    let metadata = std::fs::metadata(&resolved).map_err(|err| {
+        PluginError::new(format!("plugin {kind} {relative:?} cannot be read: {err}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(PluginError::new(format!(
+            "plugin {kind} {relative:?} is not a file"
+        )));
+    }
+    Ok((resolved, metadata))
+}
+
+/// `library` is either absent or a platform map; an explicit `null` is not an
+/// object and must fail rather than read as absent.
+fn deserialize_library<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<BTreeMap<String, String>>::deserialize(deserializer)? {
+        Some(map) => Ok(Some(map)),
+        None => Err(serde::de::Error::custom("library must be an object")),
     }
 }
 
@@ -264,7 +409,7 @@ fn validate_requirements(
     Ok(requires)
 }
 
-fn validate_plugin_id(id: &str) -> Result<(), PluginError> {
+pub(crate) fn validate_plugin_id(id: &str) -> Result<(), PluginError> {
     if id.is_empty() {
         return Err(PluginError::new("plugin id is required"));
     }
@@ -292,6 +437,20 @@ fn validate_executable_path(platform: &str, path: &str) -> Result<(), PluginErro
     if !is_safe_relative_path(path) {
         return Err(PluginError::new(format!(
             "plugin executable for {platform} must stay inside the package: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_library_path(platform: &str, path: &str) -> Result<(), PluginError> {
+    if path.trim().is_empty() {
+        return Err(PluginError::new(format!(
+            "plugin library for {platform} must not be empty"
+        )));
+    }
+    if !is_safe_relative_path(path) {
+        return Err(PluginError::new(format!(
+            "plugin library for {platform} must stay inside the package: {path:?}"
         )));
     }
     Ok(())

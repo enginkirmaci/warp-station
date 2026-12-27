@@ -1,19 +1,26 @@
-//! Plugin package, process session and declarative UI contracts for Warp
-//! Station.
+//! Plugin package, process session, native runtime and declarative UI contracts
+//! for Warp Station.
 //!
 //! This module is the gpui-free half of plugin support: it parses and validates
 //! a package's `plugin.json` manifest, runs a plugin's process session over
-//! NDJSON stdio, and describes the view a plugin sends at runtime. Installation
-//! and UI rendering live in later layers.
+//! NDJSON stdio, loads native `library` plugins into one serialized worker
+//! thread, validates native screens/effects and stages private library copies.
+//! Installation and UI rendering live in later layers.
 
 mod manifest;
+mod native;
 mod packages;
 mod process;
 mod ui;
 
 pub use manifest::{
-    MAX_PLUGIN_ID_LEN, PLUGIN_MANIFEST_FILE, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginManifest,
-    RESERVED_PLUGIN_ID,
+    MAX_PLUGIN_ID_LEN, NATIVE_PLUGIN_ABI_VERSION, PLUGIN_MANIFEST_FILE,
+    PLUGIN_MANIFEST_SCHEMA_VERSION, PluginManifest, PluginRuntimeKind, RESERVED_PLUGIN_ID,
+};
+pub use native::{
+    NATIVE_MAX_RESPONSE_BYTES, NativeActionValue, NativeBlock, NativeEffect, NativeField,
+    NativeLaunch, NativeMetric, NativeScreen, NativeScreenUpdate, NativeSession, NativeSeverity,
+    NativeSwitch, clear_plugin_cache, sweep_plugin_cache,
 };
 pub use packages::{PackageSnapshot, PluginActivation, PluginPackage, PluginRoots, RegistryState};
 pub use process::{PLUGIN_REQUEST_TIMEOUT, PLUGIN_STOP_GRACE, PluginLaunch, PluginSession};

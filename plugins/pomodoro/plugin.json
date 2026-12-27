@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "pomodoro",
+  "name": "Pomodoro",
+  "description": "Focus timer",
+  "version": "2.0.0",
+  "library": {
+    "linux": "lib/libpomodoro.so",
+    "windows": "lib/pomodoro.dll"
+  },
+  "abi_version": 1
+}

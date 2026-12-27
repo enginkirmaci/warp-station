@@ -16,11 +16,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use warp_station::net::NetCommand;
 use warp_station::store::Store;
-use warp_station::store::plugins::plugin_runtime;
+use warp_station::store::plugins::{NativePluginStatus, plugin_runtime};
 use warp_station::ui::window::MainWindow;
-use warp_station_core::plugin::{PackageId, PluginActivation, RegistryState};
+use warp_station_core::plugin::{
+    NativeActionValue, NativeEffect, NativeScreenUpdate, PackageId, PluginActivation,
+    PluginRuntimeKind, RegistryState,
+};
 use warp_station_core::settings::SettingsService;
 use warpui_kit_platform::packages::{PackageKind, PackageRecord, PackageRegistry, PackageSource};
+
+mod common;
 
 /// Serializes the HOME-swapping probes against each other.
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -105,6 +110,24 @@ impl ScratchHome {
             .join("station")
             .join("plugin-data")
             .join(id)
+    }
+
+    fn plugin_cache_path(&self, id: &str) -> PathBuf {
+        self.path()
+            .join(".warp")
+            .join("station")
+            .join("plugin-cache")
+            .join(id)
+    }
+
+    fn install_native_fixture(&self, id: &str, name: &str, version: &str) -> PathBuf {
+        common::install_native_plugin_package(
+            self.path(),
+            id,
+            name,
+            version,
+            common::native_fixture_library(),
+        )
     }
 
     fn starts(&self, id: &str) -> Vec<serde_json::Value> {
@@ -388,22 +411,6 @@ fn install_executable_plugin_with_window(
     dir
 }
 
-/// Write an app-backed manifest-only plugin package (no executable) and its
-/// installed registry record: the shape of the first-party `plugin:pomodoro`.
-fn install_app_backed_plugin(
-    home: &ScratchHome,
-    id: &str,
-    name: &str,
-    requires: &[&str],
-) -> PathBuf {
-    let dir = home.plugin_path(id);
-    write_manifest(&dir, id, name, "1.0.0", requires, None, true);
-    let mut record = plugin_record(home, id, name, "1.0.0", requires);
-    record.files = vec![dir.join("plugin.json")];
-    register(home, record);
-    dir
-}
-
 /// Rewrite an installed package's manifest and registry record in place, the
 /// way an Installer upgrade or same-version replacement replaces a package.
 fn rewrite_plugin_package(
@@ -602,6 +609,90 @@ fn wait_for_bounds_for(
     }
 }
 
+fn wait_native_ready(store: &Store, id: &str) -> NativeScreenUpdate {
+    common::wait_until(Duration::from_secs(5), || {
+        if !matches!(
+            store.native_plugin_status(id),
+            Some(NativePluginStatus::Ready)
+        ) {
+            return None;
+        }
+        store.native_plugin_update(id)
+    })
+}
+
+fn wait_native_error(store: &Store, id: &str) -> String {
+    common::wait_until(Duration::from_secs(5), || {
+        match store.native_plugin_status(id)? {
+            NativePluginStatus::Error { message } => Some(message),
+            _ => None,
+        }
+    })
+}
+
+fn wait_native_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
+    common::wait_until(Duration::from_secs(5), || {
+        pump_native(cx);
+        has_label_containing(cx, label).then_some(true)
+    })
+}
+
+fn set_native_field(cx: &mut gpui::VisualTestContext, selector: &'static str, text: &str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(text);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+}
+
+fn wait_for_store<T>(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    mut check: impl FnMut(&Store) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump_native(cx);
+        if let Some(value) = cx.update_entity(store, |s, _| check(s)) {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for store state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Advance the GPUI test clock enough for the native page's one-second poll
+/// to run and repaint from the Store's latest generation.
+fn pump_native(cx: &mut gpui::VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+fn wait_native_bounds(
+    cx: &mut gpui::VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for native page selector {selector}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(unix)]
 fn process_alive(pid: u64) -> bool {
     StdCommand::new("kill")
@@ -681,7 +772,7 @@ fn installed_plugin_packages_come_from_the_shared_registry() {
 #[test]
 fn a_missing_required_package_blocks_activation_until_installed() {
     let home = ScratchHome::new();
-    install_executable_plugin(&home, "focus-timer", &["app:warp-pomodoro"]);
+    install_executable_plugin(&home, "focus-timer", &["app:companion"]);
     let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
 
     let view = probe
@@ -689,7 +780,7 @@ fn a_missing_required_package_blocks_activation_until_installed() {
         .expect("installed view");
     assert_eq!(
         view.requires(),
-        &[PackageId::parse("app:warp-pomodoro").unwrap()]
+        &[PackageId::parse("app:companion").unwrap()]
     );
     let PluginActivation::Blocked { reason } = &view.activation else {
         panic!(
@@ -697,7 +788,7 @@ fn a_missing_required_package_blocks_activation_until_installed() {
             view.activation
         );
     };
-    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+    assert!(reason.contains("app:companion"), "{reason}");
     let err = probe
         .set_plugin_enabled("ghost-plugin", true)
         .expect_err("a package that is not installed cannot be enabled");
@@ -710,7 +801,7 @@ fn a_missing_required_package_blocks_activation_until_installed() {
     let err = probe
         .set_plugin_enabled("focus-timer", true)
         .expect_err("missing dependency rejects the switch");
-    assert!(err.contains("app:warp-pomodoro"), "{err}");
+    assert!(err.contains("app:companion"), "{err}");
     assert!(
         probe.settings().plugins.enabled.is_empty(),
         "a rejected enable writes no activation preference"
@@ -719,7 +810,7 @@ fn a_missing_required_package_blocks_activation_until_installed() {
     assert!(home.starts("focus-timer").is_empty());
 
     // The Installer installs the required app package into the same registry.
-    register(&home, app_record("app:warp-pomodoro"));
+    register(&home, app_record("app:companion"));
     assert!(
         probe.refresh_plugins(),
         "a new package changes the activation surface"
@@ -1039,8 +1130,8 @@ fn refresh_keeps_one_session_until_the_package_version_changes() {
 #[test]
 fn an_enabled_plugin_behind_a_missing_requirement_is_deactivated_and_stopped() {
     let home = ScratchHome::new();
-    register(&home, app_record("app:warp-pomodoro"));
-    install_executable_plugin(&home, "focus-timer", &["app:warp-pomodoro"]);
+    register(&home, app_record("app:companion"));
+    install_executable_plugin(&home, "focus-timer", &["app:companion"]);
     let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
 
     probe
@@ -1050,7 +1141,7 @@ fn an_enabled_plugin_behind_a_missing_requirement_is_deactivated_and_stopped() {
     let pid = start_pids(&home, "focus-timer")[0];
 
     // The required app package disappears from the registry.
-    remove_package(&home, "app:warp-pomodoro");
+    remove_package(&home, "app:companion");
     assert!(probe.refresh_plugins(), "the dependency gate changes state");
     let view = probe.installed_plugin("focus-timer").unwrap();
     assert!(view.enabled, "the preference stays recorded");
@@ -1060,12 +1151,12 @@ fn an_enabled_plugin_behind_a_missing_requirement_is_deactivated_and_stopped() {
             view.activation
         );
     };
-    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+    assert!(reason.contains("app:companion"), "{reason}");
     assert!(probe.plugin_session("focus-timer").is_none());
     wait_until_exited(pid);
 
     // Reinstalling the requirement reactivates lazily.
-    register(&home, app_record("app:warp-pomodoro"));
+    register(&home, app_record("app:companion"));
     assert!(probe.refresh_plugins());
     assert_eq!(
         probe.installed_plugin("focus-timer").unwrap().activation,
@@ -1232,14 +1323,14 @@ fn inconsistent_package_record_paths_fail_closed() {
 #[test]
 fn an_app_backed_plugin_is_blocked_without_an_adapter_and_owns_no_session() {
     let home = ScratchHome::new();
-    register(&home, app_record("app:warp-pomodoro"));
+    register(&home, app_record("app:companion"));
     let dir = home.plugin_path("pomodoro-adapter");
     write_manifest(
         &dir,
         "pomodoro-adapter",
         "Pomodoro Adapter",
         "1.0.0",
-        &["app:warp-pomodoro"],
+        &["app:companion"],
         None,
         true,
     );
@@ -1248,7 +1339,7 @@ fn an_app_backed_plugin_is_blocked_without_an_adapter_and_owns_no_session() {
         "pomodoro-adapter",
         "Pomodoro Adapter",
         "1.0.0",
-        &["app:warp-pomodoro"],
+        &["app:companion"],
     );
     record.install_dir = Some(dir.clone());
     // Tempt the layer with an executable path: an app-backed manifest must
@@ -1307,23 +1398,17 @@ fn an_app_backed_plugin_is_blocked_without_an_adapter_and_owns_no_session() {
 }
 
 #[test]
-fn first_party_pomodoro_activates_through_its_built_in_adapter_without_a_session() {
+fn first_party_pomodoro_activates_as_a_native_package_without_an_app() {
     let home = ScratchHome::new();
-    register(&home, app_record("app:warp-pomodoro"));
-    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    home.install_native_fixture("pomodoro", "Pomodoro", "1.0.0");
     let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
 
     let view = probe
         .installed_plugin("pomodoro")
-        .expect("the app-backed Pomodoro package is installed");
-    assert!(
-        view.package.app_backed,
-        "the manifest carries no executable"
-    );
-    assert_eq!(
-        view.requires(),
-        &[PackageId::parse("app:warp-pomodoro").unwrap()]
-    );
+        .expect("the native Pomodoro package is installed");
+    assert_eq!(view.package.runtime, PluginRuntimeKind::NativeLibrary);
+    assert!(!view.package.app_backed, "the manifest carries a library");
+    assert!(view.requires().is_empty(), "the native plugin needs no app");
     assert!(
         view.enabled,
         "the first-party plugin falls back to the V1 default on"
@@ -1331,18 +1416,28 @@ fn first_party_pomodoro_activates_through_its_built_in_adapter_without_a_session
     assert_eq!(
         view.activation,
         PluginActivation::Active,
-        "the built-in Pomodoro adapter makes the installed package activatable"
+        "the installed native package is activatable on its own"
     );
     assert!(
         probe.plugin_session("pomodoro").is_none(),
-        "the built-in adapter is passive and never owns a PluginSession"
+        "a native plugin never owns the process PluginSession"
+    );
+    let update = wait_native_ready(&probe, "pomodoro");
+    assert_eq!(
+        common::native_display_value(&update.screen, "Count").as_deref(),
+        Some("0")
     );
     assert!(
-        !home.plugin_data_path("pomodoro").exists(),
-        "activating Pomodoro starts no plugin process"
+        home.plugin_data_path("pomodoro").is_dir(),
+        "the native session receives and creates its private data folder"
+    );
+    assert!(
+        home.plugin_cache_path("pomodoro").is_dir(),
+        "the library is loaded from the private cache copy"
     );
 
-    // The explicit choices are stored in plugins.enabled.
+    // The explicit choices are stored in plugins.enabled and stop/reload the
+    // native session just like a process plugin.
     probe
         .set_plugin_enabled("pomodoro", false)
         .expect("disable");
@@ -1354,6 +1449,14 @@ fn first_party_pomodoro_activates_through_its_built_in_adapter_without_a_session
         probe.installed_plugin("pomodoro").unwrap().activation,
         PluginActivation::Inactive
     );
+    assert!(probe.native_plugin_status("pomodoro").is_none());
+    common::wait_until(Duration::from_secs(5), || {
+        (!home.plugin_cache_path("pomodoro").exists()).then_some(())
+    });
+    assert!(
+        home.plugin_data_path("pomodoro").is_dir(),
+        "disabling keeps the plugin data"
+    );
     probe.set_plugin_enabled("pomodoro", true).expect("enable");
     assert_eq!(
         probe.settings_json()["plugins"]["enabled"]["pomodoro"],
@@ -1363,35 +1466,51 @@ fn first_party_pomodoro_activates_through_its_built_in_adapter_without_a_session
         probe.installed_plugin("pomodoro").unwrap().activation,
         PluginActivation::Active
     );
+    let fresh = wait_native_ready(&probe, "pomodoro");
+    assert_eq!(
+        common::native_display_value(&fresh.screen, "Count").as_deref(),
+        Some("0")
+    );
     assert!(
         probe.plugin_session("pomodoro").is_none(),
-        "enabling the app-backed plugin still owns no session"
+        "re-enabling still owns no process session"
     );
+    probe.shutdown_plugins();
 }
 
 #[test]
-fn first_party_pomodoro_activation_is_blocked_without_its_app_package() {
+fn first_party_pomodoro_activation_is_blocked_when_its_library_is_unusable() {
     let home = ScratchHome::new();
-    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    let dir = home.install_native_fixture("pomodoro", "Pomodoro", "1.0.0");
+    fs::remove_file(dir.join("lib").join(format!(
+        "{}warp_native_fixture{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )))
+    .expect("remove the installed native library");
     let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
 
     let view = probe.installed_plugin("pomodoro").expect("installed");
     assert!(view.enabled, "the first-party plugin defaults on");
     let PluginActivation::Blocked { reason } = &view.activation else {
         panic!(
-            "the missing app package must block activation, got {:?}",
+            "the unusable native package must block activation, got {:?}",
             view.activation
         );
     };
-    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
+    assert!(
+        reason.contains("library") && reason.contains("missing"),
+        "{reason}"
+    );
     assert!(
         probe.plugin_session("pomodoro").is_none(),
-        "a blocked app-backed plugin owns no session"
+        "a blocked native plugin owns no process session"
     );
+    assert!(probe.native_plugin_status("pomodoro").is_none());
     let err = probe
         .set_plugin_enabled("pomodoro", true)
-        .expect_err("the missing app package rejects activation");
-    assert!(err.contains("app:warp-pomodoro"), "{err}");
+        .expect_err("the missing library rejects activation");
+    assert!(err.contains("library"), "{err}");
     assert!(
         probe.settings_json()["plugins"]
             .get("enabled")
@@ -1400,14 +1519,18 @@ fn first_party_pomodoro_activation_is_blocked_without_its_app_package() {
         "a rejected enable writes no activation entry"
     );
     assert!(!home.plugin_data_path("pomodoro").exists());
+    assert!(!home.plugin_cache_path("pomodoro").exists());
 
-    // The Installer installs the required app package; the default-on
-    // preference activates the plugin without a process.
-    register(&home, app_record("app:warp-pomodoro"));
+    // The Installer restores the package contents; the default-on preference
+    // activates the native session without a process or app package.
+    home.install_native_fixture("pomodoro", "Pomodoro", "1.0.0");
     assert!(probe.refresh_plugins());
     let view = probe.installed_plugin("pomodoro").unwrap();
     assert_eq!(view.activation, PluginActivation::Active);
     assert!(probe.plugin_session("pomodoro").is_none());
+    wait_native_ready(&probe, "pomodoro");
+    assert!(home.plugin_data_path("pomodoro").is_dir());
+    probe.shutdown_plugins();
 }
 
 #[test]
@@ -1523,8 +1646,7 @@ fn opening_settings_refreshes_the_package_registry(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext) {
     let home = ScratchHome::new();
-    register(&home, app_record("app:warp-pomodoro"));
-    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    home.install_native_fixture("pomodoro", "Pomodoro", "1.0.0");
     install_executable_plugin(&home, "alpha", &[]);
     install_executable_plugin(&home, "beta", &[]);
     install_executable_plugin(&home, "inactive", &[]);
@@ -1547,6 +1669,7 @@ fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext
     draw(cx);
     draw(cx);
 
+    wait_for_bounds(cx, "rail-pomodoro");
     assert!(
         cx.debug_bounds("rail-plugin-alpha").is_some(),
         "an installed, enabled plugin gets a rail entry"
@@ -1598,8 +1721,7 @@ fn the_rail_lists_only_active_installed_plugins_in_order(cx: &mut TestAppContext
 #[gpui::test]
 fn active_plugins_take_the_rail_position_when_pomodoro_is_off(cx: &mut TestAppContext) {
     let home = ScratchHome::new();
-    register(&home, app_record("app:warp-pomodoro"));
-    install_app_backed_plugin(&home, "pomodoro", "Pomodoro", &["app:warp-pomodoro"]);
+    home.install_native_fixture("pomodoro", "Pomodoro", "1.0.0");
     install_executable_plugin(&home, "alpha", &[]);
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
@@ -3326,5 +3448,555 @@ fn a_failed_activation_write_is_shown_in_settings(cx: &mut TestAppContext) {
         !page_labels(cx).iter().any(|label| label == "Remove"),
         "Plugins still offers no Remove control"
     );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[test]
+fn native_fixture_package_activates_loads_and_updates_its_cache() {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture", "Native Fixture", "1.0.0");
+    let mut probe = ProbeStore::new(
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture":true}}}"#,
+    );
+
+    let view = probe.installed_plugin("fixture").expect("installed");
+    assert_eq!(view.package.runtime, PluginRuntimeKind::NativeLibrary);
+    assert!(!view.package.app_backed);
+    assert!(view.requires().is_empty());
+    assert_eq!(view.activation, PluginActivation::Active);
+    assert!(
+        probe.plugin_session("fixture").is_none(),
+        "a native plugin owns no process PluginSession"
+    );
+    let update = wait_native_ready(&probe, "fixture");
+    assert_eq!(
+        common::native_display_value(&update.screen, "Count").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        common::native_status_label(&update.screen).as_deref(),
+        Some("Ready")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Ticks").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        common::native_action(&update.screen, "increment").map(|action| action.label.as_str()),
+        Some("Increment")
+    );
+    assert_eq!(
+        common::native_field_value(&update.screen, "count"),
+        Some(0.0)
+    );
+    assert_eq!(
+        common::native_switch_value(&update.screen, "enabled"),
+        Some(false)
+    );
+    assert!(home.plugin_data_path("fixture").is_dir());
+    assert!(home.plugin_cache_path("fixture").is_dir());
+
+    probe
+        .invoke_native_plugin("fixture", "increment", NativeActionValue::Null)
+        .expect("increment");
+    let update = common::wait_until(Duration::from_secs(5), || {
+        if probe.native_plugin_busy("fixture") {
+            return None;
+        }
+        let update = probe.native_plugin_update("fixture")?;
+        (common::native_display_value(&update.screen, "Count").as_deref() == Some("1"))
+            .then_some(update)
+    });
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Count").as_deref(),
+        Some("1")
+    );
+    probe
+        .invoke_native_plugin("fixture", "count", NativeActionValue::Number(42.0))
+        .expect("field invoke");
+    let update = common::wait_until(Duration::from_secs(5), || {
+        if probe.native_plugin_busy("fixture") {
+            return None;
+        }
+        let update = probe.native_plugin_update("fixture")?;
+        (common::native_field_value(&update.screen, "count") == Some(42.0)).then_some(update)
+    });
+    assert_eq!(
+        common::native_display_value(&update.screen, "Count").as_deref(),
+        Some("42")
+    );
+    probe
+        .invoke_native_plugin("fixture", "enabled", NativeActionValue::Bool(true))
+        .expect("switch invoke");
+    let update = common::wait_until(Duration::from_secs(5), || {
+        if probe.native_plugin_busy("fixture") {
+            return None;
+        }
+        let update = probe.native_plugin_update("fixture")?;
+        (common::native_switch_value(&update.screen, "enabled") == Some(true)).then_some(update)
+    });
+    assert_eq!(
+        common::native_switch_value(&update.screen, "enabled"),
+        Some(true)
+    );
+
+    // Upgrading the package stops the old session and starts the new one from
+    // its new private cache copy; the data folder is preserved.
+    home.install_native_fixture("fixture", "Native Fixture", "2.0.0");
+    assert!(probe.refresh_plugins());
+    assert_eq!(
+        probe.installed_plugin("fixture").unwrap().version(),
+        "2.0.0"
+    );
+    let upgraded = wait_native_ready(&probe, "fixture");
+    assert_eq!(
+        common::native_display_value(&upgraded.screen, "Count").as_deref(),
+        Some("0"),
+        "the fresh session starts from the fixture's clean state"
+    );
+    assert!(home.plugin_data_path("fixture").is_dir());
+    assert!(home.plugin_cache_path("fixture").is_dir());
+
+    // Removing the package stops the session, clears the cache copy and keeps
+    // the data folder and activation preference for a reinstall.
+    common::remove_native_plugin_package(home.path(), "fixture");
+    assert!(probe.refresh_plugins());
+    assert!(probe.installed_plugin("fixture").is_none());
+    assert!(probe.native_plugin_status("fixture").is_none());
+    common::wait_until(Duration::from_secs(5), || {
+        (!home.plugin_cache_path("fixture").exists()).then_some(())
+    });
+    assert!(home.plugin_data_path("fixture").is_dir());
+    assert_eq!(
+        probe.settings_json()["plugins"]["enabled"]["fixture"],
+        true,
+        "the activation preference survives package removal"
+    );
+    home.install_native_fixture("fixture", "Native Fixture", "2.0.0");
+    assert!(probe.refresh_plugins());
+    assert_eq!(
+        probe.installed_plugin("fixture").unwrap().activation,
+        PluginActivation::Active
+    );
+    wait_native_ready(&probe, "fixture");
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn native_fixture_failure_modes_are_reported_without_partial_screens() {
+    let home = ScratchHome::new();
+    let ids = [
+        "fixture-bad-json",
+        "fixture-unknown-effect",
+        "fixture-oversize",
+        "fixture-error",
+        "fixture-init-error",
+        "fixture-empty",
+    ];
+    let mut enabled = serde_json::Map::new();
+    for id in ids {
+        home.install_native_fixture(id, id, "1.0.0");
+        enabled.insert(id.to_string(), serde_json::Value::Bool(true));
+    }
+    let settings = serde_json::json!({
+        "schema_version": 1,
+        "plugins": {"enabled": enabled},
+    })
+    .to_string();
+    let mut probe = ProbeStore::new(&home, &settings);
+
+    let bad_json = wait_native_error(&probe, "fixture-bad-json");
+    assert!(bad_json.contains("invalid JSON response"), "{bad_json}");
+    assert!(probe.native_plugin_update("fixture-bad-json").is_none());
+    let unknown_effect = wait_native_error(&probe, "fixture-unknown-effect");
+    assert!(
+        unknown_effect.contains("bogus") || unknown_effect.contains("invalid JSON response"),
+        "{unknown_effect}"
+    );
+    assert!(
+        probe
+            .native_plugin_update("fixture-unknown-effect")
+            .is_none(),
+        "a response with an unknown effect must not apply its screen"
+    );
+    let oversize = wait_native_error(&probe, "fixture-oversize");
+    assert!(
+        oversize.contains("exceeds") && oversize.contains("byte limit"),
+        "{oversize}"
+    );
+    assert!(probe.native_plugin_update("fixture-oversize").is_none());
+    let error = wait_native_error(&probe, "fixture-error");
+    assert!(error.contains("fixture error"), "{error}");
+    assert!(probe.native_plugin_update("fixture-error").is_none());
+    let init_error = wait_native_error(&probe, "fixture-init-error");
+    assert!(init_error.contains("fixture init failed"), "{init_error}");
+    assert!(probe.native_plugin_update("fixture-init-error").is_none());
+    let empty = wait_native_ready(&probe, "fixture-empty");
+    assert!(
+        empty.screen.blocks.is_empty(),
+        "a valid empty screen is ready"
+    );
+
+    probe.refresh_plugins();
+    for id in [
+        "fixture-bad-json",
+        "fixture-unknown-effect",
+        "fixture-oversize",
+        "fixture-error",
+    ] {
+        assert_eq!(
+            probe.installed_plugin(id).expect("installed").activation,
+            PluginActivation::Active,
+            "a runtime response failure is a page error, not an activation block: {id}"
+        );
+        let err = probe
+            .request_native_plugin_ui(id)
+            .expect_err("the runtime error page rejects a normal ui request");
+        assert!(!err.is_empty(), "{id}: {err}");
+    }
+    let PluginActivation::Blocked { reason } = &probe
+        .installed_plugin("fixture-init-error")
+        .expect("installed")
+        .activation
+    else {
+        panic!("a failed init blocks activation");
+    };
+    assert!(reason.contains("fixture init failed"), "{reason}");
+    assert!(
+        !home.plugin_cache_path("fixture-init-error").exists(),
+        "a failed init leaves no cache copy"
+    );
+    assert!(
+        probe
+            .native_plugin_status("fixture-empty")
+            .is_some_and(|status| status.is_ready())
+    );
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn native_fixture_tick_effects_are_emitted_and_advance_the_screen() {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-tick-effects", "Tick Effects", "1.0.0");
+    let mut probe = ProbeStore::new(
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-tick-effects":true}}}"#,
+    );
+    wait_native_ready(&probe, "fixture-tick-effects");
+    let before = probe.native_plugin_generation("fixture-tick-effects");
+    probe.tick_native_plugins();
+    let update = common::wait_until(Duration::from_secs(5), || {
+        let update = probe.native_plugin_update("fixture-tick-effects")?;
+        let ticks = common::native_metric_value(&update.screen, "Ticks")?;
+        (ticks != "0").then_some(update)
+    });
+    assert!(
+        probe.native_plugin_generation("fixture-tick-effects") > before,
+        "the tick lands a new validated screen"
+    );
+    assert!(
+        update.effects.iter().any(|effect| matches!(
+            effect,
+            NativeEffect::Notify { summary, body, .. }
+                if summary == "Fixture notice" && body == "Fixture body"
+        )),
+        "the first tick carries the notify effect: {:?}",
+        update.effects
+    );
+    assert!(
+        update
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, NativeEffect::Alert {})),
+        "the first tick carries the alert effect: {:?}",
+        update.effects
+    );
+    probe.shutdown_plugins();
+}
+
+#[test]
+fn adding_a_native_library_manifest_locally_is_rejected() {
+    let home = ScratchHome::new();
+    let source = home.path().join("sources").join("native-local");
+    let relative = Path::new("lib").join(format!(
+        "{}warp_native_fixture{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let library = source.join(&relative);
+    fs::create_dir_all(library.parent().expect("library parent")).expect("create source lib dir");
+    fs::copy(common::native_fixture_library(), &library).expect("copy fixture into source");
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": "native-local",
+        "name": "Native Local",
+        "description": "Local native plugin",
+        "version": "1.0.0",
+        "library": { common::native_platform_key(): relative.to_string_lossy().replace('\\', "/") },
+        "abi_version": 1,
+    });
+    fs::write(
+        source.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode manifest"),
+    )
+    .expect("write source manifest");
+    let mut probe = ProbeStore::new(&home, r#"{"schema_version":1}"#);
+
+    let err = probe
+        .add_local_plugin(&source)
+        .expect_err("local Add rejects a native library manifest");
+    assert!(
+        err.contains("native library plugins can only be installed from suite packages"),
+        "{err}"
+    );
+    assert!(probe.installed_plugin("native-local").is_none());
+    assert!(!home.plugin_path("native-local").exists());
+    let package_id = PackageId::plugin("native-local").expect("plugin id");
+    let file = home.registry().load().expect("registry loads");
+    assert!(file.installed(&package_id).is_none());
+    assert!(
+        file.known_local_source(&package_id).is_none(),
+        "the rejected local Add records no source"
+    );
+    assert!(
+        probe.settings_json()["plugins"]["enabled"]
+            .get("native-local")
+            .is_none(),
+        "the rejected local Add writes no activation"
+    );
+}
+
+#[gpui::test]
+fn native_fixture_screen_renders_all_blocks_and_controls(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture", "Native Fixture", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture":true}}}"#,
+    );
+    wait_for_bounds(cx, "rail-plugin-fixture");
+    click_in(cx, "rail-plugin-fixture");
+    wait_native_bounds(cx, "native-page");
+    wait_native_bounds(cx, "native-display-value-1-1");
+
+    for selector in [
+        "native-page-body",
+        "native-title-fixture",
+        "native-description-fixture",
+        "native-block-markdown-0",
+        "native-section-1",
+        "native-section-title-1",
+        "native-status-1-0",
+        "native-block-display-1-1",
+        "native-display-label-1-1",
+        "native-display-value-1-1",
+        "native-block-metrics-1-2",
+        "native-metric-1-2-0",
+        "native-metric-value-1-2-1",
+        "native-block-actions-1-3",
+        "native-action-increment",
+        "native-action-decrement",
+        "native-action-notify",
+        "native-action-alert",
+        "native-block-fields-1-4",
+        "native-field-row-count",
+        "native-field-count",
+        "native-field-input-count",
+        "native-block-switches-1-5",
+        "native-switch-row-enabled",
+        "native-switch-enabled",
+        "native-block-list-1-6",
+        "native-list-row-1-6-0",
+        "native-list-title-1-6-0",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} renders on the generic native page"
+        );
+    }
+    assert!(wait_native_label(cx, "Ready"));
+
+    click_in(cx, "native-action-increment");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        (common::native_display_value(&update.screen, "Count").as_deref() == Some("1"))
+            .then_some(())
+    });
+    click_in(cx, "native-action-decrement");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        (common::native_display_value(&update.screen, "Count").as_deref() == Some("0"))
+            .then_some(())
+    });
+    click_in(cx, "native-list-row-1-6-0");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        (common::native_display_value(&update.screen, "Count").as_deref() == Some("1"))
+            .then_some(())
+    });
+
+    click_in(cx, "native-action-notify");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        update
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, NativeEffect::Notify { .. }))
+            .then_some(())
+    });
+    click_in(cx, "native-action-alert");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        update
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, NativeEffect::Alert {}))
+            .then_some(())
+    });
+
+    set_native_field(cx, "native-field-count", "42");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        (common::native_field_value(&update.screen, "count") == Some(42.0)).then_some(())
+    });
+    click_in(cx, "native-switch-enabled");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture")?;
+        (common::native_switch_value(&update.screen, "enabled") == Some(true)).then_some(())
+    });
+    assert!(cx.debug_bounds("toast-stack").is_none());
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_slow_native_invoke_shows_busy_and_rejects_a_second_action(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-slow", "Slow Fixture", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-slow":true}}}"#,
+    );
+    wait_for_bounds(cx, "rail-plugin-fixture-slow");
+    click_in(cx, "rail-plugin-fixture-slow");
+    wait_native_bounds(cx, "native-action-increment");
+
+    press_without_waiting(cx, "native-action-increment");
+    assert!(
+        cx.debug_bounds("native-busy").is_some(),
+        "an in-flight invoke shows the busy state"
+    );
+    let err = cx
+        .update_entity(&store, |s, _| {
+            s.invoke_native_plugin("fixture-slow", "increment", NativeActionValue::Null)
+        })
+        .expect_err("a second invoke while busy is rejected");
+    assert!(err.contains("already handling"), "{err}");
+    press_without_waiting(cx, leaked("native-action-increment".to_string()));
+
+    wait_for_store(cx, &store, |s| {
+        if s.native_plugin_busy("fixture-slow") {
+            return None;
+        }
+        let update = s.native_plugin_update("fixture-slow")?;
+        (common::native_display_value(&update.screen, "Count").as_deref() == Some("1"))
+            .then_some(())
+    });
+    // Allow any stray queued work to land before asserting only one increment
+    // happened.
+    std::thread::sleep(Duration::from_millis(150));
+    draw(cx);
+    let count = cx
+        .update_entity(&store, |s, _| {
+            let update = s.native_plugin_update("fixture-slow")?;
+            common::native_display_value(&update.screen, "Count")
+        })
+        .expect("the fixture keeps its screen");
+    assert_eq!(
+        count, "1",
+        "the second press was ignored, not queued into a second increment"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_native_invoke_error_shows_the_error_page_and_retry_recovers(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-invoke-error", "Invoke Error", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-invoke-error":true}}}"#,
+    );
+    wait_for_bounds(cx, "rail-plugin-fixture-invoke-error");
+    click_in(cx, "rail-plugin-fixture-invoke-error");
+    wait_native_bounds(cx, "native-action-increment");
+
+    click_in(cx, "native-action-increment");
+    wait_native_bounds(cx, "native-error");
+    assert!(
+        cx.debug_bounds("native-retry").is_some(),
+        "the error card offers Retry"
+    );
+    let message = cx
+        .update_entity(&store, |s, _| s.native_plugin_error("fixture-invoke-error"))
+        .expect("the runtime error is exposed");
+    assert!(message.contains("fixture invoke failed"), "{message}");
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("fixture-invoke-error")
+            .is_some_and(|view| view.is_active())),
+        "a runtime invoke error keeps activation active"
+    );
+    assert!(
+        wait_native_label(cx, "fixture invoke failed"),
+        "the page shows the plugin error message: {:?}",
+        page_labels(cx)
+    );
+
+    click_in(cx, "native-retry");
+    wait_native_bounds(cx, "native-action-increment");
+    assert!(
+        cx.debug_bounds("native-error").is_none(),
+        "Retry recreates the session and leaves the error state"
+    );
+    let update = cx
+        .update_entity(&store, |s, _| {
+            s.native_plugin_update("fixture-invoke-error")
+        })
+        .expect("the fresh screen");
+    assert_eq!(
+        common::native_display_value(&update.screen, "Count").as_deref(),
+        Some("0"),
+        "the retried session starts from the plugin's initial screen"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn a_native_empty_screen_renders_the_empty_state(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-empty", "Empty Fixture", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-empty":true}}}"#,
+    );
+    wait_for_bounds(cx, "rail-plugin-fixture-empty");
+    click_in(cx, "rail-plugin-fixture-empty");
+    wait_native_bounds(cx, "native-empty");
+    assert!(cx.debug_bounds("native-page").is_some());
+    assert!(cx.debug_bounds("native-error").is_none());
+    assert!(cx.debug_bounds("native-loading").is_none());
     cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }

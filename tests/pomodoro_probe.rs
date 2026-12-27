@@ -1,25 +1,30 @@
-//! The Pomodoro section: its rail item sits between Summary and Tools, the
-//! page renders the snapshot its door answers, Pause writes the door command,
-//! and a closed app with no state file reads as "Not running" with no toast.
+//! Pomodoro as the first-party native plugin: the real `plugins/pomodoro`
+//! cdylib is installed into a scratch package, loaded by the Store's native
+//! session, and rendered by the generic native screen page. The probe covers
+//! the rail/page, Start/Pause/Skip/Reset, fields and switches, background
+//! ticking and effects, state resume/new-day reset, package hot reload/removal,
+//! runtime error + Retry, and the preserved legacy activation preference.
 
+use chrono::{Duration as ChronoDuration, Local};
 use gpui::TestAppContext;
 use gpui::prelude::*;
 use std::fs;
-use std::io::{BufRead, BufReader, Write as _};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use warp_station::net::NetCommand;
 use warp_station::store::Store;
+use warp_station::store::plugins::NativePluginStatus;
 use warp_station::ui::window::MainWindow;
-use warp_station_core::plugin::{PackageId, PluginActivation};
+use warp_station_core::plugin::{
+    NativeActionValue, NativeEffect, NativeScreenUpdate, PluginActivation, PluginRuntimeKind,
+};
 use warp_station_core::settings::SettingsService;
-use warpui_kit_platform::door;
-use warpui_kit_platform::packages::{PackageRecord, PackageRegistry, PackageSource};
 
-/// The env hooks this probe drives (`WARP_STATION_POMODORO_DIR`,
-/// `WARP_STATION_PAGE`) are process-wide, so the tests take turns.
+mod common;
+
+/// The env hooks these probes drive (`WARP_STATION_PAGE`,
+/// `WARP_STATION_POMODORO_DIR`) are process-wide, so the tests take turns.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn env_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -33,6 +38,14 @@ fn draw(cx: &mut gpui::VisualTestContext) {
     cx.update(|window, cx| drop(window.draw(cx)));
 }
 
+/// Advance the GPUI test clock enough for the native page's one-second poll
+/// to run, then draw.
+fn pump_native(cx: &mut gpui::VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
 fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -41,17 +54,118 @@ fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
-fn platform_name() -> &'static str {
-    if cfg!(windows) {
-        "windows-x64"
-    } else {
-        "linux-x64"
+fn wait_bounds(
+    cx: &mut gpui::VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {selector}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
+fn wait_absent(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if cx.debug_bounds(selector).is_none() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{selector} never left the page");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_store<T>(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    mut check: impl FnMut(&Store) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if let Some(value) = cx.update_entity(store, |s, _| check(s)) {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for store state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn page_labels(cx: &mut gpui::VisualTestContext) -> Vec<String> {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_string))
+            .collect()
+    })
+}
+
+fn has_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
+    page_labels(cx).iter().any(|candidate| candidate == label)
+}
+
+fn has_label_containing(cx: &mut gpui::VisualTestContext, needle: &str) -> bool {
+    page_labels(cx)
+        .iter()
+        .any(|candidate| candidate.contains(needle))
+}
+
+fn wait_label(cx: &mut gpui::VisualTestContext, label: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if has_label(cx, label) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_label_containing(cx: &mut gpui::VisualTestContext, needle: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        pump_native(cx);
+        if has_label_containing(cx, needle) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn set_field(cx: &mut gpui::VisualTestContext, selector: &'static str, text: &str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(text);
+    cx.simulate_keystrokes("enter");
+    pump_native(cx);
+}
+
 /// Scratch HOME for one probe: a stable per-test directory under the temp dir,
-/// never the developer's live `~/.warp`, holding both settings and the shared
-/// package registry.
+/// never the developer's live `~/.warp`, holding settings, the shared package
+/// registry and the native plugin data/cache.
 fn scratch_home(name: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!(
         "warp-station-probe-pomodoro-{name}-{}",
@@ -78,246 +192,53 @@ fn settings_json(home: &Path) -> serde_json::Value {
         .expect("valid settings json")
 }
 
-/// The first-party `plugin:pomodoro` install: a manifest-only app-backed package
-/// requiring `app:warp-pomodoro`, the way the Installer installs it.
-fn install_pomodoro_package(home: &Path) {
-    let dir = home
-        .join(".warp")
+fn plugin_data_dir(home: &Path) -> PathBuf {
+    home.join(".warp")
         .join("station")
-        .join("plugins")
-        .join("pomodoro");
-    fs::create_dir_all(&dir).expect("create plugin package dir");
-    let manifest = serde_json::json!({
-        "schema_version": 1,
-        "id": "pomodoro",
-        "name": "Pomodoro",
-        "description": "Focus timer",
-        "version": "1.0.0",
-        "requires": ["app:warp-pomodoro"],
-        "window": true,
-    });
-    fs::write(
-        dir.join("plugin.json"),
-        serde_json::to_string_pretty(&manifest).expect("encode manifest"),
+        .join("plugin-data")
+        .join("pomodoro")
+}
+
+fn plugin_settings_json(home: &Path) -> serde_json::Value {
+    serde_json::from_str(
+        &fs::read_to_string(plugin_data_dir(home).join("settings.json"))
+            .expect("read plugin settings"),
     )
-    .expect("write plugin.json");
-    let mut record = PackageRecord::new(
-        PackageId::plugin("pomodoro").expect("plugin id"),
+    .expect("valid plugin settings json")
+}
+
+fn plugin_state_json(home: &Path) -> serde_json::Value {
+    serde_json::from_str(
+        &fs::read_to_string(plugin_data_dir(home).join("state.json")).expect("read plugin state"),
+    )
+    .expect("valid plugin state json")
+}
+
+fn today_string() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn yesterday_string() -> String {
+    (Local::now() - ChronoDuration::days(1))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Install the real built `plugins/pomodoro` cdylib from a scratch native
+/// package. No app package or other dependency is registered.
+fn install_pomodoro_package(home: &Path) -> PathBuf {
+    common::install_native_plugin_package_with_manifest(
+        home,
+        "pomodoro",
         "Pomodoro",
-        "1.0.0",
-        platform_name(),
-        PackageSource::Channel {
-            channel: "stable".into(),
-        },
-    );
-    record.install_dir = Some(dir.clone());
-    record.files = vec![dir.join("plugin.json")];
-    record.requires = vec![PackageId::parse("app:warp-pomodoro").expect("requirement")];
-    PackageRegistry::open()
-        .update(|file| {
-            file.insert(record)?;
-            Ok(())
-        })
-        .expect("register plugin package");
+        "Focus timer",
+        "2.0.0",
+        common::pomodoro_plugin_library(),
+    )
 }
 
 fn remove_pomodoro_package(home: &Path) {
-    let id = PackageId::plugin("pomodoro").expect("plugin id");
-    PackageRegistry::open()
-        .update(|file| {
-            file.remove(&id);
-            Ok(())
-        })
-        .expect("remove plugin package");
-    let _ = fs::remove_dir_all(
-        home.join(".warp")
-            .join("station")
-            .join("plugins")
-            .join("pomodoro"),
-    );
-}
-
-fn register_app_package(id: &str) {
-    let record = PackageRecord::new(
-        PackageId::parse(id).expect("app package id"),
-        "Suite App",
-        "1.0.0",
-        platform_name(),
-        PackageSource::Channel {
-            channel: "stable".into(),
-        },
-    );
-    PackageRegistry::open()
-        .update(|file| {
-            file.insert(record)?;
-            Ok(())
-        })
-        .expect("register app package");
-}
-
-fn remove_app_package(id: &str) {
-    let id = PackageId::parse(id).expect("app package id");
-    PackageRegistry::open()
-        .update(|file| {
-            file.remove(&id);
-            Ok(())
-        })
-        .expect("remove app package");
-}
-
-/// A fake warp-pomodoro door: the family's auth handshake, a JSON snapshot as
-/// every state answer, and a log of the commands it received. The listener
-/// stays up until the probe drops it, so the page's once-a-second poll can
-/// make as many calls as it likes.
-struct FakeDoor {
-    dir: tempfile::TempDir,
-    log: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    server: Option<std::thread::JoinHandle<()>>,
-}
-
-impl FakeDoor {
-    fn start() -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let port = listener.local_addr().expect("addr").port();
-        let token = door::random_token();
-        door::write_private(&door::token_file_in(dir.path()), &token).expect("token");
-        door::write_private(&door::port_file_in(dir.path()), &format!("{port}\n")).expect("port");
-
-        let snapshot = Arc::new(Mutex::new(snapshot_json(true, 1443)));
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let server = {
-            let snapshot = snapshot.clone();
-            let log = log.clone();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => serve(stream, &token, &snapshot, &log),
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-        Self {
-            dir,
-            log,
-            stop,
-            server: Some(server),
-        }
-    }
-
-    fn commands(&self) -> Vec<String> {
-        self.log.lock().expect("log").clone()
-    }
-
-    fn status_polls(&self) -> usize {
-        self.commands()
-            .iter()
-            .filter(|cmd| *cmd == "status")
-            .count()
-    }
-}
-
-impl Drop for FakeDoor {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(server) = self.server.take() {
-            let _ = server.join();
-        }
-    }
-}
-
-fn snapshot_json(running: bool, remaining: u32) -> serde_json::Value {
-    serde_json::json!({
-        "schema_version": 1,
-        "phase": "work",
-        "running": running,
-        "remaining_seconds": remaining,
-        "phase_seconds": 1500,
-        "long_break_every": 4,
-        "completed_in_cycle": 2,
-        "today_work": 5,
-        "week_work": 18,
-        "updated_at": "2026-11-15T20:45:14+03:00",
-        "version": "0.1.2"
-    })
-}
-
-fn serve(
-    mut stream: TcpStream,
-    token: &str,
-    snapshot: &Mutex<serde_json::Value>,
-    log: &Mutex<Vec<String>>,
-) {
-    let Ok(reader_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(reader_stream);
-
-    let mut auth = String::new();
-    if reader.read_line(&mut auth).is_err() {
-        return;
-    }
-    let provided = serde_json::from_str::<serde_json::Value>(auth.trim())
-        .ok()
-        .and_then(|value| {
-            value
-                .get("auth")
-                .and_then(|auth| auth.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    if !door::token_matches(&provided, token) {
-        let _ = stream.write_all(b"{\"ok\":false,\"error\":\"auth\"}\n");
-        return;
-    }
-    if stream.write_all(b"{\"ok\":true}\n").is_err() {
-        return;
-    }
-
-    let mut request = String::new();
-    if reader.read_line(&mut request).is_err() {
-        return;
-    }
-    let Ok(request) = serde_json::from_str::<serde_json::Value>(request.trim()) else {
-        return;
-    };
-    let cmd = request
-        .get("cmd")
-        .and_then(|cmd| cmd.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let id = request.get("id").and_then(|id| id.as_u64()).unwrap_or(1);
-    log.lock().expect("log").push(cmd.clone());
-
-    let answer = {
-        let mut snapshot = snapshot.lock().expect("snapshot");
-        match cmd.as_str() {
-            "pause" => snapshot["running"] = serde_json::json!(false),
-            "start" => snapshot["running"] = serde_json::json!(true),
-            // a skip ends the phase and hands over the next one, still running
-            "skip" => {
-                snapshot["running"] = serde_json::json!(true);
-                snapshot["phase"] = serde_json::json!("long_break");
-            }
-            "reset" => {
-                snapshot["running"] = serde_json::json!(false);
-                let phase_seconds = snapshot["phase_seconds"].clone();
-                snapshot["remaining_seconds"] = phase_seconds;
-            }
-            _ => {}
-        }
-        snapshot.clone()
-    };
-    let frame = door::answer_frame(id, Ok(answer));
-    let _ = stream.write_all(format!("{frame}\n").as_bytes());
+    common::remove_native_plugin_package(home, "pomodoro");
 }
 
 fn open_window_in<'a>(
@@ -332,34 +253,130 @@ fn open_window_in<'a>(
     let store = cx.new(|_cx| Store::with_settings(net_tx, settings));
     let handle = store.clone();
     let (_window, cx) = cx.add_window_view(|window, cx| MainWindow::new(handle, window, cx));
-    // a probe window opens focused like the running app; the poll follows the
-    // window's activation, not the test harness's default inactive window
+    // a probe window opens focused like the running app
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     (store, cx)
 }
 
-/// The standard probe setup: a scratch HOME with `plugin:pomodoro` and its
-/// required `app:warp-pomodoro` installed, plus the given settings document.
-fn open_window<'a>(
-    cx: &'a mut TestAppContext,
-    name: &str,
+fn open_headless_store(
+    home: &Path,
     settings_json: &str,
-) -> (gpui::Entity<Store>, &'a mut gpui::VisualTestContext) {
-    let home = scratch_home(name);
-    install_pomodoro_package(&home);
-    register_app_package("app:warp-pomodoro");
-    open_window_in(cx, &home, settings_json)
+) -> (Store, async_channel::Receiver<NetCommand>) {
+    let path = settings_path(home);
+    fs::write(&path, settings_json).expect("scratch settings");
+    let settings = Arc::new(SettingsService::at(path));
+    let (net_tx, net_rx) = async_channel::unbounded();
+    (Store::with_settings(net_tx, settings), net_rx)
 }
 
-/// (a) The rail reads Summary, Pomodoro, Tools, top to bottom.
+fn wait_ready_headless(store: &Store) -> NativeScreenUpdate {
+    common::wait_until(Duration::from_secs(5), || {
+        if !matches!(
+            store.native_plugin_status("pomodoro"),
+            Some(NativePluginStatus::Ready)
+        ) {
+            return None;
+        }
+        store.native_plugin_update("pomodoro")
+    })
+}
+
+fn update(cx: &mut gpui::VisualTestContext, store: &gpui::Entity<Store>) -> NativeScreenUpdate {
+    cx.update_entity(store, |s, _| s.native_plugin_update("pomodoro"))
+        .expect("the Pomodoro native screen is present")
+}
+
+fn wait_screen<T>(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    mut check: impl FnMut(&NativeScreenUpdate) -> Option<T>,
+) -> T {
+    wait_for_store(cx, store, |s| {
+        let update = s.native_plugin_update("pomodoro")?;
+        check(&update)
+    })
+}
+
+fn parse_remaining(text: &str) -> Option<u32> {
+    let parts = text.split(':').collect::<Vec<_>>();
+    match parts.as_slice() {
+        [minutes, seconds] => {
+            Some(minutes.parse::<u32>().ok()? * 60 + seconds.parse::<u32>().ok()?)
+        }
+        [hours, minutes, seconds] => Some(
+            hours.parse::<u32>().ok()? * 3600
+                + minutes.parse::<u32>().ok()? * 60
+                + seconds.parse::<u32>().ok()?,
+        ),
+        _ => None,
+    }
+}
+
+fn write_history(home: &Path, days_ago: &[i64]) {
+    let today = Local::now();
+    let sessions = days_ago
+        .iter()
+        .map(|days| {
+            let day = (today - ChronoDuration::days(*days))
+                .format("%Y-%m-%d")
+                .to_string();
+            serde_json::json!({
+                "kind": "work",
+                "started_at": format!("{day}T09:00:00+00:00"),
+                "ended_at": format!("{day}T09:25:00+00:00"),
+                "seconds": 1500,
+            })
+        })
+        .collect::<Vec<_>>();
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "sessions": sessions,
+    });
+    fs::create_dir_all(plugin_data_dir(home)).expect("create plugin data dir");
+    fs::write(
+        plugin_data_dir(home).join("history.json"),
+        serde_json::to_string_pretty(&document).expect("encode history"),
+    )
+    .expect("write history.json");
+}
+
+fn write_state(
+    home: &Path,
+    phase: &str,
+    running: bool,
+    remaining_seconds: u32,
+    completed_in_cycle: u32,
+    session_date: &str,
+) {
+    fs::create_dir_all(plugin_data_dir(home)).expect("create plugin data dir");
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "phase": phase,
+        "running": running,
+        "remaining_seconds": remaining_seconds,
+        "completed_in_cycle": completed_in_cycle,
+        "session_date": session_date,
+        "updated_at": format!("{session_date}T09:00:00+00:00"),
+    });
+    fs::write(
+        plugin_data_dir(home).join("state.json"),
+        serde_json::to_string_pretty(&document).expect("encode state"),
+    )
+    .expect("write state.json");
+}
+
+/// (a) The rail reads Summary, Pomodoro, Tools, top to bottom; the first-party
+/// native package owns the slot and no generic duplicate.
 #[gpui_kit::gpui::test]
 fn the_rail_lists_pomodoro_between_summary_and_tools(cx: &mut TestAppContext) {
     let _guard = env_guard();
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let (_store, cx) = open_window(cx, "rail-order", r#"{"schema_version":1}"#);
+    let home = scratch_home("rail-order");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
     draw(cx);
     draw(cx);
 
@@ -378,472 +395,873 @@ fn the_rail_lists_pomodoro_between_summary_and_tools(cx: &mut TestAppContext) {
         pomodoro.origin.x, summary.origin.x,
         "the rail is one column"
     );
+    assert!(
+        cx.debug_bounds("rail-plugin-pomodoro").is_none(),
+        "the first-party plugin has no generic duplicate rail entry"
+    );
+
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-page");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(
+        cx.debug_bounds("pomodoro-page").is_none(),
+        "the old rich Pomodoro page is gone"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }
 
-/// (b) The page renders the live snapshot the door answers.
+/// (b) The generic native page renders the plugin's Timer and Settings
+/// sections with Station's own controls and no old page or door state.
 #[gpui_kit::gpui::test]
-fn the_page_renders_the_live_snapshot(cx: &mut TestAppContext) {
+fn the_native_page_renders_the_pomodoro_screen(cx: &mut TestAppContext) {
     let _guard = env_guard();
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let door = FakeDoor::start();
-    // SAFETY: the env var is read once by the page when this window builds it;
-    // ENV_LOCK keeps every other pomodoro test out of the window construction
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "live-snapshot", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
-    }
-
+    let home = scratch_home("page-render");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
     draw(cx);
     click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
+    wait_bounds(cx, "native-page");
+    wait_bounds(cx, "native-status-0-0");
+    wait_bounds(cx, "native-display-value-0-1");
 
-    cx.debug_bounds("pomodoro-page").expect("the page opens");
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the live door reads as Running");
-    cx.debug_bounds("pomodoro-remaining-24:03")
-        .expect("the countdown shows 1443 s");
-    cx.debug_bounds("pomodoro-phase-Work")
-        .expect("the work phase chip");
-    cx.debug_bounds("pomodoro-cycle-Cycle 2 of 4")
-        .expect("the cycle dots and their count");
-    cx.debug_bounds("pomodoro-today-5").expect("today's count");
-    cx.debug_bounds("pomodoro-week-18")
-        .expect("the 7-day count");
-    assert!(
-        door.commands().iter().any(|cmd| cmd == "status"),
-        "the page polls the door: {:?}",
-        door.commands()
-    );
-    assert!(
-        cx.debug_bounds("toast-stack").is_none(),
-        "a live door raises no toast"
-    );
-}
-
-/// (c) Pause writes the door command and the answer moves the page.
-#[gpui_kit::gpui::test]
-fn the_pause_button_writes_the_door_command(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let door = FakeDoor::start();
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "pause-command", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    for selector in [
+        "native-page-body",
+        "native-title-pomodoro",
+        "native-description-pomodoro",
+        "native-section-0",
+        "native-section-title-0",
+        "native-status-0-0",
+        "native-block-display-0-1",
+        "native-display-label-0-1",
+        "native-display-value-0-1",
+        "native-block-metrics-0-2",
+        "native-metric-0-2-0",
+        "native-metric-0-2-1",
+        "native-metric-0-2-2",
+        "native-block-actions-0-3",
+        "native-action-primary",
+        "native-action-skip",
+        "native-action-reset",
+        "native-section-1",
+        "native-section-title-1",
+        "native-block-fields-1-0",
+        "native-field-row-work_minutes",
+        "native-field-work_minutes",
+        "native-field-short_break_minutes",
+        "native-field-long_break_minutes",
+        "native-field-long_break_every",
+        "native-field-suffix-work_minutes",
+        "native-block-switches-1-1",
+        "native-switch-row-auto_start_breaks",
+        "native-switch-auto_start_breaks",
+        "native-switch-auto_start_work",
+        "native-switch-desktop_notifications",
+        "native-switch-sound_enabled",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} renders on the generic native page"
+        );
     }
+    assert!(wait_label(cx, "Paused"));
 
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    click(cx, "pomodoro-primary");
-    draw(cx);
-    draw(cx);
-
-    assert!(
-        door.commands().iter().any(|cmd| cmd == "pause"),
-        "Pause reaches the door: {:?}",
-        door.commands()
-    );
-    cx.debug_bounds("pomodoro-status-Paused")
-        .expect("the answer moves the page to Paused");
-}
-
-/// (c2) Skip is a door verb the contract names, so the page must offer it:
-/// a running phase can be ended early, and the answer moves the page on.
-#[gpui_kit::gpui::test]
-fn the_skip_button_writes_the_door_command(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let door = FakeDoor::start();
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "skip-command", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
-    }
-
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    click(cx, "pomodoro-skip");
-    draw(cx);
-    draw(cx);
-
-    assert!(
-        door.commands().iter().any(|cmd| cmd == "skip"),
-        "Skip reaches the door: {:?}",
-        door.commands()
-    );
-    cx.debug_bounds("pomodoro-phase-Long break")
-        .expect("the answer moves the page to the next phase");
-}
-
-/// (d) No door and no state file: "Not running" is the page's state, and the
-/// closed app raises no error toast.
-#[gpui_kit::gpui::test]
-fn a_closed_app_reads_as_not_running_without_a_toast(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let empty = tempfile::tempdir().expect("temp dir");
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", empty.path()) };
-    let (_store, cx) = open_window(cx, "not-running", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
-    }
-
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-
-    cx.debug_bounds("pomodoro-status-Not running")
-        .expect("a closed app is a state, not an error");
-    cx.debug_bounds("pomodoro-empty").expect("the empty card");
-    assert!(
-        cx.debug_bounds("toast-stack").is_none(),
-        "a closed app never toasts"
-    );
-}
-
-/// The poll parks while the window is unfocused and resumes when it is
-/// activated again; leaving the section parks it too. The last snapshot stays
-/// on screen while parked.
-#[gpui_kit::gpui::test]
-fn polling_parks_while_unfocused_and_resumes_on_activation(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let door = FakeDoor::start();
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "unfocused", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
-    }
-
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the focused window polls the live door");
-    let polls_while_focused = door.status_polls();
-    assert!(polls_while_focused >= 1, "the focused page polls");
-
-    // blur the window: the loop parks and stops opening the door
-    cx.deactivate_window();
-    draw(cx);
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
+    let screen = update(cx, &store);
     assert_eq!(
-        door.status_polls(),
-        polls_while_focused,
-        "an unfocused window makes no poll laps"
+        common::native_status_label(&screen.screen).as_deref(),
+        Some("Paused")
     );
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the last known status stays on screen");
-    assert!(
-        cx.debug_bounds("toast-stack").is_none(),
-        "parking the poll raises no toast"
-    );
-
-    // focus it again: the loop resumes at once
-    cx.update(|window, _| window.activate_window());
-    cx.run_until_parked();
-    draw(cx);
-    draw(cx);
-    assert!(
-        door.status_polls() > polls_while_focused,
-        "reactivation resumes polling: {:?}",
-        door.commands()
-    );
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the resumed poll renders the live snapshot");
-
-    // leaving the section parks the loop even while the window is focused
-    click(cx, "rail-summary");
-    let polls_when_left = door.status_polls();
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
     assert_eq!(
-        door.status_polls(),
-        polls_when_left,
-        "the hidden section makes no poll laps"
+        common::native_display_label(&screen.screen).as_deref(),
+        Some("Focus")
     );
-}
+    assert_eq!(
+        common::native_display_value(&screen.screen, "Focus").as_deref(),
+        Some("25:00")
+    );
+    assert_eq!(
+        common::native_metric_value(&screen.screen, "Cycle").as_deref(),
+        Some("0 of 4")
+    );
+    assert_eq!(
+        common::native_field_value(&screen.screen, "work_minutes"),
+        Some(25.0)
+    );
+    assert_eq!(
+        common::native_switch_value(&screen.screen, "auto_start_breaks"),
+        Some(true)
+    );
+    assert_eq!(
+        common::native_switch_value(&screen.screen, "sound_enabled"),
+        Some(true)
+    );
+    assert_eq!(
+        common::native_action(&screen.screen, "skip").map(|action| action.disabled),
+        Some(true),
+        "Skip is disabled while paused"
+    );
 
-/// A minimized/occluded window reports hidden visibility: the poll parks and
-/// resumes when the platform shows it again.
-#[gpui_kit::gpui::test]
-fn polling_parks_while_the_window_is_hidden(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let door = FakeDoor::start();
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (_store, cx) = open_window(cx, "hidden", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
+    let view = cx
+        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
+        .expect("the native package is installed");
+    assert_eq!(view.package.runtime, PluginRuntimeKind::NativeLibrary);
+    assert!(view.requires().is_empty(), "no app package is required");
+    assert!(view.is_active());
+    assert!(
+        cx.update_entity(&store, |s, _| s.plugin_session("pomodoro").is_none()),
+        "the native plugin owns no process session"
+    );
+    assert!(
+        !home.join(".warp").join("pomodoro").exists(),
+        "the retired app data folder is never created"
+    );
+    for old in [
+        "pomodoro-page",
+        "pomodoro-primary",
+        "pomodoro-skip",
+        "pomodoro-remaining-25:00",
+        "pomodoro-status-Paused",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the retired rich-page selector {old} is gone"
+        );
     }
-
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    let visible_polls = door.status_polls();
-    assert!(visible_polls >= 1, "the visible page polls");
-
-    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
-    draw(cx);
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
-    assert_eq!(
-        door.status_polls(),
-        visible_polls,
-        "a hidden (minimized) window makes no poll laps"
-    );
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the last known status stays on screen");
-
-    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
-    cx.run_until_parked();
-    draw(cx);
-    draw(cx);
     assert!(
-        door.status_polls() > visible_polls,
-        "becoming visible again resumes polling: {:?}",
-        door.commands()
+        !page_labels(cx).iter().any(|label| label == "Not running"),
+        "there is no closed-app state: {:?}",
+        page_labels(cx)
     );
+    assert!(cx.debug_bounds("toast-stack").is_none());
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }
 
-/// A saved-off Pomodoro section hides its rail item and falls back to Repos.
+/// WARP_STATION_PAGE=pomodoro opens the native page directly when the plugin is
+/// active.
 #[gpui_kit::gpui::test]
-fn a_disabled_pomodoro_hides_the_rail_item_and_falls_back(cx: &mut TestAppContext) {
+fn warp_station_page_pomodoro_opens_the_native_page(cx: &mut TestAppContext) {
     let _guard = env_guard();
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    // SAFETY: the page hook is read once when the window builds
+    let home = scratch_home("page-env");
+    install_pomodoro_package(&home);
+    // SAFETY: process-global env; ENV_LOCK serializes every pomodoro probe.
     let original = std::env::var_os("WARP_STATION_PAGE");
     unsafe { std::env::set_var("WARP_STATION_PAGE", "pomodoro") };
-    let (_store, cx) = open_window(
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    match original {
+        Some(value) => unsafe { std::env::set_var("WARP_STATION_PAGE", value) },
+        None => unsafe { std::env::remove_var("WARP_STATION_PAGE") },
+    }
+
+    wait_bounds(cx, "native-page");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(wait_label(cx, "Paused"));
+    wait_screen(cx, &store, |screen| {
+        (common::native_display_value(&screen.screen, "Focus").as_deref() == Some("25:00"))
+            .then_some(())
+    });
+    assert!(cx.debug_bounds("repos-list-pane").is_none());
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// (c) Start/Pause/Skip/Reset drive the real plugin's timer through the
+/// generic actions and write the plugin's own state file at each edge.
+#[gpui_kit::gpui::test]
+fn the_timer_actions_drive_start_pause_skip_reset(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("actions");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(wait_label(cx, "Paused"));
+
+    // Start: Running, the primary action becomes Pause, Skip enables.
+    click(cx, "native-action-primary");
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Running")
+            && common::native_action(&screen.screen, "primary")
+                .is_some_and(|action| action.label == "Pause")
+            && common::native_action(&screen.screen, "skip").is_some_and(|action| !action.disabled))
+        .then_some(())
+    });
+    assert!(wait_label(cx, "Running"));
+    let state = plugin_state_json(&home);
+    assert_eq!(state["phase"], "work");
+    assert_eq!(state["running"], true);
+
+    // Pause: back to Paused/Start, state saved as not running.
+    click(cx, "native-action-primary");
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Paused")
+            && common::native_action(&screen.screen, "primary")
+                .is_some_and(|action| action.label == "Start"))
+        .then_some(())
+    });
+    assert!(wait_label(cx, "Paused"));
+    assert_eq!(plugin_state_json(&home)["running"], false);
+
+    // Start again then Skip: the work session is not recorded, the next phase
+    // keeps the running state and the cycle stays at zero.
+    click(cx, "native-action-primary");
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Running")).then_some(())
+    });
+    click(cx, "native-action-skip");
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Running")
+            && common::native_display_label(&screen.screen).as_deref() == Some("Short break")
+            && common::native_metric_value(&screen.screen, "Cycle").as_deref() == Some("0 of 4"))
+        .then_some(())
+    });
+    let state = plugin_state_json(&home);
+    assert_eq!(state["phase"], "short_break");
+    assert_eq!(state["running"], true);
+    assert_eq!(state["completed_in_cycle"], 0);
+    assert!(
+        !plugin_data_dir(&home).join("history.json").exists(),
+        "a skipped work session is not written to history"
+    );
+
+    // Reset: full phase length, paused, cycle unchanged.
+    click(cx, "native-action-reset");
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Paused")
+            && common::native_display_label(&screen.screen).as_deref() == Some("Short break")
+            && common::native_display_value(&screen.screen, "Short break").as_deref()
+                == Some("5:00"))
+        .then_some(())
+    });
+    assert!(wait_label(cx, "Paused"));
+    let state = plugin_state_json(&home);
+    assert_eq!(state["phase"], "short_break");
+    assert_eq!(state["running"], false);
+    assert_eq!(state["remaining_seconds"], 300);
+    assert_eq!(state["completed_in_cycle"], 0);
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// (c2) Fields and switches invoke the plugin and persist its own settings;
+/// Station's `settings.json` never receives them.
+#[gpui_kit::gpui::test]
+fn the_fields_and_switches_change_the_plugin_settings(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("settings-invoke");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    wait_bounds(cx, "native-field-work_minutes");
+
+    set_field(cx, "native-field-work_minutes", "30");
+    wait_screen(cx, &store, |screen| {
+        (common::native_field_value(&screen.screen, "work_minutes") == Some(30.0)
+            && common::native_display_value(&screen.screen, "Focus").as_deref() == Some("30:00"))
+        .then_some(())
+    });
+    assert_eq!(plugin_settings_json(&home)["work_minutes"], 30);
+
+    set_field(cx, "native-field-long_break_every", "3");
+    wait_screen(cx, &store, |screen| {
+        (common::native_field_value(&screen.screen, "long_break_every") == Some(3.0)
+            && common::native_metric_value(&screen.screen, "Cycle").as_deref() == Some("0 of 3"))
+        .then_some(())
+    });
+    assert_eq!(plugin_settings_json(&home)["long_break_every"], 3);
+
+    // Out-of-range input is clamped to the field's maximum.
+    set_field(cx, "native-field-work_minutes", "9999");
+    wait_screen(cx, &store, |screen| {
+        (common::native_field_value(&screen.screen, "work_minutes") == Some(1440.0)
+            && common::native_display_value(&screen.screen, "Focus").as_deref() == Some("24:00:00"))
+        .then_some(())
+    });
+    assert_eq!(plugin_settings_json(&home)["work_minutes"], 1440);
+
+    click(cx, "native-switch-sound_enabled");
+    wait_screen(cx, &store, |screen| {
+        (common::native_switch_value(&screen.screen, "sound_enabled") == Some(false)).then_some(())
+    });
+    assert_eq!(plugin_settings_json(&home)["sound_enabled"], false);
+
+    click(cx, "native-switch-auto_start_work");
+    wait_screen(cx, &store, |screen| {
+        (common::native_switch_value(&screen.screen, "auto_start_work") == Some(true)).then_some(())
+    });
+    assert_eq!(plugin_settings_json(&home)["auto_start_work"], true);
+
+    let station = settings_json(&home);
+    assert!(
+        station.get("work_minutes").is_none(),
+        "plugin settings are not mirrored into Station's AppSettings"
+    );
+    assert!(
+        station
+            .get("pomodoro")
+            .and_then(|pomodoro| pomodoro.get("work_minutes"))
+            .is_none(),
+        "the retired app settings namespace stays empty"
+    );
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// (d) A running timer keeps ticking in the background while the page is
+/// hidden; the Store's native actor owns the tick, not the visible page.
+#[gpui_kit::gpui::test]
+fn background_tick_advances_the_timer_while_the_page_is_hidden(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("hidden-tick");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    click(cx, "native-action-primary");
+    let running = wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Running"))
+            .then_some(screen.clone())
+    });
+    let before = common::native_display_value(&running.screen, "Focus")
+        .as_deref()
+        .and_then(parse_remaining)
+        .expect("the running countdown is readable");
+    assert!(
+        before <= 1500 && before > 1490,
+        "starts near 25:00: {before}"
+    );
+
+    // Leave the Pomodoro section: the page is gone from the screen.
+    click(cx, "rail-summary");
+    pump_native(cx);
+    assert!(
+        cx.debug_bounds("native-page").is_none(),
+        "the Pomodoro page is hidden"
+    );
+
+    // The Store's actor keeps ticking on its own wall clock while the page is
+    // not on screen.
+    let after = common::wait_until(Duration::from_secs(8), || {
+        let update = cx.update_entity(&store, |s, _| s.native_plugin_update("pomodoro"))?;
+        let value = common::native_display_value(&update.screen, "Focus")?;
+        let remaining = parse_remaining(&value)?;
+        (remaining < before).then_some(remaining)
+    });
+    assert!(
+        after < before,
+        "a hidden page still receives background ticks: {before} -> {after}"
+    );
+    assert!(
+        cx.debug_bounds("native-page").is_none(),
+        "the page stayed hidden while the timer advanced"
+    );
+
+    // Reopening shows the advanced countdown from the same session.
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-display-value-0-1");
+    let shown = update(cx, &store);
+    let shown_remaining = common::native_display_value(&shown.screen, "Focus")
+        .as_deref()
+        .and_then(parse_remaining)
+        .expect("the countdown renders");
+    assert!(shown_remaining < before, "{before} -> {shown_remaining}");
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// A same-day state file resumes the phase, remaining time, cycle and running
+/// state; a previous-day state resets the timer while history survives.
+#[test]
+fn same_day_state_resumes_and_a_previous_day_resets_with_history_kept() {
+    let _guard = env_guard();
+    let home = scratch_home("resume-reset");
+    install_pomodoro_package(&home);
+    let today = today_string();
+    let yesterday = yesterday_string();
+    write_history(&home, &[0, 1, 3, 10]);
+    write_state(&home, "short_break", true, 120, 2, &today);
+
+    let (mut store, _net_rx) = open_headless_store(&home, r#"{"schema_version":1}"#);
+    let update = wait_ready_headless(&store);
+    assert_eq!(
+        common::native_status_label(&update.screen).as_deref(),
+        Some("Running"),
+        "a same-day running state resumes running"
+    );
+    assert_eq!(
+        common::native_display_label(&update.screen).as_deref(),
+        Some("Short break")
+    );
+    let remaining = common::native_display_value(&update.screen, "Short break")
+        .as_deref()
+        .and_then(parse_remaining)
+        .expect("the restored countdown is readable");
+    assert!(remaining <= 120 && remaining > 110, "{remaining}");
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Cycle").as_deref(),
+        Some("2 of 4")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Today").as_deref(),
+        Some("1"),
+        "today's history row survives"
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Last 7 days").as_deref(),
+        Some("3"),
+        "today, yesterday and three days ago are in the seven-day window"
+    );
+    store.shutdown_plugins();
+
+    // The previous day's saved state resets the timer; history still counts.
+    write_state(&home, "long_break", true, 600, 4, &yesterday);
+    let (mut store, _net_rx) = open_headless_store(&home, r#"{"schema_version":1}"#);
+    let update = wait_ready_headless(&store);
+    assert_eq!(
+        common::native_status_label(&update.screen).as_deref(),
+        Some("Paused"),
+        "a previous-day state starts paused"
+    );
+    assert_eq!(
+        common::native_display_label(&update.screen).as_deref(),
+        Some("Focus")
+    );
+    assert_eq!(
+        common::native_display_value(&update.screen, "Focus").as_deref(),
+        Some("25:00")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Cycle").as_deref(),
+        Some("0 of 4")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Today").as_deref(),
+        Some("1"),
+        "the new day keeps the history-derived Today count"
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Last 7 days").as_deref(),
+        Some("3")
+    );
+    let history: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(plugin_data_dir(&home).join("history.json")).expect("read history"),
+    )
+    .expect("valid history");
+    assert_eq!(
+        history["sessions"].as_array().map(Vec::len),
+        Some(4),
+        "the new-day reset never truncates history"
+    );
+    store.shutdown_plugins();
+
+    let state = plugin_state_json(&home);
+    assert_eq!(state["session_date"], today);
+    assert_eq!(state["phase"], "work");
+    assert_eq!(state["running"], false);
+    assert_eq!(state["completed_in_cycle"], 0);
+    assert_eq!(state["remaining_seconds"], 1500);
+}
+
+/// A clean data folder starts a paused full Focus phase with zero counts and
+/// ignores lookalike files under the retired `~/.warp/pomodoro` folder.
+#[test]
+fn a_clean_start_is_paused_focus_and_leaves_legacy_files_untouched() {
+    let _guard = env_guard();
+    let home = scratch_home("clean-start");
+    install_pomodoro_package(&home);
+    let legacy = home.join(".warp").join("pomodoro");
+    fs::create_dir_all(&legacy).expect("create legacy pomodoro dir");
+    let legacy_state = r#"{"schema_version":1,"phase":"long_break","running":true,"remaining_seconds":60,"completed_in_cycle":4,"session_date":"2026-01-01"}"#;
+    let legacy_settings = r#"{"schema_version":1,"work_minutes":5}"#;
+    fs::write(legacy.join("state.json"), legacy_state).expect("write legacy state");
+    fs::write(legacy.join("settings.json"), legacy_settings).expect("write legacy settings");
+
+    let (mut store, _net_rx) = open_headless_store(&home, r#"{"schema_version":1}"#);
+    let update = wait_ready_headless(&store);
+    assert_eq!(
+        common::native_status_label(&update.screen).as_deref(),
+        Some("Paused")
+    );
+    assert_eq!(
+        common::native_display_label(&update.screen).as_deref(),
+        Some("Focus")
+    );
+    assert_eq!(
+        common::native_display_value(&update.screen, "Focus").as_deref(),
+        Some("25:00")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Cycle").as_deref(),
+        Some("0 of 4")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Today").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        common::native_metric_value(&update.screen, "Last 7 days").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        common::native_field_value(&update.screen, "work_minutes"),
+        Some(25.0),
+        "the retired app's settings are not read"
+    );
+    assert!(
+        !plugin_data_dir(&home).join("state.json").exists(),
+        "a clean start writes no state before an edge"
+    );
+    assert!(
+        !plugin_data_dir(&home).join("settings.json").exists(),
+        "a clean start writes no settings before a change"
+    );
+    assert_eq!(
+        fs::read_to_string(legacy.join("state.json")).expect("legacy state"),
+        legacy_state,
+        "legacy state is never read, rewritten or removed"
+    );
+    assert_eq!(
+        fs::read_to_string(legacy.join("settings.json")).expect("legacy settings"),
+        legacy_settings
+    );
+    let view = store.installed_plugin("pomodoro").expect("installed");
+    assert_eq!(view.package.runtime, PluginRuntimeKind::NativeLibrary);
+    assert!(view.requires().is_empty());
+    assert!(view.is_active());
+    store.shutdown_plugins();
+}
+
+/// A natural Focus completion records history and emits the notify + alert
+/// effects; the default auto-start moves to a running Short break.
+#[test]
+fn a_phase_completion_emits_notify_and_alert_effects_and_records_history() {
+    let _guard = env_guard();
+    let home = scratch_home("effects");
+    install_pomodoro_package(&home);
+    let today = today_string();
+    write_state(&home, "work", true, 1, 0, &today);
+
+    let (mut store, _net_rx) = open_headless_store(&home, r#"{"schema_version":1}"#);
+    let initial = wait_ready_headless(&store);
+    assert_eq!(
+        common::native_status_label(&initial.screen).as_deref(),
+        Some("Running")
+    );
+    assert_eq!(
+        common::native_display_value(&initial.screen, "Focus").as_deref(),
+        Some("0:01")
+    );
+
+    let completed = common::wait_until(Duration::from_secs(8), || {
+        let update = store.native_plugin_update("pomodoro")?;
+        (common::native_display_label(&update.screen).as_deref() == Some("Short break"))
+            .then_some(update)
+    });
+    assert_eq!(
+        common::native_status_label(&completed.screen).as_deref(),
+        Some("Running"),
+        "auto-start breaks starts the Short break by default"
+    );
+    assert_eq!(
+        common::native_metric_value(&completed.screen, "Cycle").as_deref(),
+        Some("1 of 4")
+    );
+    assert_eq!(
+        common::native_metric_value(&completed.screen, "Today").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        common::native_metric_value(&completed.screen, "Last 7 days").as_deref(),
+        Some("1")
+    );
+    assert!(
+        completed.effects.iter().any(|effect| matches!(
+            effect,
+            NativeEffect::Notify { summary, body, .. }
+                if summary == "Warp Pomodoro: Work session complete"
+                    && body == "A short break is next."
+        )),
+        "the completion carries the notify effect: {:?}",
+        completed.effects
+    );
+    assert!(
+        completed
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, NativeEffect::Alert {})),
+        "the completion carries the alert effect: {:?}",
+        completed.effects
+    );
+
+    let history: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(plugin_data_dir(&home).join("history.json")).expect("read history"),
+    )
+    .expect("valid history");
+    assert_eq!(history["schema_version"], 1);
+    let sessions = history["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["kind"], "work");
+    assert_eq!(sessions[0]["seconds"], 1500);
+    let state = plugin_state_json(&home);
+    assert_eq!(state["phase"], "short_break");
+    assert_eq!(state["running"], true);
+    assert_eq!(state["completed_in_cycle"], 1);
+    store.shutdown_plugins();
+}
+
+/// (e) An Installer upgrade, a same-version replacement and a removal hot
+/// reload the native session without a restart and preserve plugin data.
+#[gpui_kit::gpui::test]
+fn package_upgrade_removal_and_hot_reload_keep_plugin_data(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("package-lifecycle");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    wait_bounds(cx, "native-field-work_minutes");
+
+    set_field(cx, "native-field-work_minutes", "30");
+    wait_screen(cx, &store, |screen| {
+        (common::native_field_value(&screen.screen, "work_minutes") == Some(30.0)
+            && common::native_display_value(&screen.screen, "Focus").as_deref() == Some("30:00"))
+        .then_some(())
+    });
+
+    // Installer upgrade: a new package version stops the old session and
+    // loads the new copy; the plugin's data folder keeps the setting.
+    common::install_native_plugin_package_with_manifest(
+        &home,
+        "pomodoro",
+        "Pomodoro",
+        "Focus timer",
+        "2.0.1",
+        common::pomodoro_plugin_library(),
+    );
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wait_for_store(cx, &store, |s| {
+        let view = s.installed_plugin("pomodoro")?;
+        (view.version() == "2.0.1"
+            && matches!(
+                s.native_plugin_status("pomodoro"),
+                Some(NativePluginStatus::Ready)
+            ))
+        .then_some(())
+    });
+    let upgraded = update(cx, &store);
+    assert_eq!(
+        common::native_field_value(&upgraded.screen, "work_minutes"),
+        Some(30.0),
+        "the reloaded plugin resumes its own settings"
+    );
+    assert_eq!(
+        common::native_display_value(&upgraded.screen, "Focus").as_deref(),
+        Some("30:00")
+    );
+
+    // Same-version replacement: the changed library file stamp reloads the
+    // session too.
+    common::install_native_plugin_package_with_manifest(
+        &home,
+        "pomodoro",
+        "Pomodoro",
+        "Focus timer",
+        "2.0.1",
+        common::pomodoro_plugin_library(),
+    );
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wait_for_store(cx, &store, |s| {
+        matches!(
+            s.native_plugin_status("pomodoro"),
+            Some(NativePluginStatus::Ready)
+        )
+        .then_some(())
+    });
+    let reloaded = update(cx, &store);
+    assert_eq!(
+        common::native_field_value(&reloaded.screen, "work_minutes"),
+        Some(30.0)
+    );
+
+    // Installer removal: the rail and page leave, the session stops, and the
+    // plugin data and activation preference stay for a reinstall.
+    remove_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wait_absent(cx, "rail-pomodoro");
+    wait_absent(cx, "native-page");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "removal falls back to Repositories"
+    );
+    assert!(cx.update_entity(&store, |s, _| s.installed_plugin("pomodoro").is_none()));
+    assert!(cx.update_entity(&store, |s, _| s.native_plugin_status("pomodoro").is_none()));
+    assert_eq!(
+        plugin_settings_json(&home)["work_minutes"],
+        30,
+        "removing the package preserves the plugin data"
+    );
+
+    install_pomodoro_package(&home);
+    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
+    wait_bounds(cx, "rail-pomodoro");
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    wait_screen(cx, &store, |screen| {
+        (common::native_field_value(&screen.screen, "work_minutes") == Some(30.0)
+            && common::native_display_value(&screen.screen, "Focus").as_deref() == Some("30:00"))
+        .then_some(())
+    });
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// A plugin runtime error (an invalid action from the host) shows the error
+/// card on the Pomodoro page; Retry recreates the real plugin's session and
+/// restores its screen.
+#[gpui_kit::gpui::test]
+fn a_runtime_error_shows_on_the_pomodoro_page_and_retry_recovers(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("error-retry");
+    install_pomodoro_package(&home);
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(wait_label(cx, "Paused"));
+
+    cx.update_entity(&store, |s, _| {
+        s.invoke_native_plugin("pomodoro", "bogus", NativeActionValue::Null)
+    })
+    .expect("the invalid action is sent to the plugin");
+    wait_bounds(cx, "native-error");
+    assert!(
+        cx.debug_bounds("native-retry").is_some(),
+        "the error card offers Retry"
+    );
+    let message = cx
+        .update_entity(&store, |s, _| s.native_plugin_error("pomodoro"))
+        .expect("the runtime error is exposed");
+    assert!(message.contains("unknown action: bogus"), "{message}");
+    assert!(
+        cx.update_entity(&store, |s, _| s
+            .installed_plugin("pomodoro")
+            .is_some_and(|view| view.is_active())),
+        "a runtime error keeps the package activated"
+    );
+    assert!(
+        wait_label_containing(cx, "unknown action: bogus"),
+        "the page shows the plugin error: {:?}",
+        page_labels(cx)
+    );
+
+    click(cx, "native-retry");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(cx.debug_bounds("native-error").is_none());
+    assert!(wait_label(cx, "Paused"));
+    wait_screen(cx, &store, |screen| {
+        (common::native_status_label(&screen.screen).as_deref() == Some("Paused")
+            && common::native_display_value(&screen.screen, "Focus").as_deref() == Some("25:00"))
+        .then_some(())
+    });
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+/// (f) The legacy `pomodoro.enable_pomodoro` preference still gates the native
+/// plugin and an explicit `plugins.enabled` choice wins; the legacy field is
+/// preserved.
+#[gpui_kit::gpui::test]
+fn the_legacy_pomodoro_preference_gates_the_native_plugin(cx: &mut TestAppContext) {
+    let _guard = env_guard();
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("legacy-off");
+    install_pomodoro_package(&home);
+    let original = std::env::var_os("WARP_STATION_PAGE");
+    unsafe { std::env::set_var("WARP_STATION_PAGE", "pomodoro") };
+    let (store, cx) = open_window_in(
         cx,
-        "disabled",
+        &home,
         r#"{"schema_version":1,"pomodoro":{"enable_pomodoro":false}}"#,
     );
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_PAGE", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_PAGE") },
     }
-
     draw(cx);
     draw(cx);
     assert!(
         cx.debug_bounds("rail-pomodoro").is_none(),
-        "the saved-off section has no rail item"
+        "the legacy off preference hides the native rail entry"
     );
     assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
-        "the selected but disabled section falls back to Repos"
+        "the selected but disabled page falls back to Repositories"
     );
-}
-
-/// With the door down, the snapshot the app left in `state.json` is shown as
-/// the last state — and never as a live one.
-#[gpui_kit::gpui::test]
-fn a_stale_state_file_reads_as_not_running_with_its_last_seen(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let closed = tempfile::tempdir().expect("temp dir");
-    std::fs::write(
-        closed.path().join("state.json"),
-        serde_json::to_string(&snapshot_json(false, 301)).expect("snapshot"),
-    )
-    .expect("state file");
-    // SAFETY: see the live-snapshot probe
-    let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", closed.path()) };
-    let (_store, cx) = open_window(cx, "stale-file", r#"{"schema_version":1}"#);
-    match original {
-        Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
-        None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
-    }
-
-    draw(cx);
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-
-    cx.debug_bounds("pomodoro-status-Not running")
-        .expect("a file without a door is never live");
-    cx.debug_bounds("pomodoro-remaining-5:01")
-        .expect("the file's last snapshot renders");
-    cx.debug_bounds("pomodoro-last-seen")
-        .expect("the page says when it last saw the app");
     assert!(
-        cx.debug_bounds("toast-stack").is_none(),
-        "a closed app never toasts"
+        cx.update_entity(&store, |s, _| s.native_plugin_status("pomodoro").is_none()),
+        "a disabled plugin starts no native session"
     );
-}
-
-/// (e) The rail entry and rich page belong to the installed `plugin:pomodoro`
-/// package and its required `app:warp-pomodoro`, not to a Station built-in:
-/// installing/removing either while the window is open shows and hides the
-/// section without a restart, and the app-backed plugin owns no process.
-#[gpui_kit::gpui::test]
-fn the_pomodoro_rail_and_page_require_the_installed_packages(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let home = scratch_home("package-gate");
-    register_app_package("app:warp-pomodoro");
-    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_none(),
-        "no Pomodoro plugin package means no rail entry, even with the app installed"
-    );
-    assert!(cx.update_entity(&store, |s, _| s.installed_plugin("pomodoro").is_none()));
-
-    // The Installer installs plugin:pomodoro. With no activation choice and no
-    // legacy flag the V1 default is on; the app-backed plugin never starts a
-    // plugin process.
-    install_pomodoro_package(&home);
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    draw(cx);
     let view = cx
         .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
-        .expect("the installed package is listed");
-    assert!(view.enabled, "the first-party Pomodoro defaults on");
-    assert!(view.is_active());
-    assert!(
-        view.package.app_backed,
-        "the manifest carries no executable"
-    );
-    assert!(
-        cx.update_entity(&store, |s, _| s.plugin_session("pomodoro").is_none()),
-        "an app-backed plugin never owns a PluginSession"
-    );
-    assert!(
-        !home
-            .join(".warp")
-            .join("station")
-            .join("plugin-data")
-            .join("pomodoro")
-            .exists(),
-        "activating Pomodoro starts no process or data folder"
-    );
-    assert!(cx.debug_bounds("rail-pomodoro").is_some());
-    assert!(
-        cx.debug_bounds("rail-plugin-pomodoro").is_none(),
-        "the first-party plugin gets no duplicate generic rail entry"
-    );
+        .expect("installed");
+    assert!(!view.enabled);
+    assert_eq!(view.activation, PluginActivation::Inactive);
 
+    // The explicit Plugins switch writes plugins.enabled and overrides the
+    // legacy value, preserving the old field.
+    cx.update_entity(&store, |s, cx| {
+        s.set_plugin_enabled("pomodoro", true)
+            .expect("explicit enable overrides the legacy off");
+        cx.notify();
+    });
+    wait_bounds(cx, "rail-pomodoro");
+    wait_for_store(cx, &store, |s| {
+        matches!(
+            s.native_plugin_status("pomodoro"),
+            Some(NativePluginStatus::Ready)
+        )
+        .then_some(())
+    });
+    let saved = settings_json(&home);
+    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], true);
+    assert_eq!(
+        saved["pomodoro"]["enable_pomodoro"], false,
+        "the legacy field is preserved, not flipped"
+    );
     click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    cx.debug_bounds("pomodoro-page")
-        .expect("the rich Pomodoro page opens");
-
-    // The required app package disappears: activation is blocked with the
-    // dependency named, the rail and page leave, and the window falls back.
-    remove_app_package("app:warp-pomodoro");
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_none(),
-        "a missing required app hides the rail entry"
-    );
-    assert!(
-        cx.debug_bounds("pomodoro-page").is_none(),
-        "the selected Pomodoro page falls back when activation closes"
-    );
-    assert!(
-        cx.debug_bounds("repos-list-pane").is_some(),
-        "the window falls back to Repositories"
-    );
-    let reason = cx
-        .update_entity(&store, |s, _| {
-            s.installed_plugin("pomodoro")
-                .and_then(|view| view.reason().map(str::to_string))
-        })
-        .expect("the missing app blocks activation");
-    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
-
-    // Reinstalling the app restores the default-on rail without a restart.
-    register_app_package("app:warp-pomodoro");
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_some(),
-        "reinstalling the required app restores the rail entry"
-    );
-    assert!(
-        cx.update_entity(&store, |s, _| s
-            .installed_plugin("pomodoro")
-            .is_some_and(|view| view.is_active())),
-        "the default-on preference applies again"
-    );
-
-    // Removing the plugin package removes the rail and list entry.
-    remove_pomodoro_package(&home);
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    assert!(cx.debug_bounds("rail-pomodoro").is_none());
-    assert!(cx.update_entity(&store, |s, _| s.installed_plugin("pomodoro").is_none()));
+    wait_bounds(cx, "native-status-0-0");
+    assert!(wait_label(cx, "Paused"));
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }
 
-/// Explicit `plugins.enabled` wins over the legacy flag in either direction.
-#[gpui_kit::gpui::test]
-fn explicit_plugins_enabled_overrides_the_legacy_pomodoro_preference(cx: &mut TestAppContext) {
+/// An explicit `plugins.enabled` false wins over a legacy true and reading it
+/// writes nothing.
+#[test]
+fn explicit_plugins_enabled_wins_over_the_legacy_preference() {
     let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
     let home = scratch_home("explicit-wins");
     install_pomodoro_package(&home);
-    register_app_package("app:warp-pomodoro");
-    let (store, cx) = open_window_in(
-        cx,
+    let (mut store, _net_rx) = open_headless_store(
         &home,
         r#"{
             "schema_version": 1,
@@ -851,184 +1269,40 @@ fn explicit_plugins_enabled_overrides_the_legacy_pomodoro_preference(cx: &mut Te
             "plugins": {"enabled": {"pomodoro": false}}
         }"#,
     );
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_none(),
-        "an explicit false in plugins.enabled hides Pomodoro despite the legacy true"
-    );
-    let view = cx
-        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
-        .expect("installed");
+    let view = store.installed_plugin("pomodoro").expect("installed");
     assert!(!view.enabled);
     assert_eq!(view.activation, PluginActivation::Inactive);
+    assert!(store.native_plugin_status("pomodoro").is_none());
     assert_eq!(
         settings_json(&home)["plugins"]["enabled"]["pomodoro"],
         false,
         "reading the settings never rewrites the explicit choice"
     );
+    store.shutdown_plugins();
 }
 
-/// The first-party switch in Settings writes `plugins.enabled.pomodoro`, turns
-/// the rich rail/page on and off, and leaves the legacy `enable_pomodoro` and
-/// unknown neighbours untouched.
+/// The retired app page, door client, env hook and old state file shape are
+/// not consulted: the native plugin's own screen is the only source.
 #[gpui_kit::gpui::test]
-fn the_pomodoro_switch_migrates_the_legacy_preference(cx: &mut TestAppContext) {
+fn the_old_pomodoro_page_door_and_legacy_data_are_not_used(cx: &mut TestAppContext) {
     let _guard = env_guard();
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);
 
-    let home = scratch_home("legacy-migration");
+    let home = scratch_home("no-old-door");
     install_pomodoro_package(&home);
-    register_app_package("app:warp-pomodoro");
-    let (store, cx) = open_window_in(
-        cx,
-        &home,
-        r#"{
-            "schema_version": 1,
-            "pomodoro": {"enable_pomodoro": false, "later_pomodoro": 7}
-        }"#,
-    );
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_none(),
-        "the legacy off preference keeps the installed Pomodoro closed"
-    );
-    let view = cx
-        .update_entity(&store, |s, _| s.installed_plugin("pomodoro").cloned())
-        .expect("installed");
-    assert!(!view.enabled);
-    assert_eq!(view.activation, PluginActivation::Inactive);
-    assert!(
-        settings_json(&home)["plugins"]
-            .get("enabled")
-            .and_then(|enabled| enabled.get("pomodoro"))
-            .is_none(),
-        "resolving the legacy default writes no activation map entry"
-    );
+    let fake_door = home.join("fake-door");
+    fs::create_dir_all(&fake_door).expect("create fake door dir");
+    fs::write(
+        fake_door.join("state.json"),
+        r#"{"schema_version":1,"phase":"work","running":true,"remaining_seconds":301,"phase_seconds":1500,"long_break_every":4,"completed_in_cycle":2,"today_work":5,"week_work":18}"#,
+    )
+    .expect("write fake door state");
 
-    click(cx, "rail-settings");
-    click(cx, "settings-plugins");
-    draw(cx);
-    assert!(cx.debug_bounds("settings-row-plugin-pomodoro").is_some());
-    click(cx, "switch-Enable Pomodoro");
-    draw(cx);
-    draw(cx);
-    let saved = settings_json(&home);
-    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], true);
-    assert_eq!(
-        saved["pomodoro"]["enable_pomodoro"], false,
-        "the legacy field is preserved, not deleted or flipped"
-    );
-    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
-    assert!(
-        cx.update_entity(&store, |s, _| s
-            .installed_plugin("pomodoro")
-            .is_some_and(|view| view.is_active())),
-        "the switch activates the plugin immediately"
-    );
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_some(),
-        "the rail entry appears without a restart"
-    );
-    assert!(cx.debug_bounds("rail-plugin-pomodoro").is_none());
-
-    // Selecting the rich page then disabling through the Store (the same path
-    // as the switch) removes the rail/page and falls back to Repositories.
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    cx.debug_bounds("pomodoro-page")
-        .expect("the rich page opens");
-    cx.update_entity(&store, |s, cx| {
-        s.set_plugin_enabled("pomodoro", false)
-            .expect("disable the first-party plugin");
-        cx.notify();
-    });
-    draw(cx);
-    draw(cx);
-    assert!(cx.debug_bounds("rail-pomodoro").is_none());
-    assert!(cx.debug_bounds("pomodoro-page").is_none());
-    assert!(cx.debug_bounds("repos-list-pane").is_some());
-    let saved = settings_json(&home);
-    assert_eq!(saved["plugins"]["enabled"]["pomodoro"], false);
-    assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
-    assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
-}
-
-/// Installer removal and reinstall keep the activation preference: the rail and
-/// page disappear while the package is missing and return with the remembered
-/// choice when it is installed again.
-#[gpui_kit::gpui::test]
-fn installer_removal_and_reinstall_keep_the_pomodoro_preference(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let home = scratch_home("remove-reinstall");
-    install_pomodoro_package(&home);
-    register_app_package("app:warp-pomodoro");
-    let (store, cx) = open_window_in(
-        cx,
-        &home,
-        r#"{"schema_version":1,"plugins":{"enabled":{"pomodoro":true}}}"#,
-    );
-    draw(cx);
-    draw(cx);
-    assert!(cx.debug_bounds("rail-pomodoro").is_some());
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    cx.debug_bounds("pomodoro-page")
-        .expect("the rich page opens");
-
-    remove_pomodoro_package(&home);
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    draw(cx);
-    assert!(cx.debug_bounds("rail-pomodoro").is_none());
-    assert!(cx.debug_bounds("pomodoro-page").is_none());
-    assert!(cx.debug_bounds("repos-list-pane").is_some());
-    assert_eq!(
-        settings_json(&home)["plugins"]["enabled"]["pomodoro"],
-        true,
-        "the activation preference survives package removal"
-    );
-
-    install_pomodoro_package(&home);
-    cx.update_entity(&store, |s, cx| s.check_plugins(cx));
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_some(),
-        "reinstalling the package reapplies the remembered preference"
-    );
-    assert!(cx.update_entity(&store, |s, _| {
-        s.installed_plugin("pomodoro")
-            .is_some_and(|view| view.is_active())
-    }));
-    assert!(
-        cx.debug_bounds("pomodoro-page").is_none(),
-        "the reinstalled plugin waits for the rail to be selected"
-    );
-}
-
-/// The Plugins switch is the activation authority for the poll too: turning
-/// Pomodoro off while its page is open parks the poll, drops the page to
-/// Repositories and sends no verb to the running app; turning it back on
-/// restores the rail and the poll waits for the page to be selected again.
-#[gpui_kit::gpui::test]
-fn disabling_pomodoro_parks_its_poll_without_touching_the_app(cx: &mut TestAppContext) {
-    let _guard = env_guard();
-    cx.update(gpui_kit::init);
-    cx.update(warp_station::theme::apply_kit_theme);
-
-    let door = FakeDoor::start();
-    // SAFETY: see the live-snapshot probe
+    // SAFETY: process-global env; ENV_LOCK serializes every pomodoro probe.
     let original = std::env::var_os("WARP_STATION_POMODORO_DIR");
-    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", door.dir.path()) };
-    let (store, cx) = open_window(cx, "disable-polls", r#"{"schema_version":1}"#);
+    unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", &fake_door) };
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
     match original {
         Some(value) => unsafe { std::env::set_var("WARP_STATION_POMODORO_DIR", value) },
         None => unsafe { std::env::remove_var("WARP_STATION_POMODORO_DIR") },
@@ -1036,126 +1310,61 @@ fn disabling_pomodoro_parks_its_poll_without_touching_the_app(cx: &mut TestAppCo
 
     draw(cx);
     click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    cx.debug_bounds("pomodoro-status-Running")
-        .expect("the live page polls the door");
-    assert!(
-        door.status_polls() >= 1,
-        "the visible page polls: {:?}",
-        door.commands()
-    );
-
-    cx.update_entity(&store, |store, cx| {
-        store
-            .set_plugin_enabled("pomodoro", false)
-            .expect("disable the first-party plugin");
-        cx.notify();
+    wait_bounds(cx, "native-page");
+    wait_bounds(cx, "native-status-0-0");
+    assert!(wait_label(cx, "Paused"));
+    wait_screen(cx, &store, |screen| {
+        (common::native_display_value(&screen.screen, "Focus").as_deref() == Some("25:00"))
+            .then_some(())
     });
-    draw(cx);
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
+    for old in [
+        "pomodoro-page",
+        "pomodoro-status-Not running",
+        "pomodoro-status-Running",
+        "pomodoro-remaining-5:01",
+        "pomodoro-last-seen",
+        "pomodoro-empty",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the retired page selector {old} never renders"
+        );
+    }
     assert!(
-        cx.debug_bounds("rail-pomodoro").is_none(),
-        "the disabled plugin leaves the rail"
-    );
-    assert!(cx.debug_bounds("pomodoro-page").is_none());
-    assert!(cx.debug_bounds("repos-list-pane").is_some());
-    let polls_after_disable = door.status_polls();
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
-    assert_eq!(
-        door.status_polls(),
-        polls_after_disable,
-        "a disabled Pomodoro makes no poll laps"
+        !page_labels(cx).iter().any(|label| label == "Open Pomodoro"),
+        "there is no Open Pomodoro action: {:?}",
+        page_labels(cx)
     );
     assert!(
-        door.commands().iter().all(|command| command == "status"),
-        "disabling sends no Start/Pause/Reset/Skip or Focus verb: {:?}",
-        door.commands()
+        !page_labels(cx).iter().any(|label| label == "Not running"),
+        "there is no closed-app state: {:?}",
+        page_labels(cx)
     );
-
-    cx.update_entity(&store, |store, cx| {
-        store
-            .set_plugin_enabled("pomodoro", true)
-            .expect("enable the first-party plugin");
-        cx.notify();
-    });
-    draw(cx);
-    draw(cx);
-    assert!(
-        cx.debug_bounds("rail-pomodoro").is_some(),
-        "re-enabling restores the rail entry"
-    );
-    cx.executor().advance_clock(Duration::from_secs(4));
-    cx.run_until_parked();
-    draw(cx);
-    assert_eq!(
-        door.status_polls(),
-        polls_after_disable,
-        "the restored rail does not poll until its page is selected again"
-    );
-    click(cx, "rail-pomodoro");
-    draw(cx);
-    draw(cx);
-    assert!(
-        door.status_polls() > polls_after_disable,
-        "selecting the restored page resumes polling"
-    );
+    assert!(cx.debug_bounds("toast-stack").is_none());
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }
 
-/// A plugin package installed without its required app is blocked with the
-/// missing dependency named; enabling writes nothing and no process starts.
-#[test]
-fn a_missing_app_package_blocks_pomodoro_activation() {
+/// The manifest's name and description title the generic page.
+#[gpui_kit::gpui::test]
+fn the_page_title_comes_from_the_plugin_manifest(cx: &mut TestAppContext) {
     let _guard = env_guard();
-    let home = scratch_home("missing-app");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let home = scratch_home("manifest-title");
     install_pomodoro_package(&home);
-    let path = settings_path(&home);
-    fs::write(&path, r#"{"schema_version":1}"#).expect("scratch settings");
-    let settings = Arc::new(SettingsService::at(path.clone()));
-    let (net_tx, _net_rx) = async_channel::unbounded();
-    let mut store = Store::with_settings(net_tx, settings);
-
-    let view = store.installed_plugin("pomodoro").expect("installed");
-    assert!(view.enabled, "the first-party plugin defaults on");
-    let PluginActivation::Blocked { reason } = &view.activation else {
-        panic!(
-            "a missing app package must block activation, got {:?}",
-            view.activation
-        );
-    };
-    assert!(reason.contains("app:warp-pomodoro"), "{reason}");
-    let err = store
-        .set_plugin_enabled("pomodoro", true)
-        .expect_err("a missing app package rejects activation");
-    assert!(err.contains("app:warp-pomodoro"), "{err}");
-    let saved: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).expect("read settings"))
-            .expect("valid settings");
-    assert!(
-        saved["plugins"]
-            .get("enabled")
-            .and_then(|enabled| enabled.get("pomodoro"))
-            .is_none(),
-        "a rejected enable writes no activation entry"
-    );
-    assert!(store.plugin_session("pomodoro").is_none());
-    assert!(
-        !home
-            .join(".warp")
-            .join("station")
-            .join("plugin-data")
-            .join("pomodoro")
-            .exists(),
-        "a blocked app-backed plugin starts nothing"
-    );
-
-    register_app_package("app:warp-pomodoro");
-    assert!(store.refresh_plugins());
-    let view = store.installed_plugin("pomodoro").expect("still installed");
-    assert_eq!(view.activation, PluginActivation::Active);
-    assert!(store.plugin_session("pomodoro").is_none());
+    let (store, cx) = open_window_in(cx, &home, r#"{"schema_version":1}"#);
+    draw(cx);
+    click(cx, "rail-pomodoro");
+    wait_bounds(cx, "native-title-pomodoro");
+    wait_bounds(cx, "native-description-pomodoro");
+    assert!(has_label(cx, "Pomodoro"));
+    let description = cx
+        .update_entity(&store, |s, _| {
+            s.installed_plugin("pomodoro")
+                .map(|view| view.description().to_string())
+        })
+        .expect("installed");
+    assert_eq!(description, "Focus timer");
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }

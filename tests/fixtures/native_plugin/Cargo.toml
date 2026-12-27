@@ -1,0 +1,10 @@
+[package]
+name = "warp-native-fixture"
+version = "0.1.211"
+edition = "2024"
+publish = false
+license = "GPL-3.0"
+
+[lib]
+name = "warp_native_fixture"
+crate-type = ["cdylib"]

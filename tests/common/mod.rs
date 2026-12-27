@@ -8,7 +8,13 @@
 
 #![allow(dead_code)]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use warp_station_core::plugin::{NativeBlock, NativeScreen, PluginAction};
+use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageRegistry, PackageSource};
 
 /// Write one fake executable script. On Unix it is chmod 0755; on Windows an
 /// existing file is enough for the registry's executable check.
@@ -50,4 +56,297 @@ pub fn install_fake_warp_agent(home: &Path) -> (PathBuf, PathBuf) {
     write_script(&cli, "#!/bin/sh\nexit 0\n");
     write_registry(home, &gui);
     (gui, cli)
+}
+
+/// The platform key `plugin.json` uses for the current target.
+pub fn native_platform_key() -> &'static str {
+    if cfg!(windows) { "windows" } else { "linux" }
+}
+
+/// The platform name the shared package registry uses for the current target.
+pub fn native_platform_name() -> &'static str {
+    if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
+fn cargo_binary() -> OsString {
+    std::env::var_os("CARGO")
+        .or_else(|| option_env!("CARGO").map(OsString::from))
+        .unwrap_or_else(|| OsString::from("cargo"))
+}
+
+fn target_tmp_base() -> PathBuf {
+    option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("warp-station-probe-targets"))
+}
+
+/// Build one dependency-free test cdylib with the local Cargo and a private
+/// target directory under the test target temp folder. The build is offline
+/// and lockfile-pinned, so no network or shared repository target is touched.
+fn build_test_library(manifest: &str, target_name: &str, lib_name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_path = root.join(manifest);
+    let target_dir = target_tmp_base().join(target_name);
+    std::fs::create_dir_all(&target_dir).expect("create test plugin target dir");
+    let output = Command::new(cargo_binary())
+        .arg("build")
+        .arg("--release")
+        .arg("--locked")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .expect("run cargo to build the test native plugin");
+    assert!(
+        output.status.success(),
+        "native plugin build failed for {}:\n{}",
+        manifest_path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let library = target_dir.join("release").join(format!(
+        "{}{lib_name}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    assert!(
+        library.is_file(),
+        "native plugin library missing at {}",
+        library.display()
+    );
+    library
+}
+
+/// The test-only native fixture cdylib, compiled once per probe process.
+pub fn native_fixture_library() -> &'static Path {
+    static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        build_test_library(
+            "tests/fixtures/native_plugin/Cargo.toml",
+            "native-fixture-target",
+            "warp_native_fixture",
+        )
+    })
+}
+
+/// The real `plugins/pomodoro` cdylib, built once per probe process from its
+/// own locked package into a private target directory.
+pub fn pomodoro_plugin_library() -> &'static Path {
+    static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        build_test_library(
+            "plugins/pomodoro/Cargo.toml",
+            "pomodoro-plugin-target",
+            "pomodoro",
+        )
+    })
+}
+
+/// Install one native plugin package under the scratch home's Station plugin
+/// root and register its `plugin:<id>` record in the shared package registry.
+/// The library is copied to `lib/<artifact name>` and the manifest declares
+/// that relative path with ABI version 1. No app or other package is required.
+pub fn install_native_plugin_package_with_manifest(
+    home: &Path,
+    id: &str,
+    name: &str,
+    description: &str,
+    version: &str,
+    library_source: &Path,
+) -> PathBuf {
+    let dir = home.join(".warp").join("station").join("plugins").join(id);
+    let relative = Path::new("lib").join(
+        library_source
+            .file_name()
+            .expect("native library source has a file name"),
+    );
+    let library = dir.join(&relative);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("replace existing plugin package dir");
+    }
+    std::fs::create_dir_all(library.parent().expect("library parent"))
+        .expect("create plugin library dir");
+    std::fs::copy(library_source, &library).expect("copy native plugin library");
+    let relative_text = relative.to_string_lossy().replace('\\', "/");
+    let mut library_map = serde_json::Map::new();
+    library_map.insert(
+        native_platform_key().to_string(),
+        serde_json::Value::String(relative_text),
+    );
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": id,
+        "name": name,
+        "description": description,
+        "version": version,
+        "library": library_map,
+        "abi_version": 1,
+    });
+    std::fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode native plugin manifest"),
+    )
+    .expect("write native plugin.json");
+    let mut record = PackageRecord::new(
+        PackageId::plugin(id).expect("valid plugin id"),
+        name,
+        version,
+        native_platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    record.install_dir = Some(dir.clone());
+    record.files = vec![dir.join("plugin.json"), library];
+    record.requires = Vec::new();
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register native plugin package");
+    dir
+}
+
+/// Install a native fixture package whose manifest description is derived
+/// from its name.
+pub fn install_native_plugin_package(
+    home: &Path,
+    id: &str,
+    name: &str,
+    version: &str,
+    library_source: &Path,
+) -> PathBuf {
+    install_native_plugin_package_with_manifest(
+        home,
+        id,
+        name,
+        &format!("{name} native plugin"),
+        version,
+        library_source,
+    )
+}
+
+/// Remove one native plugin package record and its installed folder. The
+/// plugin's data folder is intentionally untouched.
+pub fn remove_native_plugin_package(home: &Path, id: &str) {
+    let package_id = PackageId::plugin(id).expect("valid plugin id");
+    PackageRegistry::open()
+        .update(|file| {
+            file.remove(&package_id);
+            Ok(())
+        })
+        .expect("remove native plugin package");
+    let _ = std::fs::remove_dir_all(home.join(".warp").join("station").join("plugins").join(id));
+}
+
+/// Poll `check` until it answers `Some` or `timeout` elapses.
+pub fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for probe state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn walk_native_blocks<'a>(blocks: &'a [NativeBlock], out: &mut Vec<&'a NativeBlock>) {
+    for block in blocks {
+        out.push(block);
+        if let NativeBlock::Section { blocks, .. } = block {
+            walk_native_blocks(blocks, out);
+        }
+    }
+}
+
+/// The value of the first `display` block carrying `label`.
+pub fn native_display_value(screen: &NativeScreen, label: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Display {
+            label: Some(found),
+            value,
+        } if found == label => Some(value.clone()),
+        _ => None,
+    })
+}
+
+/// The label of the first `display` block.
+pub fn native_display_label(screen: &NativeScreen) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Display { label, .. } => label.clone(),
+        _ => None,
+    })
+}
+
+/// The label of the first `status` block.
+pub fn native_status_label(screen: &NativeScreen) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Status { label, .. } => Some(label.clone()),
+        _ => None,
+    })
+}
+
+/// The value of the first metric carrying `label`.
+pub fn native_metric_value(screen: &NativeScreen, label: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Metrics { items } => items
+            .iter()
+            .find(|item| item.label == label)
+            .map(|item| item.value.clone()),
+        _ => None,
+    })
+}
+
+/// The action with `id` anywhere in the screen.
+pub fn native_action<'a>(screen: &'a NativeScreen, id: &str) -> Option<&'a PluginAction> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Actions { items } => items.iter().find(|item| item.id == id),
+        _ => None,
+    })
+}
+
+/// The value of the field with `id` anywhere in the screen.
+pub fn native_field_value(screen: &NativeScreen, id: &str) -> Option<f64> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Fields { items } => items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.value),
+        _ => None,
+    })
+}
+
+/// The value of the switch with `id` anywhere in the screen.
+pub fn native_switch_value(screen: &NativeScreen, id: &str) -> Option<bool> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Switches { items } => items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.value),
+        _ => None,
+    })
 }

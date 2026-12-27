@@ -724,6 +724,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libz-sys"
 version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1708,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.208"
+version = "0.1.210"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1716,6 +1726,7 @@ dependencies = [
  "futures-util",
  "git2",
  "libc",
+ "libloading",
  "reqwest",
  "serde",
  "serde_json",
@@ -1729,8 +1740,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.227"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.228#e1c79a3d5f39826c3981675a3f24f9d6f20ba5c5"
+version = "0.2.228"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.229#50b33e0a2b8af42e2344bb9b6d4182a9fcd6cc3f"
 dependencies = [
  "anyhow",
  "rand",
@@ -1746,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "warpui-kit-worktree"
 version = "0.2.225"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.228#e1c79a3d5f39826c3981675a3f24f9d6f20ba5c5"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.229#50b33e0a2b8af42e2344bb9b6d4182a9fcd6cc3f"
 dependencies = [
  "anyhow",
 ]

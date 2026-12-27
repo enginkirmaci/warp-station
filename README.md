@@ -44,9 +44,10 @@ warp-installer packages off plugin:pomodoro  # remove the installed files and re
 - **Plugins.** Settings → Plugins lists each installed `plugin:*` package with
   its version, required packages and an activation switch. A newly installed
   plugin stays off until you enable it; the first-party Pomodoro is the
-  exception (see below). Enabling adds the rail entry — the plugin process
-  starts only when its page is first opened, never at activation or launch.
-  Disabling stops the managed process and removes the rail entry. Neither
+  exception (see below). Enabling adds the rail entry. Executable plugins
+  start their process only when their page is first opened; native plugins are
+  loaded into Station when activated so their work can run in the background.
+  Disabling removes the rail entry and stops/unloads the runtime. Neither
   action deletes the plugin's data under `~/.warp/station/plugin-data/<id>/`
   or removes your saved preference. A package that is broken, misses a
   required package or has no runtime is listed with the reason and cannot be
@@ -56,33 +57,41 @@ warp-installer packages off plugin:pomodoro  # remove the installed files and re
   row exists only while its app package is installed; removing the package
   hides the row, keeps the saved preference, and reinstalling brings the row
   back with that preference.
-- **Pomodoro** is the first-party `plugin:pomodoro` package, which requires the
-  `app:warp-pomodoro` package; `warp-installer packages on plugin:pomodoro`
-  installs both. Its switch lives in Plugins (the old Suite apps row is gone).
-  An explicit `plugins.enabled.pomodoro` choice wins; until you make one, the
-  legacy `pomodoro.enable_pomodoro` value is used — default **on** — and that
-  old key stays in the file, hidden. The rich page, passive selection, Start /
-  Pause / Skip / Reset, **Open Pomodoro** and the `~/.warp/pomodoro` data are
-  unchanged.
+- **Pomodoro** is the first-party native `plugin:pomodoro` package built from
+  this repository's `plugins/pomodoro` crate. It has no separate app package:
+  its DLL/.so is loaded into Station and owns the timer and state. The page is
+  Station's generic native screen with Start/Pause, Skip, Reset, Today and
+  Last 7 days, and Settings; custom sound, the separate History screen and
+  **Open Pomodoro** are gone. The timer runs while Station is open, resumes on
+  the same day and resets on a new day; closing Station stops it. Its switch
+  lives in Plugins (the old Suite apps row is gone). An explicit
+  `plugins.enabled.pomodoro` choice wins; until you make one, the legacy
+  `pomodoro.enable_pomodoro` value is used — default **on** — and that old key
+  stays in the file, hidden. New Pomodoro data lives under
+  `~/.warp/station/plugin-data/pomodoro/`; the old `~/.warp/pomodoro/` data
+  is not migrated or read.
 - **Add plugin.** Settings → Plugins → Add plugin adds a local folder whose
-  root contains `plugin.json`. Station validates the package, copies its files
-  to `~/.warp/station/plugins/<id>/`, records it in `~/.warp/packages.json` as
-  a `local-plugin` package (the only package record Station ever writes) and
-  activates it. The source folder is never written to; a refused or failed add
-  leaves no files, record or activation behind.
+  root contains `plugin.json` for an executable (process) plugin. Station
+  validates the package, copies its files to `~/.warp/station/plugins/<id>/`,
+  records it in `~/.warp/packages.json` as a `local-plugin` package (the only
+  package record Station ever writes) and activates it. Native (`library`)
+  manifests are rejected here; they come only from Warp Installer packages.
+  The source folder is never written to; a refused or failed add leaves no
+  files, record or activation behind.
 - **Remove** belongs to Warp Installer: `warp-installer packages off <package-id>`
   removes the package's installed files and record, and refuses while another
   installed package requires it. Station picks the change up on startup, on
   regaining focus, when Settings opens and on its once-a-second check, so no
-  restart is needed: the rail entry and page disappear and a managed process
-  stops, while your activation preference, the plugin's data and a local
-  plugin's source folder and `local-plugin` registration stay. Reinstalling
+  restart is needed: the rail entry and page disappear and the managed
+  process/library stops or unloads, while your activation preference, the
+  plugin's data and a local plugin's source folder and `local-plugin`
+  registration stay. Reinstalling
   the package applies the saved choice again; a removed local plugin comes
   back from its recorded folder with `warp-installer packages on plugin:<id>`.
 
 [docs/plugins.md](docs/plugins.md) is the plugin author and operator guide:
-package format, `requires` and app-backed rules, the runtime protocol and the
-declarative UI blocks.
+package format, executable and native runtime rules, the NDJSON/process and
+native library protocols, and the declarative UI blocks.
 
 ## What it does
 
@@ -126,17 +135,17 @@ declarative UI blocks.
   that folder and reports success once it attaches without a duplicate open.
   The titlebar **Open Warp Agent** tile launches the GUI directly and relies
   on the GUI's single-instance behavior to focus an existing window.
-- **The Pomodoro page** is a live view of the sibling
-  [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) timer, provided
-  by the first-party `plugin:pomodoro` package (requiring the
-  `app:warp-pomodoro` package): the countdown, phase, cycle dots and the day's
-  focus counts, with Start/Pause and Reset driving that app over its door. Its
-  durations, history and notifications live there, never here.
+- **The Pomodoro page** is the first-party native `plugin:pomodoro` package:
+  its timer/state library runs in Station and its declarative screen shows the
+  countdown, phase, cycle, Today/Last 7 days and settings, with Start/Pause,
+  Skip and Reset. It works only inside Station; the separate warp-pomodoro
+  application is retired.
 - **Plugins.** Installed `plugin:*` packages from Warp Installer — or a local
-  folder added through Settings → Plugins → Add plugin — are activated in
-  Settings → Plugins. Active plugins appear in the rail between Summary and
-  Tools and draw the declarative page their own process returns; see
-  [Install and activate](#install-and-activate) and
+  executable plugin folder added through Settings → Plugins → Add plugin — are
+  activated in Settings → Plugins. Active plugins appear in the rail between
+  Summary and Tools; executable plugins draw the declarative page their process
+  returns and native plugins draw their runtime screen through Station's host
+  controls. See [Install and activate](#install-and-activate) and
   [docs/plugins.md](docs/plugins.md).
 - **Worktrees** for a repository are listed with their branch, path,
   uncommitted count and distance from upstream; a chat can be started inside
@@ -154,8 +163,8 @@ Everything lives under `~/.warp`:
 | `~/.warp/station/settings.json` | this app's versioned settings, including plugin activation (`plugins.enabled`) and the Suite apps switches |
 | `~/.warp/packages.json` | the shared package registry: what Warp Installer has installed (Station writes only a local plugin's `local-plugin` record; activation is never stored here) |
 | `~/.warp/station/plugins/<id>/` | installed plugin package copies |
-| `~/.warp/station/plugin-data/<id>/` | each plugin's private data, created before launch and kept on removal |
-| `~/.warp/pomodoro/` | Pomodoro's own settings, history and snapshot, shared with warp-pomodoro |
+| `~/.warp/station/plugin-data/<id>/` | each plugin's private data, kept on disable/removal; native Pomodoro keeps its settings, history and state here |
+| `~/.warp/station/plugin-cache/<id>/` | private copies of native plugin libraries that Station loads; disposable and cleaned up |
 | `~/.warp/apps.json` | the suite app executable registry, written by Warp Installer |
 | `~/.warp/station/cache/` | the repository and model caches (disposable) |
 | `~/.warp/station/cache/ai_tags.json` | the README AI-tag cache, keyed by README content hash (regenerable) |

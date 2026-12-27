@@ -718,6 +718,17 @@ impl Store {
         net: async_channel::Sender<NetCommand>,
         settings: Arc<SettingsService>,
     ) -> Self {
+        Self::with_plugin_state(net, settings, plugins::PluginState::new())
+    }
+
+    /// The test seam behind [`Self::with_settings`]: the caller supplies the
+    /// plugin environment (registry file, install/data roots and native cache
+    /// root) so a unit test never reads or writes the real `~/.warp` tree.
+    pub(crate) fn with_plugin_state(
+        net: async_channel::Sender<NetCommand>,
+        settings: Arc<SettingsService>,
+        plugins: plugins::PluginState,
+    ) -> Self {
         let app_settings = settings.get();
         let catalog = warp_station_core::opencode::cached_catalog();
         let harnesses = catalog.harnesses_or_default();
@@ -728,7 +739,7 @@ impl Store {
         let mut store = Self {
             net,
             settings,
-            plugins: plugins::PluginState::new(),
+            plugins,
             repos: cached,
             tag_filters: Vec::new(),
             show_archived: app_settings.repos.show_archived.unwrap_or(false),

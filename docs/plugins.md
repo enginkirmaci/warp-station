@@ -1,11 +1,15 @@
 # Station plugins
 
-Warp Station runs local plugins as separate processes and draws the
-declarative page they describe. This guide is for plugin authors and for
-operators installing packages on a machine. The approved contracts are
-[SPEC.md](../SPEC.md) (plugin V1) and
+Warp Station supports two plugin runtimes. Executable plugins run as separate
+processes and send declarative pages over NDJSON; native plugins load a
+platform library (DLL/.so) into Station and return their declarative screen at
+runtime. This guide is for plugin authors and for operators installing packages
+on a machine. The approved contracts are [SPEC.md](../SPEC.md) (plugin V1),
 [SPEC-installer-packages.md](../SPEC-installer-packages.md) (Installer-owned
-installation); this page explains how the two halves fit together today.
+installation) and
+[SPEC-pomodoro-native-plugin.md](../SPEC-pomodoro-native-plugin.md) (native
+runtime and the Pomodoro migration); this page explains how they fit
+together today.
 
 ## Who owns what
 
@@ -19,6 +23,10 @@ installation); this page explains how the two halves fit together today.
   `~/.warp/station/settings.json` and run or stop the plugins you enable. It
   installs nothing on its own except the local package you add with
   **Add plugin**.
+- **Runtime boundary.** Executable plugins start lazily in their own process
+  when their page is first opened. Native plugins are trusted libraries from
+  Installer packages; Station loads them into its own process when activated
+  so work such as Pomodoro's timer can continue while another section is open.
 - There is **no Packages screen** in Station, no plugin marketplace, no GUI
   installer and no automatic update from Station. Packages come from Warp
   Installer sources or from Add plugin.
@@ -104,17 +112,24 @@ install/uninstall.
 | `~/.warp/packages.json` | The one canonical install state (`schema_version: 1`), written through the shared `warpui_kit_platform::packages` API. No activation state is stored here. |
 | `~/.warp/packages.json.lock` | The sidecar lock held during registry writes. |
 | `~/.warp/station/plugins/<id>/` | The installed copy of each plugin package. Its root is the plugin's working directory. |
-| `~/.warp/station/plugin-data/<id>/` | The plugin's private data directory. Station creates it before launching and never removes it on disable or package removal. |
+| `~/.warp/station/plugin-data/<id>/` | The plugin's private data directory. Station creates it and never removes it on disable or package removal; native Pomodoro keeps its settings, history and state here. |
+| `~/.warp/station/plugin-cache/<id>/` | Disposable copies of installed native libraries that Station loads instead of locking package files. Cleaned up when the plugin unloads and on startup. |
 | `~/.warp/apps.json` | The suite app executable registry, written by Warp Installer; Station only reads it. |
-| `~/.warp/pomodoro/` | warp-pomodoro's own data (settings, history and the snapshot Station falls back to). Not managed by Station. |
 
 The registry record for a package carries its canonical id, kind, name,
 version, platform, source, owned absolute `files`, the current-platform
 `executable` when it has one, `install_dir` for a plugin
-(`~/.warp/station/plugins/<id>/`) and its canonical `requires`. It has no
-enabled field. `local_sources` keeps the reinstallable `local-build` and
-`local-plugin` folders even after the installed record is removed, which is
-why `packages on` can bring a local plugin back after `packages off`.
+(`~/.warp/station/plugins/<id>/`) and its canonical `requires`. Native plugins
+are resolved through their manifest's `library` map, so the record's
+`executable` is `null`; `files` still lists the manifest and library the
+Installer owns. It has no enabled field. `local_sources` keeps the
+reinstallable `local-build` and `local-plugin` folders even after the installed
+record is removed, which is why `packages on` can bring a local plugin back
+after `packages off`.
+
+`~/.warp/pomodoro/` is retired: the native Pomodoro plugin ignores it, does not
+migrate it and never deletes it. Existing users can remove it manually when
+they no longer need the old data.
 
 Writes are complete, validated documents replaced atomically under the lock.
 A missing registry is the empty registry; a corrupt, unversioned or
@@ -144,15 +159,23 @@ removal shows up without restarting Station.
     `settings.json`, preserving every unknown key and the legacy Pomodoro
     flag. The choice survives package removal and is re-applied when the
     package returns.
-  - Enabling adds the rail entry; it does **not** start a process. A
-    third-party plugin's process starts when its page is first selected.
-    Disabling stops the managed process, removes the rail entry and parks
-    polling; re-enabling brings the rail entry back without starting a
-    process until the page is selected again.
-    - A removed active package's process is stopped, and its rail entry and
-      page disappear on the next refresh (or immediately on the next beat).
+  - Enabling adds the rail entry. An executable plugin's process starts when
+    its page is first selected. A native plugin is loaded into Station on
+    activation, initialized and ticked while active, so its background work
+    runs even when its page is not selected. Disabling stops the process or
+    shuts down and unloads the native library, removes the rail entry and parks
+    page polling; re-enabling brings the rail entry back. An executable plugin
+    still waits for its page selection before starting.
+    - A removed or replaced active package's process is stopped or native
+      session shut down, and its rail entry and page disappear on the next
+      refresh (or immediately on the next beat).
     - If a required package disappears, a plugin that was active becomes
-      blocked, its process stops and the row shows the missing packages.
+      blocked, its runtime stops and the row shows the missing packages.
+    - A native plugin that cannot be loaded, has an unsupported ABI or fails
+      `init` is blocked with the reason and never reaches the rail. A failure
+      after activation (UI/action/tick) shows an error on the page with
+      **Retry**, which starts a fresh native session; other plugins keep
+      running.
   - The Plugins section has **no Remove action**. Removal is
     `warp-installer packages off <package-id>`.
 - **Settings → Suite apps** holds activation for installed app packages that
@@ -168,7 +191,10 @@ removal shows up without restarting Station.
 
 ### Pomodoro
 
-Pomodoro is the first-party plugin package `plugin:pomodoro`:
+Pomodoro is the first-party **native** plugin package `plugin:pomodoro`, built
+from this repository's `plugins/pomodoro` crate (Installer source
+`app = "warp-station"`, `path = "plugins/pomodoro"`). Its manifest carries the
+platform library and ABI version, with no app dependency:
 
 ```json
 {
@@ -176,36 +202,46 @@ Pomodoro is the first-party plugin package `plugin:pomodoro`:
   "id": "pomodoro",
   "name": "Pomodoro",
   "description": "Focus timer",
-  "version": "1.0.0",
-  "requires": ["app:warp-pomodoro"],
-  "window": true
+  "version": "2.0.0",
+  "library": {
+    "linux": "lib/libpomodoro.so",
+    "windows": "lib/pomodoro.dll"
+  },
+  "abi_version": 1
 }
 ```
 
-It declares no executable: the package is **app-backed**, its runtime is
-Station's built-in Pomodoro adapter, and its required app package
-`app:warp-pomodoro` is installed by the Installer as a dependency:
+`warp-installer packages on plugin:pomodoro` installs only the plugin package;
+there is no `app:warp-pomodoro` package or running application. On activation
+Station loads the library into its own process from
+`~/.warp/station/plugin-cache/pomodoro/`, checks ABI version 1 and keeps one
+session per plugin. The library owns the timer, phase/cycle, settings, history
+and state; Station ticks it about once a second while active (even when the
+Pomodoro page is not selected), renders the returned native screen and applies
+its notification/alert effects. The timer stops when Station closes or the
+plugin is disabled; a clean shutdown saves the current session state.
 
-```sh
-warp-installer packages on plugin:pomodoro     # installs plugin:pomodoro and app:warp-pomodoro
-warp-installer packages off plugin:pomodoro    # leaves app:warp-pomodoro installed unless removed separately
-```
+The page is the generic native screen at the old rail position, using the timer
+icon and `rail-pomodoro` selector. It shows:
 
-If you want both gone, remove the plugin first
-(`packages off plugin:pomodoro`), then remove the app;
-`packages off app:warp-pomodoro` is refused while `plugin:pomodoro` still
-requires it.
+- **Timer:** Running/Paused status, remaining time and phase, cycle/Today/Last
+  7 days, and Start/Pause, Skip and Reset. Skip is disabled while paused.
+- **Settings:** Focus, short-break and long-break minutes, long-break cycle,
+  auto-start breaks/focus, desktop notifications and alert sound.
 
-The switch is in Settings → Plugins. The page itself is Station's rich
-Pomodoro page, not the generic declarative renderer: the countdown, phase,
-cycle dots, daily/weekly focus counts, Start/Pause, Skip, Reset, **Open
-Pomodoro**, the `warp-pomodoro` door and the `~/.warp/pomodoro` data path are
-unchanged. Selecting the rail entry is passive — it reads status and does not
-start `warp-pomodoro`; Start or Open runs the existing launch path. Turning
-the plugin off hides the rail entry, parks polling, falls back to Repositories
-if the page was selected, and does **not** kill a running `warp-pomodoro`. If
-`app:warp-pomodoro` is missing, the plugin is blocked, cannot be enabled and
-owns no runtime.
+The session resumes from `~/.warp/station/plugin-data/pomodoro/` the same local
+day (kept running if it was running), resets to a paused Focus phase when the
+saved session is from an earlier day, and keeps Today/Last 7 days history
+(last 500 completed Focus sessions). A continuously running session that
+crosses midnight is not reset. Custom sound/volume, the separate History
+screen, reduce-motion, ring and **Open Pomodoro** are gone. The old
+`warp-pomodoro` app and `~/.warp/pomodoro` data are retired and ignored.
+
+The activation switch is in Settings → Plugins. Turning it off hides the rail
+entry, unloads the library (saving state) and falls back to Repositories if the
+page was selected; the activation preference and plugin data stay. The page is
+not available when the package is missing or blocked; Settings shows the
+reason.
 
 ### Legacy and removed behavior
 
@@ -223,8 +259,9 @@ Existing settings keep their meaning:
 - The retired V1 `plugins.installed` list is ignored. Nothing reads it for
   installed state (that comes only from `~/.warp/packages.json`); if present
   it is carried through saves as an unknown key.
-- The Suite apps **Enable Pomodoro** row (and the old fixed Pomodoro rail
-  routing) is removed; Pomodoro's activation switch is the row in Plugins.
+- The Suite apps **Enable Pomodoro** row (and the old fixed rich Pomodoro page)
+  is removed; Pomodoro's activation switch is the row in Plugins and its page
+  is rendered from the native screen.
 - `WARP_STATION_PAGE=pomodoro` still selects the Pomodoro section on launch,
   but only while the installed `plugin:pomodoro` package is active; otherwise
   Station falls back to Repositories.
@@ -237,9 +274,12 @@ Existing settings keep their meaning:
 
 ## Plugin package format
 
-A plugin package is a folder whose root contains `plugin.json` and, for a
-standalone plugin, its platform executable and any assets. It is installed as
-a complete self-contained folder under `~/.warp/station/plugins/<id>/`.
+A plugin package is a folder whose root contains `plugin.json`. It is installed
+under `~/.warp/station/plugins/<id>/`. A runnable package has one of two
+runtimes: an **executable** plugin (a separate process) or a **native library**
+plugin (a DLL/.so loaded into Station from a private cache copy). A legacy
+app-backed manifest (a `requires`-only package) is still parsed, but Station
+has no built-in adapters and blocks its activation.
 
 Standalone (executable) plugin:
 
@@ -258,17 +298,20 @@ Standalone (executable) plugin:
 }
 ```
 
-App-backed plugin (manifest-only; the runtime comes from Station):
+Native library plugin (built from a Cargo cdylib package):
 
 ```json
 {
   "schema_version": 1,
-  "id": "pomodoro",
-  "name": "Pomodoro",
-  "description": "Focus timer",
+  "id": "focus-timer",
+  "name": "Focus Timer",
+  "description": "A small focus timer",
   "version": "1.0.0",
-  "requires": ["app:warp-pomodoro"],
-  "window": true
+  "library": {
+    "linux": "lib/libfocus_timer.so",
+    "windows": "lib/focus_timer.dll"
+  },
+  "abi_version": 1
 }
 ```
 
@@ -281,9 +324,11 @@ App-backed plugin (manifest-only; the runtime comes from Station):
 | `name` | yes | Trimmed, non-empty display name for the rail and page title. |
 | `description` | no | Defaults to empty; trimmed; shown under the page title. |
 | `version` | yes | Trimmed, non-empty version text. It is displayed and recorded; Station does not use it for update decisions. |
-| `executable` | no | Object keyed `linux` and `windows` with package-relative file paths. Required to have the current platform's key when the field is present. Omit it for an app-backed plugin. |
-| `requires` | no | Array of canonical package ids (`app:<slug>` or `plugin:<slug>`). No duplicates and no self-reference (`plugin:<own-id>`). Required to be non-empty when `executable` is omitted. |
-| `window` | no | Defaults to `false`. `true` adds **Open window** to the page header and lets Station send `open_window`. |
+| `executable` | no | Object keyed `linux` and `windows` with package-relative file paths. Required to have the current platform's key when the field is present. Mutually exclusive with `library`. |
+| `library` | no | Native plugin object keyed `linux` and `windows` with package-relative library paths. Required to have the current platform's key when present; requires `abi_version`. Mutually exclusive with `executable`. |
+| `abi_version` | with `library` | The native ABI version; only `1` is accepted. Required when `library` is present and rejected without it. |
+| `requires` | no | Array of canonical package ids (`app:<slug>` or `plugin:<slug>`). No duplicates and no self-reference (`plugin:<own-id>`). Required to be non-empty only when both `executable` and `library` are omitted (legacy app-backed form). |
+| `window` | no | Defaults to `false`. `true` adds **Open window** to the page header and lets Station send `open_window`. Not allowed for a native library plugin. |
 
 Unknown top-level manifest fields are ignored for forward compatibility. The
 manifest never describes UI; the plugin sends its UI at runtime.
@@ -294,8 +339,17 @@ not supported). Each declared path must be relative, must not start with `/`,
 `\` or a drive letter, must not contain a `..` segment, and must stay inside
 the package. The current platform's file must exist inside the package after
 symlinks are resolved, be a regular file and, on Unix, carry an execute bit.
-Omitted `executable` with a non-empty `requires` makes the package
-**app-backed**.
+If both `executable` and `library` are omitted and `requires` is non-empty the
+package is the legacy **app-backed** form.
+
+**`library` rules.** A native plugin has `library` + `abi_version: 1`. The
+current platform's key must exist; every path must be relative, must not start
+with `/`, `\` or a drive letter, must not contain a `..` segment, and must stay
+inside the package. The installed file must be a regular file; it does not need
+an execute bit. `window: true` is rejected. Native packages come only from
+Installer (suite/channel) sources; Station's local Add plugin flow rejects
+them. The library is copied into Station's private plugin cache before loading,
+so the installed package file is never locked by the loader.
 
 **`requires` rules.** Use canonical `app:<slug>` / `plugin:<slug>` ids.
 Requirements are package ids, not folder paths. A plugin cannot require
@@ -307,19 +361,25 @@ missing one blocks activation and names the package. Removing a required
 package is refused by the Installer while an installed package still
 requires it.
 
-An **app-backed** plugin's runtime code is Station's built-in adapter for its
-id. Station has one such adapter today: `pomodoro`. Any other app-backed
-plugin is shown but cannot be enabled — Station reports that the app-backed
-plugin has no built-in adapter and starts nothing. A local plugin added
-through Add plugin cannot use the reserved `pomodoro` id. A standalone plugin
-may also declare `requires`; it activates only when both its executable is
-valid and all required packages are installed.
+Station registers no built-in app-backed adapter; a legacy app-backed package
+stays visible in Settings but cannot be enabled and starts nothing. A local
+plugin added through Add plugin cannot use the reserved `pomodoro` id or a
+`library` manifest. An executable plugin may still declare `requires`; it
+activates only when both its executable is valid and all required packages are
+installed.
 
 ### Package files and archives
 
-- When the Installer builds or installs from a **git checkout**, the package is
-  its tracked files only: ignored/untracked files and any `.git` entry are
-  excluded, and `plugin.json` plus a declared executable must be tracked.
+- Executable packages from a **git checkout** carry their tracked files only:
+  ignored/untracked files and any `.git` entry are excluded, and `plugin.json`
+  plus a declared executable must be tracked.
+- A native package's source is a Cargo package with exactly one `cdylib`
+  target. Installer builds it for the host platform (release, locked, shared
+  suite target/toolchain) and packages only `plugin.json` plus the built
+  library at the manifest's current-platform path; source files, `Cargo.toml`,
+  `Cargo.lock` and `target/` never enter the payload. The source manifest's
+  library file need not exist before the build; it is checked after packaging
+  and on install.
 - A package folder **outside git** contributes its regular files, still
   skipping any `.git` entry.
 - Symlinks and other special entries are refused. Packages carry regular
@@ -332,10 +392,12 @@ valid and all required packages are installed.
   [warp-installer README](https://github.com/enginkirmaci/warp-suite/blob/main/tools/warp-installer/README.md#plugin-packages)
   and
   [delivery.md](https://github.com/enginkirmaci/warp-suite/blob/main/docs/agents/delivery.md#plugin-packages).
-- The Installer's package entry `[plugins.<name>].requires` in `suite.toml`
-  must match the manifest's `requires` (order aside). Local Add plugin does
-  not publish anything to a channel; a publisher workflow for a local folder
-  is out of scope for this release.
+- A plugin entry in `suite.toml` names one source: `path` (a package folder),
+  `app` + `path` (a package folder inside an `[apps.<name>]` checkout, used by
+  Pomodoro), or `repo` + `tag` (a pinned plugin checkout under `plugins/`).
+  Its `requires` must match the manifest's `requires` (order aside). Local Add
+  plugin does not publish anything to a channel; a publisher workflow for a
+  local folder is out of scope for this release.
 
 ## Local plugin folders (Add plugin)
 
@@ -343,7 +405,8 @@ Settings → Plugins → **Add plugin** takes a folder path (typed or chosen wit
 **Browse…**) whose root holds `plugin.json`, then:
 
 1. Canonicalizes the folder and validates `plugin.json` with the same rules as
-   above. The `pomodoro` id is refused.
+   above. The `pomodoro` id and any native `library` manifest are refused; a
+   local plugin must be an executable (process) plugin.
 2. Refuses the add if `plugin:<id>` is already installed, already has a known
    `local-plugin` source in `~/.warp/packages.json`, or if
    `~/.warp/station/plugins/<id>/` already exists. The inline error names the
@@ -369,9 +432,11 @@ Settings → Plugins → **Add plugin** takes a folder path (typed or chosen wit
 
 `Add plugin` is an explicit user action, so a successful add is enabled
 immediately — unlike `warp-installer packages on`, which installs and leaves
-activation alone. Nothing starts until the rail entry is selected. A local
-plugin that requires a missing package, or an app-backed local plugin with no
-adapter, cannot be activated and therefore rolls back with the reason.
+activation alone. Its process starts only when the rail entry is first
+selected. A local plugin that requires a missing package, or a legacy
+app-backed local plugin with no adapter, cannot be activated and therefore
+rolls back with the reason. Native library plugins are not supported here;
+they are installed by Warp Installer.
 
 To update a local plugin's files, edit its recorded source folder, then:
 
@@ -389,7 +454,7 @@ registered local-plugin source" / missing-folder error. While that
 clearing its `local_sources` entry in `~/.warp/packages.json` (no command
 does this yet), then adding the new folder again.
 
-## Runtime protocol
+## Runtime protocols
 
 ### Process lifecycle
 
@@ -455,7 +520,7 @@ unexpectedly exited process tears the process down and reports the error.
 | `invoke` | `{"action": "<id>"}` | `{"blocks": [...]}` — the view after the action. |
 | `open_window` | `{}` | `{}` — show or raise the plugin's own window. Sent only when the manifest has `"window": true`. |
 
-### Declarative view
+### Declarative view (executable plugins)
 
 A view is `{"blocks": [...]}`. Station owns every widget, color token,
 accessibility label and layout; the plugin supplies data only. The allowed
@@ -544,14 +609,126 @@ The manifest declares `linux` and `windows` entries, so a real package that
 should install on both platforms needs both files; this example's `windows`
 entry is a placeholder.
 
+## Native plugin runtime
+
+Native plugins are trusted libraries from Installer packages (the Pomodoro
+package is built from this repository's `plugins/pomodoro` crate). Station
+loads one instance per plugin id into its own process when the plugin is
+activated, from a private cache copy under
+`~/.warp/station/plugin-cache/<id>/`; the installed package file stays
+replaceable and removable while loaded. Activation checks the manifest
+`abi_version` and the library's exported ABI version, calls `init`, and keeps
+the native worker going. Native plugins are ticked about once a second while
+active, even when their page is not selected and the window is unfocused;
+closing Station, disabling the plugin, or replacing/removing the package shuts
+the session down and unloads the library. User data under
+`~/.warp/station/plugin-data/<id>/` is kept.
+
+### C ABI v1
+
+```c
+typedef struct WarpPluginBuffer {
+    uint8_t *ptr;
+    size_t len;
+} WarpPluginBuffer;
+
+uint32_t warp_plugin_abi_version(void);
+WarpPluginBuffer warp_plugin_call(const uint8_t *request, size_t request_len);
+void warp_plugin_free(WarpPluginBuffer response);
+```
+
+- `warp_plugin_abi_version()` returns `1`. A missing symbol or a different
+  version blocks activation.
+- `warp_plugin_call` takes a UTF-8 JSON request and returns a JSON response in
+  a plugin-allocated buffer; Station reads it, validates it and calls
+  `warp_plugin_free` on the same library. Responses larger than 8 MiB are
+  rejected. A plugin must catch its own panics and return an error envelope;
+  panics must not cross the C boundary.
+- A plugin is one loaded instance: `init` once, then `ui`/`invoke`/`tick`, then
+  `shutdown`. Calls are serialized on one Station worker thread; the UI thread
+  never calls into the library.
+
+**Request envelope:**
+
+```json
+{"method": "init", "params": {"plugin_id": "pomodoro", "package_dir": "...", "data_dir": "..."}}
+{"method": "ui", "params": {}}
+{"method": "invoke", "params": {"action": "primary", "value": null, "now_ms": 1790000000000}}
+{"method": "tick", "params": {"now_ms": 1790000000000}}
+{"method": "shutdown", "params": {}}
+```
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `init` | `plugin_id`, `package_dir`, `data_dir` strings | `null` — load persisted state; `data_dir` is created by Station. |
+| `ui` | none | `{"blocks": [...]}` — current screen, no side effects. |
+| `invoke` | `action`, optional `value` (number for a field, boolean for a switch, absent/null for a button), `now_ms` | `{"blocks": [...]}` — screen after the interaction. |
+| `tick` | `now_ms` | `{"blocks": [...]}` — screen after advancing timers to host time. |
+| `shutdown` | none | `null` — save state and release resources. |
+
+**Response envelope:**
+
+```json
+{"ok": true, "result": {"blocks": []}, "effects": []}
+{"ok": false, "error": "human-readable message"}
+```
+
+`effects` is optional and defaults to empty. A non-screen result for
+`ui`/`invoke`/`tick`, an empty or duplicate interaction id, an unknown block or
+field, an out-of-range field value, a nested `section` or an unknown effect
+rejects the **whole** response; nothing partial is applied. Invalid JSON,
+wrong types, a failed response or a stopped worker puts the page into its
+error state with **Retry** (which creates a fresh native session). A plugin
+that cannot be loaded or initialized is blocked in Settings instead and does
+not reach the rail.
+
+### Native screen blocks
+
+The screen is `{"blocks": [...]}`. It uses the four executable-plugin blocks
+above (`markdown`, `list`, `status`, `actions`) with the same item types, plus
+these host controls:
+
+| Block | Fields | Station draws |
+| --- | --- | --- |
+| `display` | `value` (required string), `label?` | A large monospace reading with an optional caption. |
+| `metrics` | `items`: `{label, value}` strings | A compact row of label/value readouts. |
+| `fields` | `items`: `{id, label, value, min, max, suffix?}`; numeric values | Labelled numeric inputs (Station's `InputState` pattern); a committed change sends `invoke` with the field id and number. |
+| `switches` | `items`: `{id, label, value}`; boolean values | Kit switch rows; a toggle sends `invoke` with the switch id and boolean. |
+| `section` | `title` (required string), `description?`, `blocks` | A host card/section grouping; one level only. |
+
+All interaction ids (`actions`, `fields`, `switches`) share one namespace and
+must be non-empty and unique across the screen. While an `invoke` is in
+flight the interactive controls are disabled; a background tick does not
+overwrite the field the user is currently editing. Values return to
+interactive state after the response or error. `display`/`metrics` are
+presentation only; `fields` values are checked against `min..=max`.
+
+### Effects
+
+`effects` is an ordered list; Station applies it only after the whole response
+validates:
+
+- `{"type": "notify", "summary": "...", "body": "...", "severity": "info"}` —
+  publish a desktop notification through the kit. `severity` is `info`
+  (default), `success` or `error`. Station's general notification focus gate
+  does not suppress it.
+- `{"type": "alert"}` — play the bundled alert chime at the fixed default
+  level through the kit.
+
+The plugin decides when to request effects (Pomodoro gates them on its own
+desktop-notification and alert-sound settings); Station does not invent timer
+events. Effects requested while the page is hidden still execute.
+
 ## Logging and debugging
 
 - Station writes daily-rolling logs under `~/.warp/logs/` (files prefixed
   `warp-station-`). The same tracing output goes to stderr when launched from
   a terminal; set `RUST_LOG=debug` for more detail (the default filter is
   `info`).
-- Plugin `stderr` is drained into the Station log as
-  `plugin <id> stderr: ...`. Keep `stdout` for protocol frames only.
+- Executable plugin `stderr` is drained into the Station log as
+  `plugin <id> stderr: ...`; keep `stdout` for protocol frames only. Native
+  plugin load, ABI, `init`/screen/effect validation and runtime failures are
+  reported in the Station log and in the plugin's Settings/page error state.
 - Inspect installed state with `warp-installer packages list` (read-only) or
   by reading `~/.warp/packages.json`; activation choices are in
   `~/.warp/station/settings.json` under `plugins.enabled`. A corrupt registry
@@ -562,9 +739,13 @@ entry is a placeholder.
   - `requires missing package(s): <ids>` — install the named package(s) with
     `warp-installer packages on <id>`; enabling stays refused until they are
     installed.
-  - `app-backed plugin '<id>' has no built-in adapter` — ship an executable
-    for the current platform (only the first-party `pomodoro` id has an
-    adapter).
+  - `app-backed plugin '<id>' has no built-in adapter` — legacy app-backed
+    packages are not runnable; ship an executable or a native library package
+    and install it through Warp Installer.
+  - A native package blocked by a missing/unsafe library, unsupported
+    `abi_version`, failed load or failed `init` shows its specific reason on
+    the Plugins row and never reaches the rail. A native screen or runtime
+    failure after activation shows on the page with **Retry**.
   - `plugin '<id>' is already installed; remove it first with
     warp-installer packages off plugin:<id>` — Add plugin's duplicate check.
   - `plugin '<id>' is already a known local plugin ...` — `packages off` then
@@ -572,19 +753,21 @@ entry is a placeholder.
   - `plugin executable ... is missing` / `is not executable` — the installed
     copy no longer matches the manifest or lost its execute bit; reinstall
     the package.
-- To observe a running plugin's environment and requests, set the test
+- To observe an executable plugin's environment and requests, set the test
   fixture's mode file or write your own plugin logging to `stderr`; the
-  fixture records every request and start in
+  process fixture records every request and start in
   `WARP_STATION_PLUGIN_DATA_DIR/starts.jsonl` and `requests.jsonl`.
 
 ## Tests and fixtures
 
 The headless service crate (`crates/warp-station-core`) owns the manifest,
-package-view, view-validation and process-session tests; the app probes cover
+package-view, view/effect-validation and native/process-session tests; the
+Pomodoro crate owns timer/state/history/settings tests; the app probes cover
 Settings, the rail, pages and lifecycle:
 
 ```sh
 cargo test --manifest-path crates/warp-station-core/Cargo.toml
+cargo test --locked --manifest-path plugins/pomodoro/Cargo.toml
 cargo test --locked --test plugin_probe
 cargo test --locked --test pomodoro_probe --test settings_probe
 cargo test --locked
@@ -598,10 +781,15 @@ python3 scripts/version.py check
 
 Every probe uses a scratch `HOME`/`USERPROFILE` and a scratch package registry
 (and a scratch settings file); none touches the developer's `~/.warp`, the
-network or a real `warp-pomodoro`. The plugin process is the test-only
-fixture `crates/warp-station-core/tests/support/plugin_fixture.rs`, compiled
-once with the local `rustc`; no fixture binary ships in the repo. It speaks
-the protocol above and writes starts and requests into its data folder.
+network or a real retired app. The executable plugin fixture is
+`crates/warp-station-core/tests/support/plugin_fixture.rs`, compiled once with
+the local `rustc`; no fixture binary ships in the repo. It speaks the process
+protocol above and writes starts and requests into its data folder. The native
+fixture is the dependency-free cdylib source at
+`tests/fixtures/native_plugin/`; probes that need a real native library build
+it for the host platform (its README lists the plugin-id-selected behaviors
+such as `-error`, `-bad-json`, `-unknown-effect`, `-tick-effects` and
+`-oversize`; `-invoke-error` exercises Retry recovery).
 
 Useful fixture controls:
 
@@ -614,10 +802,14 @@ Useful fixture controls:
   `oversized` trigger the corresponding protocol failure; `slow` delays the
   answer so probes can observe busy controls. Any other action id is echoed
   in the next view.
-- The app-level probe helpers live in `tests/plugin_probe.rs`,
-  `tests/settings_probe.rs` and `tests/pomodoro_probe.rs`; they build
-  package records directly through `warpui_kit_platform::packages` rather than
-  calling a real Installer.
+- Native probes also exercise package updates/removals, activation, session
+  cleanup, timer ticks/effects and the real `plugins/pomodoro` artifact
+  (built into a private test target directory and loaded from a scratch
+  package). The
+  app-level probe helpers live in `tests/plugin_probe.rs`,
+  `tests/settings_probe.rs` and `tests/pomodoro_probe.rs`; they build package
+  records directly through `warpui_kit_platform::packages` rather than calling
+  a real Installer for the Station-side scenarios.
 
 The end-to-end cross-repo contract (fixture channel → `warp-installer
 packages on/off` → Station reads the registry and activation) is covered by

@@ -53,9 +53,9 @@ fn main() {
     // Portable first launch: fill missing registry entries once, before any
     // render-path readiness gate reads the registry or a launch needs it.
     let needed: &[&str] = if cfg!(windows) {
-        &["warp-agent", "warp-notes", "warp-pomodoro", "warp-snapit"]
+        &["warp-agent", "warp-notes", "warp-snapit"]
     } else {
-        &["warp-agent", "warp-notes", "warp-pomodoro"]
+        &["warp-agent", "warp-notes"]
     };
     if needed
         .iter()

@@ -1,6 +1,6 @@
 [package]
 name = "warp-station-core"
-version = "0.1.210"
+version = "0.1.211"
 edition = "2024"
 description = "Headless Warp Station services — no gpui dependencies"
 license = "GPL-3.0"
@@ -10,8 +10,8 @@ publish = false
 [dependencies]
 # io/logging halves only — default-features keeps gpui out of this crate's
 # "testable without a display" graph
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.228", package = "warpui-kit-platform", default-features = false }
-warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.228", package = "warpui-kit-worktree" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.229", package = "warpui-kit-platform", default-features = false }
+warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.229", package = "warpui-kit-worktree" }
 
 # third-party
 anyhow = "1"
@@ -19,6 +19,7 @@ async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 futures-util = "0.3"
 git2 = { version = "0.21", default-features = false }
+libloading = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

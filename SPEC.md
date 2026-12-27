@@ -5,6 +5,13 @@ Tarih: 2026-12-26
 Capability map: [spec/capability-map.md](spec/capability-map.md)
 Modüller: `plugin-runtime`, `plugin-ui`, `plugin-settings`, `pomodoro-plugin`
 
+> **Superseded in part:** Pomodoro'nun ayrı uygulama/app-backed adapter yerine
+> Station sürecine yüklenen native plugin'e taşınması ve native plugin runtime +
+> deklaratif ekran sözleşmesi [SPEC-pomodoro-native-plugin.md](SPEC-pomodoro-native-plugin.md)
+> delta'sı ile yürürlüğe girer. Bu spec'in Pomodoro ve plugin runtime'a ilişkin
+> ilgili maddeleri o delta ile değiştirilmiştir; süreç plugin'i sözleşmesi ve
+> diğer yüzeyler bu spec'teki gibi kalır.
+
 ## Objective
 
 Warp Station bugün Repos, Summary, Pomodoro, Tools, About ve Settings bölümlerini

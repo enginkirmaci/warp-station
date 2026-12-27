@@ -2413,8 +2413,8 @@ impl SettingsPage {
                 // packages: a row exists only while its app package is
                 // installed, and its saved preference survives an uninstall so
                 // the reinstall restores it. Pomodoro is no longer a Suite app
-                // row: its first-party plugin package in Plugins owns the app
-                // dependency and the activation switch.
+                // row: its first-party native plugin package in Plugins owns
+                // the activation switch.
                 let (notes_installed, snapit_installed) = {
                     let store = self.store.read(cx);
                     (
@@ -3471,7 +3471,7 @@ mod tests {
     /// Store's blocked reason in the visible metadata line.
     #[test]
     fn a_plugin_row_shows_version_requires_and_the_blocked_reason() {
-        use warp_station_core::plugin::{PluginActivation, PluginPackage};
+        use warp_station_core::plugin::{PluginActivation, PluginPackage, PluginRuntimeKind};
 
         let package = PluginPackage {
             package_id: PackageId::plugin("focus-timer").expect("plugin id"),
@@ -3486,6 +3486,8 @@ mod tests {
             package_dir: std::path::PathBuf::from("/tmp/plugins/focus-timer"),
             data_dir: std::path::PathBuf::from("/tmp/plugin-data/focus-timer"),
             executable: None,
+            runtime: PluginRuntimeKind::Executable,
+            library: None,
             app_backed: false,
             window: false,
             error: None,

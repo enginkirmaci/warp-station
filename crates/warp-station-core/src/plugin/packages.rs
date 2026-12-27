@@ -14,7 +14,8 @@
 //! what its requirements are.
 
 use crate::paths::AppPaths;
-use crate::plugin::manifest::PluginManifest;
+use crate::plugin::manifest::{PluginManifest, PluginRuntimeKind};
+use crate::plugin::native::NativeLaunch;
 use crate::plugin::{PluginError, PluginLaunch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -230,6 +231,13 @@ pub struct PluginPackage {
     pub data_dir: PathBuf,
     /// The resolved current-platform executable, for a runnable plugin.
     pub executable: Option<PathBuf>,
+    /// Which runtime source the package declares. A package whose manifest
+    /// could not be parsed keeps the `Executable` default and carries the
+    /// reason in `error`; a valid manifest with a missing runtime file keeps
+    /// its declared kind.
+    pub runtime: PluginRuntimeKind,
+    /// The resolved current-platform native library, for a native plugin.
+    pub library: Option<PathBuf>,
     /// Whether the manifest omits `executable` and relies on a built-in
     /// Station adapter.
     pub app_backed: bool,
@@ -255,6 +263,8 @@ impl PluginPackage {
             package_dir: expected_dir.clone(),
             data_dir: roots.data_dir(&plugin_id),
             executable: None,
+            runtime: PluginRuntimeKind::Executable,
+            library: None,
             app_backed: false,
             window: false,
             error: None,
@@ -280,6 +290,18 @@ impl PluginPackage {
             Ok(manifest) => manifest,
             Err(err) => {
                 package.error = Some(format!("plugin '{plugin_id}': {err}"));
+                // A valid manifest whose runtime file is missing still tells the
+                // view which runtime it expects and what it requires.
+                if let Ok(manifest) = PluginManifest::read_manifest(recorded_dir) {
+                    package.runtime = manifest.runtime_kind();
+                    package.app_backed = package.runtime == PluginRuntimeKind::AppBacked;
+                    package.requires =
+                        sorted_requirements(manifest.requires.iter().chain(record.requires.iter()));
+                    package.name = manifest.name;
+                    package.description = manifest.description;
+                    package.version = manifest.version;
+                    package.window = manifest.window;
+                }
                 return package;
             }
         };
@@ -287,7 +309,8 @@ impl PluginPackage {
         package.description = manifest.description.clone();
         package.version = manifest.version.clone();
         package.window = manifest.window;
-        package.app_backed = manifest.executable.is_empty();
+        package.runtime = manifest.runtime_kind();
+        package.app_backed = package.runtime == PluginRuntimeKind::AppBacked;
         package.requires =
             sorted_requirements(manifest.requires.iter().chain(record.requires.iter()));
         if manifest.id != plugin_id {
@@ -297,54 +320,67 @@ impl PluginPackage {
             ));
             return package;
         }
-        if manifest.executable.is_empty() {
-            // App-backed: no executable path from the record is used.
-            return package;
-        }
-
-        let manifest_executable = match manifest.executable_path(recorded_dir) {
-            Ok(path) => path,
-            Err(err) => {
-                package.error = Some(format!("plugin '{plugin_id}': {err}"));
-                return package;
+        match package.runtime {
+            PluginRuntimeKind::AppBacked => {
+                // App-backed: no executable or library path from the record is used.
             }
-        };
-        let Some(record_executable) = record.executable.as_ref() else {
-            package.error = Some(format!(
-                "plugin '{plugin_id}' package record has no executable"
-            ));
-            return package;
-        };
-        let resolved_record = if record_executable.is_absolute() {
-            record_executable.clone()
-        } else {
-            recorded_dir.join(record_executable)
-        };
-        let resolved_record = match std::fs::canonicalize(&resolved_record) {
-            Ok(path) => path,
-            Err(err) => {
-                package.error = Some(format!(
-                    "plugin '{plugin_id}' package executable {} is missing: {err}",
-                    resolved_record.display()
-                ));
-                return package;
+            PluginRuntimeKind::NativeLibrary => match manifest.library_path(recorded_dir) {
+                Ok(path) => package.library = Some(path),
+                Err(err) => {
+                    package.error = Some(format!("plugin '{plugin_id}': {err}"));
+                }
+            },
+            PluginRuntimeKind::Executable => {
+                let manifest_executable = match manifest.executable_path(recorded_dir) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        package.error = Some(format!("plugin '{plugin_id}': {err}"));
+                        return package;
+                    }
+                };
+                let Some(record_executable) = record.executable.as_ref() else {
+                    package.error = Some(format!(
+                        "plugin '{plugin_id}' package record has no executable"
+                    ));
+                    return package;
+                };
+                let resolved_record = if record_executable.is_absolute() {
+                    record_executable.clone()
+                } else {
+                    recorded_dir.join(record_executable)
+                };
+                let resolved_record = match std::fs::canonicalize(&resolved_record) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        package.error = Some(format!(
+                            "plugin '{plugin_id}' package executable {} is missing: {err}",
+                            resolved_record.display()
+                        ));
+                        return package;
+                    }
+                };
+                if resolved_record != manifest_executable {
+                    package.error = Some(format!(
+                        "plugin '{plugin_id}' package executable {} does not match plugin.json executable {}",
+                        record_executable.display(),
+                        manifest_executable.display()
+                    ));
+                    return package;
+                }
+                package.executable = Some(manifest_executable);
             }
-        };
-        if resolved_record != manifest_executable {
-            package.error = Some(format!(
-                "plugin '{plugin_id}' package executable {} does not match plugin.json executable {}",
-                record_executable.display(),
-                manifest_executable.display()
-            ));
-            return package;
         }
-        package.executable = Some(manifest_executable);
         package
     }
 
     /// Whether the record and manifest agree and the manifest loaded.
     pub fn is_healthy(&self) -> bool {
         self.error.is_none()
+    }
+
+    /// Which runtime source this installed package declares.
+    pub fn runtime_kind(&self) -> PluginRuntimeKind {
+        self.runtime
     }
 
     /// Why this package cannot run, before Station's adapter check: a broken
@@ -371,6 +407,12 @@ impl PluginPackage {
         if let Some(error) = &self.error {
             return Err(PluginError::new(error.clone()));
         }
+        if self.runtime == PluginRuntimeKind::NativeLibrary {
+            return Err(PluginError::new(format!(
+                "plugin '{}' is a native library plugin and has no executable",
+                self.plugin_id
+            )));
+        }
         if self.app_backed {
             return Err(PluginError::new(format!(
                 "plugin '{}' is app-backed and has no executable",
@@ -385,6 +427,37 @@ impl PluginPackage {
             executable,
             self.package_dir.clone(),
             self.data_dir.clone(),
+        ))
+    }
+
+    /// The launch description for a runnable native plugin. The session stages
+    /// a private copy of the installed library under `cache_root/<id>/` before
+    /// loading it.
+    pub fn native_launch(
+        &self,
+        cache_root: impl Into<PathBuf>,
+    ) -> Result<NativeLaunch, PluginError> {
+        if let Some(error) = &self.error {
+            return Err(PluginError::new(error.clone()));
+        }
+        if self.runtime != PluginRuntimeKind::NativeLibrary {
+            return Err(PluginError::new(format!(
+                "plugin '{}' is not a native library plugin",
+                self.plugin_id
+            )));
+        }
+        let library = self.library.clone().ok_or_else(|| {
+            PluginError::new(format!(
+                "plugin '{}' has no resolved native library",
+                self.plugin_id
+            ))
+        })?;
+        Ok(NativeLaunch::new(
+            self.plugin_id.clone(),
+            library,
+            self.package_dir.clone(),
+            self.data_dir.clone(),
+            cache_root,
         ))
     }
 }
@@ -450,6 +523,8 @@ fn dependency_order(mut packages: Vec<PluginPackage>) -> Vec<PluginPackage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::PLUGIN_MANIFEST_FILE;
+    use serde_json::json;
     use std::fs;
 
     fn plugin(id: &str, requires: &[&str]) -> PluginPackage {
@@ -466,6 +541,8 @@ mod tests {
             package_dir: PathBuf::from("/tmp").join("plugins").join(id),
             data_dir: PathBuf::from("/tmp").join("plugin-data").join(id),
             executable: None,
+            runtime: PluginRuntimeKind::Executable,
+            library: None,
             app_backed: false,
             window: false,
             error: None,
@@ -548,6 +625,180 @@ mod tests {
             view.error
                 .as_deref()
                 .is_some_and(|error| error.contains("install folder"))
+        );
+    }
+
+    fn native_library_relative() -> &'static str {
+        if cfg!(target_os = "windows") {
+            "lib/pomodoro.dll"
+        } else {
+            "lib/libpomodoro.so"
+        }
+    }
+
+    fn write_native_package(package_dir: &Path, abi_version: u32, with_library: bool) {
+        fs::create_dir_all(package_dir).expect("create package dir");
+        let manifest = json!({
+            "schema_version": 1,
+            "id": "pomodoro",
+            "name": "Pomodoro",
+            "description": "Focus timer",
+            "version": "2.0.0",
+            "library": {
+                "linux": "lib/libpomodoro.so",
+                "windows": "lib/pomodoro.dll"
+            },
+            "abi_version": abi_version
+        });
+        fs::write(
+            package_dir.join(PLUGIN_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).expect("manifest JSON"),
+        )
+        .expect("write manifest");
+        if with_library {
+            let library = package_dir.join(native_library_relative());
+            fs::create_dir_all(library.parent().expect("library parent"))
+                .expect("create library dir");
+            fs::write(library, b"native library bytes").expect("write library");
+        }
+    }
+
+    fn native_record(package_dir: &Path) -> PackageRecord {
+        let mut record = PackageRecord::new(
+            PackageId::plugin("pomodoro").expect("plugin id"),
+            "Pomodoro",
+            "2.0.0",
+            "linux-x64",
+            warpui_kit_platform::packages::PackageSource::Channel {
+                channel: "stable".into(),
+            },
+        );
+        record.install_dir = Some(package_dir.to_path_buf());
+        record
+    }
+
+    #[test]
+    fn a_native_package_view_exposes_the_runtime_kind_and_resolved_library() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roots = PluginRoots {
+            install_root: dir.path().join("plugins"),
+            data_root: dir.path().join("plugin-data"),
+        };
+        let package_dir = roots.package_dir("pomodoro");
+        write_native_package(&package_dir, 1, true);
+        let record = native_record(&package_dir);
+
+        let view = PluginPackage::from_record(&record, &roots);
+
+        assert!(view.is_healthy(), "{:?}", view.error);
+        assert_eq!(view.runtime, PluginRuntimeKind::NativeLibrary);
+        assert_eq!(view.runtime_kind(), PluginRuntimeKind::NativeLibrary);
+        assert!(!view.app_backed);
+        assert!(view.executable.is_none());
+        assert!(
+            view.requires.is_empty(),
+            "a native package needs no app package"
+        );
+        assert!(!view.window);
+        let resolved = view.library.as_ref().expect("resolved library");
+        assert!(resolved.is_absolute());
+        assert!(
+            resolved.starts_with(package_dir.canonicalize().expect("canonical package dir")),
+            "{resolved:?}"
+        );
+        assert!(resolved.ends_with(Path::new(native_library_relative())));
+
+        let snapshot = PackageSnapshot::at(dir.path().join("packages.json"));
+        assert!(view.activation_blocker(&snapshot).is_none());
+
+        let err = view
+            .launch()
+            .expect_err("native plugin is not a process plugin");
+        assert!(err.message().contains("native library"), "{err}");
+        assert!(err.message().contains("no executable"), "{err}");
+
+        let cache_root = dir.path().join("plugin-cache");
+        let launch = view.native_launch(&cache_root).expect("native launch");
+        assert_eq!(launch.plugin_id, "pomodoro");
+        assert_eq!(launch.library, *resolved);
+        assert_eq!(launch.package_dir, package_dir);
+        assert_eq!(launch.data_dir, roots.data_dir("pomodoro"));
+        assert_eq!(launch.cache_root, cache_root);
+    }
+
+    #[test]
+    fn a_native_package_blocks_with_the_manifest_library_reason_when_it_is_missing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roots = PluginRoots {
+            install_root: dir.path().join("plugins"),
+            data_root: dir.path().join("plugin-data"),
+        };
+        let package_dir = roots.package_dir("pomodoro");
+        write_native_package(&package_dir, 1, false);
+        let record = native_record(&package_dir);
+
+        let view = PluginPackage::from_record(&record, &roots);
+
+        assert!(!view.is_healthy());
+        assert_eq!(view.runtime, PluginRuntimeKind::NativeLibrary);
+        assert!(view.library.is_none());
+        let error = view.error.as_deref().expect("missing library error");
+        assert!(error.contains("library"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        let snapshot = PackageSnapshot::at(dir.path().join("packages.json"));
+        let blocker = view.activation_blocker(&snapshot).expect("blocked reason");
+        assert!(blocker.contains("library"), "{blocker}");
+        let err = view
+            .native_launch(dir.path().join("plugin-cache"))
+            .expect_err("broken package has no launch");
+        assert!(err.message().contains("library"), "{err}");
+    }
+
+    #[test]
+    fn a_native_package_blocks_with_the_manifest_abi_reason_when_the_abi_is_unsupported() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roots = PluginRoots {
+            install_root: dir.path().join("plugins"),
+            data_root: dir.path().join("plugin-data"),
+        };
+        let package_dir = roots.package_dir("pomodoro");
+        write_native_package(&package_dir, 2, true);
+        let record = native_record(&package_dir);
+
+        let view = PluginPackage::from_record(&record, &roots);
+
+        assert!(!view.is_healthy());
+        let error = view.error.as_deref().expect("invalid manifest error");
+        assert!(error.contains("abi_version"), "{error}");
+        let snapshot = PackageSnapshot::at(dir.path().join("packages.json"));
+        let blocker = view.activation_blocker(&snapshot).expect("blocked reason");
+        assert!(blocker.contains("abi_version"), "{blocker}");
+        assert!(view.native_launch(dir.path().join("plugin-cache")).is_err());
+    }
+
+    #[test]
+    fn native_launch_rejects_a_package_that_is_not_native() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let plugin = plugin("focus-timer", &[]);
+        let err = plugin
+            .native_launch(dir.path().join("plugin-cache"))
+            .expect_err("executable-style package");
+        assert!(
+            err.message().contains("not a native library plugin"),
+            "{err}"
+        );
+
+        let app_backed = PluginPackage {
+            runtime: PluginRuntimeKind::AppBacked,
+            app_backed: true,
+            ..plugin
+        };
+        let err = app_backed
+            .native_launch(dir.path().join("plugin-cache"))
+            .expect_err("app-backed package");
+        assert!(
+            err.message().contains("not a native library plugin"),
+            "{err}"
         );
     }
 }

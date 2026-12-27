@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use warp_station_core::plugin::{
     PackageId, PluginAction, PluginActionKind, PluginBlock, PluginListItem, PluginManifest,
-    PluginTone, PluginView,
+    PluginRuntimeKind, PluginTone, PluginView,
 };
 
 fn test_platform() -> &'static str {
@@ -647,4 +647,279 @@ fn plugin_view_rejects_empty_action_ids() {
     });
     let err = PluginView::parse(&empty_list_action.to_string()).expect_err("empty list action");
     assert!(err.to_string().contains("list item action"), "{err}");
+}
+
+fn library_map(platform: &str, path: &str) -> Value {
+    executable_map(platform, path)
+}
+
+fn library_path() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "lib/pomodoro.dll"
+    } else {
+        "lib/libpomodoro.so"
+    }
+}
+
+fn native_manifest() -> Value {
+    json!({
+        "schema_version": 1,
+        "id": "example-plugin",
+        "name": "Example Plugin",
+        "description": "A native plugin",
+        "version": "2.0.0",
+        "library": {
+            "linux": "lib/libpomodoro.so",
+            "windows": "lib/pomodoro.dll"
+        },
+        "abi_version": 1
+    })
+}
+
+fn write_library(dir: &Path, relative: &str) {
+    let path = dir.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create library parent");
+    }
+    fs::write(path, b"native library bytes").expect("write library");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(dir.join(relative))
+            .expect("library metadata")
+            .permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(dir.join(relative), permissions).expect("clear execute bits");
+    }
+}
+
+#[test]
+fn plugin_manifest_accepts_a_native_library_manifest_without_requires() {
+    let mut raw = native_manifest();
+    raw["future_field"] = json!({"ignored": true});
+
+    let manifest = PluginManifest::parse(&raw.to_string()).expect("native manifest");
+
+    assert_eq!(manifest.id, "example-plugin");
+    assert_eq!(manifest.version, "2.0.0");
+    assert_eq!(manifest.runtime_kind(), PluginRuntimeKind::NativeLibrary);
+    assert!(manifest.executable.is_empty());
+    assert_eq!(
+        manifest.library.get(test_platform()).map(String::as_str),
+        Some(library_path())
+    );
+    assert_eq!(manifest.abi_version, Some(1));
+    assert!(manifest.requires.is_empty());
+    assert!(!manifest.window);
+
+    let mut with_requires = native_manifest();
+    with_requires["requires"] = json!(["plugin:base"]);
+    let manifest = PluginManifest::parse(&with_requires.to_string()).expect("native with requires");
+    assert_eq!(manifest.requires, vec![package_id("plugin:base")]);
+    assert_eq!(manifest.runtime_kind(), PluginRuntimeKind::NativeLibrary);
+}
+
+#[test]
+fn plugin_manifest_runtime_kinds_are_mutually_exclusive() {
+    let mut both = valid_manifest("bin/example");
+    both["library"] = json!({"linux": "lib/libpomodoro.so", "windows": "lib/pomodoro.dll"});
+    both["abi_version"] = json!(1);
+    let err = PluginManifest::parse(&both.to_string()).expect_err("both runtime sources");
+    assert!(err.to_string().contains("executable"), "{err}");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    let mut executable_with_abi = valid_manifest("bin/example");
+    executable_with_abi["abi_version"] = json!(1);
+    let err = PluginManifest::parse(&executable_with_abi.to_string()).expect_err("executable abi");
+    assert!(err.to_string().contains("abi_version"), "{err}");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    let mut app_backed_with_abi = app_backed_manifest(&["app:warp-pomodoro"]);
+    app_backed_with_abi["abi_version"] = json!(1);
+    let err = PluginManifest::parse(&app_backed_with_abi.to_string()).expect_err("app-backed abi");
+    assert!(err.to_string().contains("abi_version"), "{err}");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    let executable = PluginManifest::parse(&valid_manifest("bin/example").to_string())
+        .expect("executable manifest");
+    assert_eq!(executable.runtime_kind(), PluginRuntimeKind::Executable);
+    assert!(executable.library.is_empty());
+    assert_eq!(executable.abi_version, None);
+
+    let app_backed =
+        PluginManifest::parse(&app_backed_manifest(&["app:warp-pomodoro"]).to_string())
+            .expect("app-backed manifest");
+    assert_eq!(app_backed.runtime_kind(), PluginRuntimeKind::AppBacked);
+    assert!(app_backed.executable.is_empty());
+    assert!(app_backed.library.is_empty());
+    assert_eq!(app_backed.abi_version, None);
+}
+
+#[test]
+fn plugin_manifest_requires_and_checks_the_native_abi_version() {
+    let mut missing = native_manifest();
+    missing
+        .as_object_mut()
+        .expect("object")
+        .remove("abi_version");
+    let err = PluginManifest::parse(&missing.to_string()).expect_err("missing abi_version");
+    assert!(err.to_string().contains("abi_version"), "{err}");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    for version in [json!(0), json!(2), json!(99)] {
+        let mut raw = native_manifest();
+        raw["abi_version"] = version.clone();
+        let err = PluginManifest::parse(&raw.to_string()).expect_err("unsupported abi_version");
+        assert!(err.to_string().contains("abi_version"), "{version}: {err}");
+        assert!(err.to_string().contains("expected 1"), "{version}: {err}");
+    }
+
+    for abi in [json!("1"), json!(1.0), json!(true)] {
+        let mut raw = native_manifest();
+        raw["abi_version"] = abi;
+        let err = PluginManifest::parse(&raw.to_string()).expect_err("malformed abi_version");
+        assert!(err.to_string().contains("invalid plugin.json"), "{err}");
+    }
+}
+
+#[test]
+fn plugin_manifest_rejects_window_true_for_a_native_library() {
+    let mut raw = native_manifest();
+    raw["window"] = json!(true);
+    let err = PluginManifest::parse(&raw.to_string()).expect_err("native window");
+    assert!(err.to_string().contains("window"), "{err}");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    let mut raw = native_manifest();
+    raw["window"] = json!(false);
+    PluginManifest::parse(&raw.to_string()).expect("window false is accepted");
+}
+
+#[test]
+fn plugin_manifest_validates_native_library_paths_and_platforms() {
+    for path in [
+        "",
+        "   ",
+        "/lib/libpomodoro.so",
+        "../escape.so",
+        "lib/../../escape.so",
+        "lib\\..\\escape.dll",
+        "C:\\pomodoro.dll",
+        "\\\\server\\share\\pomodoro.dll",
+    ] {
+        let mut raw = native_manifest();
+        raw["library"] = json!({ test_platform(): path });
+        let err = PluginManifest::parse(&raw.to_string()).expect_err("unsafe library path");
+        assert!(err.to_string().contains("library"), "path {path:?}: {err}");
+    }
+
+    let mut other = native_manifest();
+    other["library"] = library_map(other_platform(), library_path());
+    let err = PluginManifest::parse(&other.to_string()).expect_err("missing platform library");
+    let message = err.to_string();
+    assert!(message.contains(test_platform()), "{message}");
+    assert!(message.contains("library"), "{message}");
+
+    let mut empty = native_manifest();
+    empty["library"] = json!({});
+    let err = PluginManifest::parse(&empty.to_string()).expect_err("empty library map");
+    assert!(err.to_string().contains("library"), "{err}");
+
+    for library in [
+        json!("lib/libpomodoro.so"),
+        json!({"linux": 1}),
+        json!(null),
+    ] {
+        let mut raw = native_manifest();
+        raw["library"] = library;
+        let err = PluginManifest::parse(&raw.to_string()).expect_err("malformed library");
+        assert!(err.to_string().contains("invalid plugin.json"), "{err}");
+    }
+}
+
+#[test]
+fn plugin_manifest_loads_the_packages_native_library() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &native_manifest());
+    write_library(&package, library_path());
+
+    let manifest = PluginManifest::from_package(&package).expect("native package manifest");
+    let library = manifest.library_path(&package).expect("resolved library");
+    let root = package.canonicalize().expect("canonical package root");
+
+    assert!(library.is_absolute(), "{library:?}");
+    assert!(library.starts_with(&root), "{library:?}");
+    assert!(library.ends_with(Path::new(library_path())), "{library:?}");
+    let err = manifest
+        .executable_path(&package)
+        .expect_err("native manifest has no executable");
+    assert!(err.to_string().contains("executable"), "{err}");
+}
+
+#[test]
+fn plugin_manifest_reports_a_missing_or_invalid_native_library() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &native_manifest());
+    let err = PluginManifest::from_package(&package).expect_err("missing library");
+    assert!(err.to_string().contains("library"), "{err}");
+    assert!(err.to_string().contains("missing"), "{err}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &native_manifest());
+    fs::create_dir_all(package.join(library_path())).expect("library directory");
+    let err = PluginManifest::from_package(&package).expect_err("directory library");
+    assert!(err.to_string().contains("library"), "{err}");
+    assert!(err.to_string().contains("not a file"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_manifest_rejects_a_native_library_symlink_outside_the_package() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &native_manifest());
+    fs::create_dir_all(package.join("lib")).expect("lib dir");
+    let outside = dir.path().join("outside.so");
+    fs::write(&outside, b"outside").expect("write outside library");
+    symlink(&outside, package.join(library_path())).expect("symlink");
+
+    let err = PluginManifest::from_package(&package).expect_err("escaping library symlink");
+    assert!(err.to_string().contains("outside the package"), "{err}");
+}
+
+#[test]
+fn plugin_manifest_rejects_native_manifests_for_local_install() {
+    let manifest = PluginManifest::parse(&native_manifest().to_string()).expect("native manifest");
+    let err = manifest
+        .validate_local_install()
+        .expect_err("native local install");
+    assert!(err.to_string().contains("native library"), "{err}");
+    assert!(err.to_string().contains("suite packages"), "{err}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &native_manifest());
+    write_library(&package, library_path());
+    let loaded = PluginManifest::from_package(&package).expect("installed native package");
+    let err = loaded
+        .validate_local_install()
+        .expect_err("native local install from package");
+    assert!(err.to_string().contains("native library"), "{err}");
+
+    let process = PluginManifest::parse(&valid_manifest("bin/example").to_string())
+        .expect("process manifest");
+    process
+        .validate_local_install()
+        .expect("process plugins still add locally");
+    let app_backed =
+        PluginManifest::parse(&app_backed_manifest(&["app:warp-pomodoro"]).to_string())
+            .expect("app-backed manifest");
+    app_backed
+        .validate_local_install()
+        .expect("app-backed manifests still add locally unless reserved");
 }
