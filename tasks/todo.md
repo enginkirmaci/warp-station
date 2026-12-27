@@ -236,15 +236,15 @@ with digests/tags/retention, and combined suite bundles carry plugin packages in
 package index for installation.
 
 **Acceptance criteria:**
-- [ ] Kanal manifesti `schema_version: 1` kalır ve opsiyonel `plugins` bölümüyle plugin paketlerini taşır; publish digest/boyut/retention kurallarını uygular, artifact alanı app'lerle çakışmaz; eski istemciler `plugins` alanını yok sayar.
-- [ ] `channel publish` suite'te tanımlı plugin paketlerini yayınlar; yerel git fixture'larıyla plugin manifest girişi, tag ve eski uygulama yayınlarının regresyonu test edilir.
-- [ ] `suite assemble` plugin paketlerini ve paket indeksindeki plugin girdilerini bundle'a ekler; `install --bundle` bu paketleri kaydedebilir; plugin'siz eski bundle davranışı korunur.
+- [x] Kanal manifesti `schema_version: 1` kalır ve opsiyonel `plugins` bölümüyle plugin paketlerini taşır; publish digest/boyut/retention kurallarını uygular, artifact alanı app'lerle çakışmaz; eski istemciler `plugins` alanını yok sayar.
+- [x] `channel publish` suite'te tanımlı plugin paketlerini yayınlar; yerel git fixture'larıyla plugin manifest girişi, tag ve eski uygulama yayınlarının regresyonu test edilir.
+- [x] `suite assemble` plugin paketlerini ve paket indeksindeki plugin girdilerini bundle'a ekler; `install --bundle` bu paketleri kaydedebilir; plugin'siz eski bundle davranışı korunur.
 
 **Verification:**
-- [ ] `cargo test -p warp-installer`
-- [ ] `cargo clippy -p warp-installer --all-targets -- -D warnings`
-- [ ] `cargo fmt --all --check` (warp-suite kökünden)
-- [ ] Manual check: fixture kanal manifestinde `plugins` bölümünü ve assembled suite bundle'ının paket indeksini incele.
+- [x] `cargo test -p warp-installer` (52 unit + 13 CLI + 28 packages + 29 plugins testi geçti)
+- [x] `cargo clippy -p warp-installer --all-targets -- -D warnings`
+- [x] `cargo fmt -p warp-installer -- --check` (warp-suite kökünden; workspace geneli `cargo fmt --all --check` ilgisiz linked `warp-flow` dosyaları yüzünden kırmızı, dokunulmadı)
+- [x] Manual check: fixture kanal manifestinde `plugins` bölümünü ve assembled suite bundle'ının paket indeksini incele (CLI testleriyle doğrulandı).
 
 **Dependencies:** Task 3, Task 7.
 
@@ -254,8 +254,11 @@ package index for installation.
 - `tools/warp-installer/src/engine/build.rs`
 - `tools/warp-installer/src/engine/cli.rs`
 - `tools/warp-installer/tests/plugins.rs`
+- `tools/warp-installer/src/engine/install.rs` (bundle plugin mapping/registration)
+- `tools/warp-installer/src/engine/packages.rs` (plugin install roots/confinement)
+- `tools/warp-installer/src/engine/plugins.rs` (path helper)
 
-**Estimated scope:** Medium (5 files)
+**Estimated scope:** Medium (8 files)
 
 ## Task 9: Install and toggle plugin packages with dependencies and local sources
 
