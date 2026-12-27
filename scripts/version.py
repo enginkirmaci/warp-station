@@ -3,7 +3,7 @@
 
 `version.toml` is the source of truth: `version` (MAJOR.MINOR.PATCH). Every
 commit bumps PATCH through the pre-commit hook. `Cargo.toml` (and the
-path-dependency manifests) and `Cargo.lock` are derived from this file.
+path-dependency manifests) and the Cargo lockfiles are derived from this file.
 
 Usage:
   version.py show [--json] [--next]
@@ -28,7 +28,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "version.toml"
-LOCK_FILE = ROOT / "Cargo.lock"
 HOOKS_DIR = ".githooks"
 # In-repo plugin packages under plugins/ and test fixture crates under
 # fixtures/ are independent Cargo packages with their own version and
@@ -185,6 +184,16 @@ def manifests() -> list[Path]:
     )
 
 
+def lock_file(manifest: Path) -> Path:
+    """The lockfile a Cargo project owns beside its manifest."""
+
+    return manifest.parent / "Cargo.lock"
+
+
+def lock_files() -> list[Path]:
+    return [lock_file(manifest) for manifest in manifests()]
+
+
 def replace_package_version(text: str, version: str) -> str:
     lines = text.splitlines(keepends=True)
     in_package = False
@@ -217,30 +226,57 @@ def sync_cargo(version: str) -> None:
             path.write_text(new, encoding="utf-8")
 
     cargo = find_cargo()
-    for extra in (["--offline"], []):
-        run = subprocess.run(
-            [cargo, "update", "--workspace", *extra],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-        )
-        if run.returncode == 0:
-            break
-    else:
-        fail(f"cargo update --workspace failed:\n{run.stderr.strip()}")
-    check_locked()
+    for manifest in manifests():
+        # Resolve metadata without --locked so Cargo writes the package's own
+        # new version into its lockfile; unlike `cargo update`, this keeps the
+        # locked dependency versions intact.
+        for extra in (["--offline"], []):
+            run = subprocess.run(
+                [
+                    cargo,
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    *extra,
+                    "--manifest-path",
+                    str(manifest),
+                ],
+                cwd=manifest.parent,
+                text=True,
+                capture_output=True,
+            )
+            if run.returncode == 0:
+                break
+        else:
+            fail(
+                f"cargo metadata --manifest-path {manifest.relative_to(ROOT)} failed:\n"
+                f"{run.stderr.strip()}"
+            )
+        check_locked(manifest)
 
 
-def check_locked() -> dict:
+def check_locked(manifest: Path) -> dict:
     cargo = find_cargo()
     run = subprocess.run(
-        [cargo, "metadata", "--locked", "--no-deps", "--format-version", "1"],
-        cwd=ROOT,
+        [
+            cargo,
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(manifest),
+        ],
+        cwd=manifest.parent,
         text=True,
         capture_output=True,
     )
     if run.returncode != 0:
-        fail(f"Cargo.lock is stale; run `cargo update --workspace`:\n{run.stderr.strip()}")
+        fail(
+            f"{lock_file(manifest).relative_to(ROOT)} is stale; "
+            f"run `version.py sync`:\n{run.stderr.strip()}"
+        )
     return json.loads(run.stdout)
 
 
@@ -285,7 +321,7 @@ def cmd_bump(argv: list[str]) -> int:
     new = mutate_version(lambda version: bump_semver(version, kind))
     sync_cargo(new)
     if not no_stage:
-        stage([VERSION_FILE, LOCK_FILE, *manifests()])
+        stage([VERSION_FILE, *lock_files(), *manifests()])
     print(f"version: {old} -> {new}")
     return 0
 
@@ -307,11 +343,14 @@ def cmd_pre_commit(argv: list[str]) -> int:
     current = read_facts()
     new = bump_semver(current["version"], "patch")
     if dry_run:
-        print(f"version: {current['version']} -> {new}; would stage version.toml, Cargo.toml files, Cargo.lock")
+        print(
+            f"version: {current['version']} -> {new}; "
+            "would stage version.toml, Cargo.toml files, Cargo.lock files"
+        )
         return 0
     mutate_version(lambda version: new)
     sync_cargo(new)
-    stage([VERSION_FILE, LOCK_FILE, *manifests()])
+    stage([VERSION_FILE, *lock_files(), *manifests()])
     print(f"version: {current['version']} -> {new}")
     return 0
 
@@ -320,28 +359,33 @@ def check_errors() -> list[str]:
     data = read_facts()
     version = data["version"]
     errors: list[str] = []
-    metadata = check_locked()
-    members = set(metadata.get("workspace_members", []))
-    packages = [p for p in metadata.get("packages", []) if p.get("id") in members]
-    if not packages:
-        errors.append("cargo metadata returned no workspace member")
-    for package in packages:
-        if package.get("version") != version:
-            errors.append(
-                f"{package.get('manifest_path')}: {package.get('name')} "
-                f"is {package.get('version')}, version.toml is {version}"
-            )
-        manifest = Path(package["manifest_path"])
-        text = manifest.read_text(encoding="utf-8")
-        if re.search(r"(?m)^\s*version\.workspace\s*=\s*true", text):
-            errors.append(f"{manifest.relative_to(ROOT)}: version.workspace inherited; use a literal version")
+    package_names: set[str] = set()
+    for manifest in manifests():
+        metadata = check_locked(manifest)
+        members = set(metadata.get("workspace_members", []))
+        packages = [p for p in metadata.get("packages", []) if p.get("id") in members]
+        if not packages:
+            errors.append(f"{manifest.relative_to(ROOT)}: cargo metadata returned no workspace member")
+        for package in packages:
+            package_names.add(str(package.get("name", "")))
+            if package.get("version") != version:
+                errors.append(
+                    f"{package.get('manifest_path')}: {package.get('name')} "
+                    f"is {package.get('version')}, version.toml is {version}"
+                )
+            package_manifest = Path(package["manifest_path"])
+            text = package_manifest.read_text(encoding="utf-8")
+            if re.search(r"(?m)^\s*version\.workspace\s*=\s*true", text):
+                errors.append(
+                    f"{package_manifest.relative_to(ROOT)}: version.workspace inherited; "
+                    "use a literal version"
+                )
 
     app_file = ROOT / "app.toml"
     if app_file.is_file():
         app = tomllib.loads(app_file.read_text(encoding="utf-8")).get("app", {})
         package = app.get("package")
-        names = {p.get("name") for p in packages}
-        if package and package not in names:
+        if package and package not in package_names:
             errors.append(f"app.toml package {package!r} is not a cargo package")
     return errors
 
