@@ -65,9 +65,10 @@ warp-installer packages off plugin:pomodoro  # remove the installed files and re
   **Open Pomodoro** are gone. The timer runs while Station is open, resumes on
   the same day and resets on a new day; closing Station stops it. Its switch
   lives in Plugins (the old Suite apps row is gone). An explicit
-  `plugins.enabled.pomodoro` choice wins; until you make one, the legacy
-  `pomodoro.enable_pomodoro` value is used — default **on** — and that old key
-  stays in the file, hidden. New Pomodoro data lives under
+  `plugins.enabled.pomodoro` choice wins; until you make one, an existing
+  `pomodoro.enable_pomodoro` value is used — otherwise Pomodoro is **on** by
+  default — and an old key stays only in a file that already carried it,
+  hidden. New Pomodoro data lives under
   `~/.warp/station/plugin-data/pomodoro/`; the old `~/.warp/pomodoro/` data
   is not migrated or read.
 - **Add plugin.** Settings → Plugins → Add plugin adds a local folder whose

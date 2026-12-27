@@ -61,9 +61,9 @@ pub struct InstalledPlugin {
     /// The package view read from the registry record and its `plugin.json`.
     pub package: PluginPackage,
     /// Station's effective activation preference: an explicit `plugins.enabled`
-    /// choice wins; otherwise the first-party `pomodoro` plugin falls back to
-    /// the legacy `pomodoro.enable_pomodoro` value (default true), while every
-    /// other plugin is off.
+    /// choice wins; otherwise the first-party `pomodoro` plugin is on, or an
+    /// existing legacy `pomodoro.enable_pomodoro` value if the old section is
+    /// still in the file. Every other plugin is off.
     pub enabled: bool,
     /// The effective activation. `Active` requires the preference, a healthy
     /// package, installed requirements and an available runtime (executable or
@@ -960,16 +960,18 @@ impl Store {
 /// Resolve a plugin's activation preference from Station settings.
 ///
 /// An explicit `plugins.enabled` entry always wins. The first-party Pomodoro
-/// plugin keeps V1's `pomodoro.enable_pomodoro` preference as its fallback
-/// (absent means enabled); every other plugin is off until explicitly enabled.
-/// Reading the preference never writes settings: the legacy field and any
-/// plugin without an explicit choice stay untouched until the user flips a
-/// switch or calls [`Store::set_plugin_enabled`].
+/// plugin is enabled by default, unless an existing file still carries V1's
+/// `pomodoro.enable_pomodoro` value; every other plugin is off until explicitly
+/// enabled. Reading the preference never writes settings.
 fn enabled_preference(settings: &AppSettings, plugin_id: &str) -> bool {
     if let Some(enabled) = settings.plugins.enabled.get(plugin_id) {
         return *enabled;
     }
-    plugin_id == POMODORO_PLUGIN_ID && settings.pomodoro.enable_pomodoro
+    plugin_id == POMODORO_PLUGIN_ID
+        && settings
+            .pomodoro
+            .as_ref()
+            .is_none_or(|legacy| legacy.enable_pomodoro)
 }
 
 fn activation_for(

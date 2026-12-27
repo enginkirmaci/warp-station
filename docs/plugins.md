@@ -252,8 +252,9 @@ Existing settings keep their meaning:
 - `pomodoro.enable_pomodoro` is the legacy preference for Pomodoro. For
   `pomodoro`, when `plugins.enabled.pomodoro` has no entry, Station reads
   `pomodoro.enable_pomodoro`; if that is absent too, Pomodoro is **on**. The
-  old key is left in `settings.json`, preserved across saves, and is no longer
-  shown in Settings. The first flip of the Pomodoro switch writes
+  old key is preserved across saves when an existing file already carries it,
+  is no longer shown in Settings, and is not added to a clean file. The first
+  flip of the Pomodoro switch writes
   `plugins.enabled.pomodoro`; flipping it back to on writes an explicit
   `true`, which also wins over a legacy `false`.
 - The retired V1 `plugins.installed` list is ignored. Nothing reads it for

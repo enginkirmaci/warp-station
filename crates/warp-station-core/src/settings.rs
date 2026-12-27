@@ -29,8 +29,11 @@ pub struct AppSettings {
     pub warp_agent: WarpAgentSettings,
     #[serde(default)]
     pub warp_notes: WarpNotesSettings,
-    #[serde(default)]
-    pub pomodoro: PomodoroSettings,
+    /// The retired V1 Pomodoro activation section. It is only kept as an
+    /// input for an existing settings file that already carries it; a clean
+    /// file does not gain it again on save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pomodoro: Option<PomodoroSettings>,
     #[serde(default)]
     pub plugins: PluginsSettings,
     #[serde(default)]
@@ -466,11 +469,9 @@ impl Default for WarpNotesSettings {
     }
 }
 
-/// The Pomodoro timer's section: Warp Station shows its live state and drives
-/// start/pause/reset through the app's door, so this only toggles the rail
-/// section; the binary path comes from the suite's app registry
-/// (`~/.warp/apps.json`). Durations, the long-break cycle, auto-start and
-/// notifications are warp-pomodoro's own settings, never mirrored here.
+/// The retired V1 Pomodoro activation section. `plugins.enabled.pomodoro` is
+/// the current activation choice; this old value is read only as its fallback
+/// when an existing file carries it, and is no longer written to a clean file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct PomodoroSettings {
@@ -489,11 +490,9 @@ impl Default for PomodoroSettings {
 /// the shared package registry (`~/.warp/packages.json`), never from this
 /// file; this section only remembers the user's activation choices. Installer
 /// never writes it. A missing key means inactive for a third-party plugin;
-/// Station's activation resolution falls back to the legacy
-/// `pomodoro.enable_pomodoro` (default true) for the first-party Pomodoro
-/// plugin and keeps that old field in the file. Unknown keys (including the
-/// retired V1 `installed` list) are preserved by the settings store's
-/// unknown-field carry-through.
+/// the first-party Pomodoro plugin is on until its switch is explicitly
+/// turned off. Unknown keys (including the retired V1 `installed` list) are
+/// preserved by the settings store's unknown-field carry-through.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct PluginsSettings {
@@ -980,19 +979,23 @@ mod tests {
     }
 
     #[test]
-    fn pomodoro_defaults_on() {
+    fn legacy_pomodoro_section_is_optional_and_round_trips() {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(s.pomodoro.enable_pomodoro);
+        assert!(s.pomodoro.is_none());
+        assert!(
+            !serde_json::to_string(&s).unwrap().contains("\"pomodoro\""),
+            "a clean settings value must not gain the retired section"
+        );
 
         let off: AppSettings =
             serde_json::from_str(r#"{"pomodoro": {"enable_pomodoro": false}}"#).unwrap();
-        assert!(!off.pomodoro.enable_pomodoro);
+        assert!(!off.pomodoro.as_ref().unwrap().enable_pomodoro);
 
         let json = serde_json::to_string_pretty(&off).unwrap();
         assert!(json.contains("\"enable_pomodoro\": false"), "{json}");
         assert!(!json.contains("\"executable\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
-        assert!(!back.pomodoro.enable_pomodoro);
+        assert!(!back.pomodoro.as_ref().unwrap().enable_pomodoro);
     }
 
     #[test]
@@ -1029,7 +1032,14 @@ mod tests {
         )
         .unwrap();
         let service = SettingsService::at(path.clone());
-        assert!(!service.get().pomodoro.enable_pomodoro);
+        assert!(
+            !service
+                .get()
+                .pomodoro
+                .as_ref()
+                .expect("the old section is present")
+                .enable_pomodoro
+        );
         assert!(service.get().plugins.enabled.is_empty());
 
         service
@@ -1048,6 +1058,28 @@ mod tests {
         assert_eq!(saved["pomodoro"]["enable_pomodoro"], false);
         assert_eq!(saved["pomodoro"]["later_pomodoro"], 7);
         assert_eq!(saved["schema_version"], 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_absent_legacy_pomodoro_section_stays_absent_after_a_save() {
+        let path = scratch("legacy-pomodoro-absent");
+        std::fs::write(&path, r#"{"schema_version": 1, "plugins": {}}"#).unwrap();
+        let service = SettingsService::at(path.clone());
+        assert!(service.get().pomodoro.is_none());
+
+        service
+            .update(|settings| {
+                settings.plugins.enabled.insert("example".into(), true);
+            })
+            .expect("save activation");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["plugins"]["enabled"]["example"], true);
+        assert!(
+            saved.get("pomodoro").is_none(),
+            "saving other settings must not recreate the retired section: {saved}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
