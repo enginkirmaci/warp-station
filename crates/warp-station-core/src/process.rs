@@ -45,22 +45,11 @@ impl DetachedSpawn for std::process::Command {
 pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
 
 /// Suppresses the console window a GUI-spawned child would otherwise open on
-/// Windows: the release exe is GUI-subsystem, so it has no console to hand
-/// down and Windows creates one for every console-subsystem child. Every spawn
-/// in this crate goes through here — a background read that flips a console is
-/// exactly the bug this exists to prevent, so this is the one definition.
-pub fn hide_console(command: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = command;
-    }
-}
+/// Windows. The release exe is GUI-subsystem, so it has no console to hand
+/// down and Windows creates one for every console-subsystem child. The one
+/// definition lives in `warpui-kit-platform`, shared by the suite apps; this
+/// re-export keeps the crate's callers on that single helper.
+pub use warpui_kit_platform::process::hide_console;
 
 /// A one-way stop request for a running child: the UI flips it, the runner
 /// terminates the process tree (gracefully first) and reports the run as

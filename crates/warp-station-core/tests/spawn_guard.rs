@@ -136,7 +136,8 @@ fn every_ship_spawn_hides_its_console() {
     assert!(
         offenders.is_empty(),
         "these spawn a console-subsystem child with no CREATE_NO_WINDOW, so Windows opens a \
-         terminal window for it:\n{}\ncall process::hide_console, or add the launch to \
+         terminal window for it:\n{}\ncall hide_console (the shared \
+         warpui_kit_platform::process helper re-exported here), or add the launch to \
          USER_ASKED_LAUNCHES when the window is what the user asked for",
         offenders.join("\n")
     );
