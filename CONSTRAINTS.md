@@ -39,7 +39,7 @@ the rule that shared shapes and palette/type tokens come from
 
 | Metric | Today | Direction |
 | --- | --- | --- |
-| Test count (`cargo test --locked -- --list` / `: test$`) | 559 | must not fall |
+| Test count (app `cargo test --locked -- --list`; core `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml -- --list`; each plugin `cargo test --locked --manifest-path plugins/<id>/Cargo.toml -- --list`; count `: test$`) | app 707 (Linux; 708 on Windows), core 505, plugin crates 320 (total) — measured 2026-12-28 on Linux | must not fall |
 | Warm full-suite wall time (`cargo test --locked --no-fail-fast`) | 34 s | must not exceed 90 s |
 | Coverage of changed lines | not measured — no coverage tool installed | install `cargo-llvm-cov`; start holding the measured value at ≥ 80 % on changed lines |
 | Mutation score | not measured | adopt Stryker/cargo-mutants only on changed files before enforcing |
@@ -48,6 +48,12 @@ the rule that shared shapes and palette/type tokens come from
 
 | ID | Rule | Path | Reason | Owner | Expires |
 | --- | --- | --- | --- | --- | --- |
-| E1 | existing `#[allow(clippy::too_many_arguments)]` | `src/ui/overview.rs` | pre-existing signature outside this change | lead | 2027-03-18 |
+| E1 | existing `#[allow(clippy::too_many_arguments)]` | `src/ui/overview.rs:1137` | pre-existing signature outside this change | lead | 2027-03-18 |
 
 New exceptions need an owner and an expiry no later than 90 days out.
+
+E1 records the existing allow in `overview.rs`; the other five pre-existing
+`#[allow(clippy::too_many_arguments)]` attributes — `src/ui/pull_request.rs:682,1903,2977`
+and `src/ui/pr_issues.rs:382,636` — are also existing annotations outside this
+change and stay where they are under the floor above. No new suppression is
+allowed.

@@ -10,6 +10,7 @@
 use crate::plugin::PluginError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use super::screen::{NATIVE_MAX_RESPONSE_BYTES, NativeEffect, NativeScreen};
 
@@ -20,6 +21,8 @@ pub enum NativeActionValue {
     Null,
     Number(f64),
     Bool(bool),
+    /// The committed text of a `text`, `multiline` or `password` input.
+    Text(String),
 }
 
 impl NativeActionValue {
@@ -27,6 +30,7 @@ impl NativeActionValue {
         match self {
             Self::Null => Ok(Value::Null),
             Self::Bool(value) => Ok(Value::Bool(*value)),
+            Self::Text(value) => Ok(Value::String(value.clone())),
             Self::Number(value) => {
                 if !value.is_finite() {
                     return Err(PluginError::new(
@@ -95,19 +99,23 @@ pub(crate) fn ui_request() -> Result<Vec<u8>, PluginError> {
     encode_request("ui", json!({}))
 }
 
-pub(crate) fn invoke_request(
+pub(crate) fn invoke_request_with_inputs(
     action: &str,
     value: &Value,
+    inputs: &BTreeMap<String, String>,
     now_ms: u64,
 ) -> Result<Vec<u8>, PluginError> {
-    encode_request(
-        "invoke",
-        json!({
-            "action": action,
-            "value": value,
-            "now_ms": now_ms,
-        }),
-    )
+    let mut params = json!({
+        "action": action,
+        "value": value,
+        "now_ms": now_ms,
+    });
+    if !inputs.is_empty() {
+        params["inputs"] = serde_json::to_value(inputs).map_err(|err| {
+            PluginError::new(format!("native inputs could not be encoded: {err}"))
+        })?;
+    }
+    encode_request("invoke", params)
 }
 
 pub(crate) fn tick_request(now_ms: u64) -> Result<Vec<u8>, PluginError> {
@@ -155,6 +163,13 @@ pub(crate) fn parse_response(
             "plugin '{plugin_id}' answered {method} with ok=true and an error message"
         )));
     }
+    for effect in &raw.effects {
+        effect.validate().map_err(|err| {
+            PluginError::new(format!(
+                "plugin '{plugin_id}' answered {method} with an invalid effect: {err}"
+            ))
+        })?;
+    }
     Ok(ParsedResponse {
         result: raw.result,
         effects: raw.effects,
@@ -200,6 +215,7 @@ pub struct NativeScreenUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::NativeToastKind;
 
     fn parsed(json: &str) -> ParsedResponse {
         parse_response("pomodoro", "ui", json.as_bytes()).expect("valid response")
@@ -220,7 +236,13 @@ mod tests {
         let ui: Value = serde_json::from_slice(&ui_request().expect("ui")).expect("json");
         assert_eq!(ui, json!({"method": "ui", "params": {}}));
         let invoke: Value = serde_json::from_slice(
-            &invoke_request("work_minutes", &json!(25), 1_790_000_000_000).expect("invoke"),
+            &invoke_request_with_inputs(
+                "work_minutes",
+                &json!(25),
+                &BTreeMap::new(),
+                1_790_000_000_000,
+            )
+            .expect("invoke"),
         )
         .expect("json");
         assert_eq!(
@@ -230,9 +252,11 @@ mod tests {
                 "params": {"action": "work_minutes", "value": 25, "now_ms": 1_790_000_000_000_u64}
             })
         );
-        let null_invoke: Value =
-            serde_json::from_slice(&invoke_request("primary", &json!(null), 42).expect("invoke"))
-                .expect("json");
+        let null_invoke: Value = serde_json::from_slice(
+            &invoke_request_with_inputs("primary", &json!(null), &BTreeMap::new(), 42)
+                .expect("invoke"),
+        )
+        .expect("json");
         assert_eq!(
             null_invoke,
             json!({
@@ -415,5 +439,80 @@ mod tests {
 
         let response = parsed(r#"{"ok":true,"result":{"ignored":true}}"#);
         assert_eq!(response.result, Some(json!({"ignored": true})));
+    }
+
+    #[test]
+    fn text_action_values_and_inputs_encode_without_touching_old_invokes() {
+        assert_eq!(
+            NativeActionValue::Text("hello".into())
+                .to_json()
+                .expect("text"),
+            json!("hello")
+        );
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("text".to_string(), "hello world".to_string());
+        let with_inputs: Value = serde_json::from_slice(
+            &invoke_request_with_inputs("run", &json!(null), &inputs, 7).expect("invoke"),
+        )
+        .expect("json");
+        assert_eq!(
+            with_inputs,
+            json!({
+                "method": "invoke",
+                "params": {
+                    "action": "run",
+                    "value": null,
+                    "now_ms": 7,
+                    "inputs": {"text": "hello world"}
+                }
+            })
+        );
+
+        let without_inputs: Value = serde_json::from_slice(
+            &invoke_request_with_inputs("run", &json!(null), &BTreeMap::new(), 7).expect("invoke"),
+        )
+        .expect("json");
+        assert!(
+            without_inputs["params"].get("inputs").is_none(),
+            "{without_inputs}"
+        );
+    }
+
+    #[test]
+    fn toast_and_hotkey_effects_parse_and_invalid_effect_values_are_rejected() {
+        let response = parsed(
+            r#"{"ok":true,"result":{"blocks":[]},"effects":[
+                {"type":"toast","message":"Saved","kind":"success"},
+                {"type":"hotkey","action":"hotkey-copy","enabled":true}
+            ]}"#,
+        );
+        assert_eq!(response.effects.len(), 2);
+        assert!(matches!(
+            &response.effects[0],
+            NativeEffect::Toast { message, kind: NativeToastKind::Success } if message == "Saved"
+        ));
+        assert_eq!(
+            response.effects[1],
+            NativeEffect::Hotkey {
+                action: "hotkey-copy".into(),
+                enabled: true,
+            }
+        );
+
+        let err = parse_response(
+            "clipboard-password",
+            "ui",
+            br#"{"ok":true,"result":{"blocks":[]},"effects":[{"type":"toast","message":"   "}]}"#,
+        )
+        .expect_err("blank toast");
+        assert!(err.message().contains("invalid effect"), "{err}");
+        let err = parse_response(
+            "clipboard-password",
+            "ui",
+            br#"{"ok":true,"result":{"blocks":[]},"effects":[{"type":"hotkey","action":" ","enabled":true}]}"#,
+        )
+        .expect_err("blank hotkey action");
+        assert!(err.message().contains("invalid effect"), "{err}");
     }
 }

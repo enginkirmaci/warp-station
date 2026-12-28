@@ -10,10 +10,17 @@ make a change pass.
 
 ## Shape
 
-Two packages: the app at the root (`src/`, `tests/`) and the headless service
-crate `crates/warp-station-core/`. `warp-station-core` must not depend on gpui
-or gpui-kit; it takes `warpui-kit-platform` with `default-features = false` so
-its tests stay display-free.
+Two main packages: the app at the root (`src/`, `tests/`) and the headless
+service crate `crates/warp-station-core/`. Beside them are the six first-party
+native plugin packages under `plugins/<id>/` (`pomodoro`, `formatters`,
+`clipboard-password`, `nuget-local`, `snapit`, `keep-awake`), each its own
+Cargo package with its own `Cargo.toml` and `Cargo.lock`, and the test fixture
+crate `tests/fixtures/native_plugin/` (also its own `Cargo.toml`/`Cargo.lock`).
+The plugin crates are not members of the Station workspace and do not depend on
+gpui, the `warp-station` binary or the warpui-kit UI crates.
+`warp-station-core` must not depend on gpui or gpui-kit; it takes
+`warpui-kit-platform` with `default-features = false` so its tests stay
+display-free.
 
 ## Startup order
 
@@ -23,7 +30,8 @@ any logging or GPUI startup, then `ipc::try_forward()` exits before logging
 touches the same files, then `logging::initialize()` and
 `install_panic_hook()` (a desktop launch has no stderr to show a panic), then
 `application().run(...)` with the net thread and `Store`, the bootstrap, the
-auto-start blocks, the event pump, the once-a-second beat and the window.
+event pump, the once-a-second beat and the window (SnapIt/Keep Awake startup is
+owned by their native plugin sessions, not a main-loop block).
 
 ## Contracts
 
@@ -52,22 +60,32 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   refused with restart/update Warp Agent guidance (e.g. "old Warp Agent door
   speaks protocol N"; "unknown process owns the Warp Agent door"), never the
   missing-companion copy.
-- **Pomodoro.** The rail section is a live view of the warp-pomodoro door
-  (`status`, `start`, `pause`, `reset`, `skip`, `focus`), polled once a second
-  only while its section is on screen and the window is active and visible,
-  falling back to `state.json`; a closed app reads as "Not running" with no
-  error toast. Durations and the cycle live in that app's settings, never here.
+- **Pomodoro.** It is the first-party native `plugin:pomodoro` package built
+  from this repository's `plugins/pomodoro` crate: its DLL/.so is loaded into
+  Station and owns the timer and state, with data under
+  `~/.warp/station/plugin-data/pomodoro/`. The timer runs while Station is
+  open (in the background, even when the page is not visible), resumes on the
+  same day and resets on a new day; closing Station stops it. The rail entry
+  stays at `rail-pomodoro` and the page is the generic native screen renderer
+  showing the countdown, Today/Last 7 days and Settings with Start/Pause, Skip
+  and Reset. There is no separate warp-pomodoro application, door,
+  `state.json` polling or "Not running" state, and the old `~/.warp/pomodoro`
+  data is not read. Durations and the cycle live in the plugin's own settings,
+  never in `AppSettings`; activation is `plugins.enabled.pomodoro`, falling
+  back to an existing `pomodoro.enable_pomodoro` value, and defaults to on.
 - **Notes.** Launch warp-notes with `--store` and an explicit scope: the
   titlebar, the summary and the search hits ask for `--root`, a repo's launcher
   pins `--repo <name>`, a hit adds `--note`.
-- **SnapIt.** Reads the same `~/.warp/snapit` files; the packaged
-  `warp-snapit.exe` is launched with `--parent <pid>`. The retired .NET
-  `Tools.SnapIt.exe` is never started.
+- **SnapIt.** The first-party `plugin:snapit` native tool plugin reads the same
+  `~/.warp/snapit` files and owns the engine start/stop and auto-start switch on
+  its Tools page; the packaged `warp-snapit.exe` is launched with
+  `--parent <pid>`. The retired .NET `Tools.SnapIt.exe` is never started.
+  Keep Awake is likewise the Windows-only `plugin:keep-awake` tool plugin.
 - **Shared UI.** Text size and palette come from `~/.warp/ui.json` through
   `warpui-kit-core`; the app stores neither. Do not copy a fixed accent into a
   new app.
 - **Settings.** Repo tags live in `settings.json` (`repos.repo_tags`), not in
-  the cache. The contract is `../../docs/agents/settings-schema.md`.
+  the cache. The contract is `../warp-suite/docs/agents/settings-schema.md`.
 - **Automatic tags.** Tags are assigned once, when a repository is first
   added: the scan derives folder, root, language and platform tags, and
   `repos.auto_tag_with_ai` (off by default) adds the README AI tags through
@@ -142,14 +160,23 @@ auto-start blocks, the event pump, the once-a-second beat and the window.
   delegates only while it owns the focus itself. `pane_nav` carries
   `←`/`→`/`Tab` between the lists on screen, never wrapping. The OS title
   carries `Store::activity()`. The family rules are
-  `../../docs/agents/design-system.md` (`## Keyboard navigation`, `## Motion`).
+  `../warp-suite/docs/agents/design-system.md` (`## Keyboard navigation`,
+  `## Motion`).
 
 ## Tests
 
-`cargo test -p warp-station` runs the app's probes. The service crate is not a
-workspace member of the root package; run its tests with
-`cargo test --manifest-path crates/warp-station-core/Cargo.toml` (or from that
-directory). `changes_probe` and `git_parity` read this repository's own
+`cargo test -p warp-station` runs the app's unit tests and probes. The service
+crate is not a workspace member of the root package; run its tests with
+`cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml` (or
+from that directory). The six native plugin crates under `plugins/<id>/` are
+their own packages too, so they do not run under `cargo test -p warp-station`;
+run them against their own manifest, e.g.
+`cargo test --locked --manifest-path plugins/pomodoro/Cargo.toml`, with the
+same crate's `cargo clippy --locked --manifest-path plugins/<id>/Cargo.toml --all-targets -- -D warnings`
+and `cargo fmt --manifest-path plugins/<id>/Cargo.toml --check`. The native fixture crate
+`tests/fixtures/native_plugin/` is compiled by the probes themselves through
+`tests/common/mod.rs` (`build_test_library`), so it needs no manual build.
+`changes_probe` and `git_parity` read this repository's own
 history, so run them from a full clone. Probes that write settings use a
 scratch `HOME`/`USERPROFILE` and a lock; `WARP_STATION_IPC_DIR` redirects the
 single-instance endpoint. Probes that touch the AI surface or a window action
@@ -166,8 +193,8 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 
 - Linux: the `--copy-clipboard-password` hotkey payload, `notify-send`,
   FreeDesktop autostart.
-- Windows: SnapIt auto-start, keep-awake, WinRT toasts, the installer and the
-  generated asset table. The packaged exe hides the console with the
+- Windows: SnapIt and Keep Awake tool plugins, WinRT toasts, the installer and
+  the generated asset table. The packaged exe hides the console with the
   `windows_subsystem` attribute; debug builds keep it.
 
 ## Do not

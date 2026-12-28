@@ -128,7 +128,7 @@ const SECTIONS: [(Section, &str, &str, &str, &str); 11] = [
         "Apps and tools",
         "settings-apps",
         "Suite apps",
-        "Notes and SnapIt",
+        "Notes",
     ),
     (
         Section::Plugins,
@@ -199,9 +199,6 @@ pub struct SettingsPage {
     enable_terminal: bool,
     enable_vscode: bool,
     enable_visual_studio: bool,
-    snapit_auto_start: bool,
-    // Clipboard Password (the Tools page's gate and the system-wide hotkey)
-    clipboard_password_enabled: bool,
     // OpenCode CLI (the repo row's launch button)
     enable_opencode: bool,
     opencode_executable: Entity<InputState>,
@@ -910,8 +907,6 @@ impl SettingsPage {
             enable_terminal: repos.enable_terminal,
             enable_vscode: repos.enable_vscode,
             enable_visual_studio: repos.enable_visual_studio,
-            snapit_auto_start: settings.snapit.auto_start,
-            clipboard_password_enabled: settings.clipboard_password.enable_clipboard_password,
             enable_opencode: settings.opencode.enable_opencode,
             enable_deepseek: settings.deepseek.enable_deepseek,
             warp_enabled: settings.warp_agent.enable_warp_agent,
@@ -1204,8 +1199,6 @@ impl SettingsPage {
             self.flow_watch_background,
             self.flow_watch_all,
         );
-        let snapit_auto_start = self.snapit_auto_start;
-        let clipboard_password_enabled = self.clipboard_password_enabled;
         let warp_enabled = self.warp_enabled;
         let variant = Self::value(&self.variant, cx);
         let warp_notes_enabled = self.warp_notes_enabled;
@@ -1273,8 +1266,6 @@ impl SettingsPage {
                 s.repos.enable_azure_devops = flags.8;
                 s.repos.azure_devops_pat = azure_pat;
                 s.repos.azure_devops_url = azure_url;
-                s.snapit.auto_start = snapit_auto_start;
-                s.clipboard_password.enable_clipboard_password = clipboard_password_enabled;
                 s.notifications.enabled = notifications.0;
                 s.notifications.only_when_unfocused = notifications.1;
                 s.notifications.errors = notifications.2;
@@ -2347,20 +2338,6 @@ impl SettingsPage {
                     )],
                     !self.enable_deepseek,
                 );
-                rows.topic("Station tools");
-                rows.switch_row_with_desc(
-                    "set-clipboard-password",
-                    "Enable Clipboard Password",
-                    "settings-row-Enable Clipboard Password".to_string(),
-                    "Adds the Clipboard Password page under Tools and arms Ctrl+Shift+V; the system-wide grab follows at the next launch",
-                    self.clipboard_password_enabled,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.clipboard_password_enabled = !this.clipboard_password_enabled;
-                        this.save(cx);
-                        cx.notify();
-                    }),
-                );
             }
             Section::Ai => {
                 // the assistant, the defaults its catalog seeds, and the wand
@@ -2412,15 +2389,13 @@ impl SettingsPage {
                 // The suite's siblings are activation of installed app
                 // packages: a row exists only while its app package is
                 // installed, and its saved preference survives an uninstall so
-                // the reinstall restores it. Pomodoro is no longer a Suite app
-                // row: its first-party native plugin package in Plugins owns
-                // the activation switch.
-                let (notes_installed, snapit_installed) = {
+                // the reinstall restores it. Pomodoro and SnapIt are no longer
+                // Suite apps rows: their first-party native plugin packages in
+                // Plugins own the activation switch (SnapIt's auto-start lives
+                // on its own plugin page).
+                let notes_installed = {
                     let store = self.store.read(cx);
-                    (
-                        app_package_installed(store, "warp-notes"),
-                        app_package_installed(store, "warp-snapit"),
-                    )
+                    app_package_installed(store, "warp-notes")
                 };
                 if notes_installed {
                     rows.switch_row(
@@ -2444,20 +2419,6 @@ impl SettingsPage {
                             cx,
                         )],
                         !self.warp_notes_enabled,
-                    );
-                }
-                if cfg!(windows) && snapit_installed {
-                    rows.switch_row(
-                        "set-snapit",
-                        "Start SnapIt automatically",
-                        "settings-row-Start SnapIt automatically".to_string(),
-                        self.snapit_auto_start,
-                        rows.is_empty(),
-                        cx.listener(|this, _, _, cx| {
-                            this.snapit_auto_start = !this.snapit_auto_start;
-                            this.save(cx);
-                            cx.notify();
-                        }),
                     );
                 }
             }
@@ -3490,6 +3451,7 @@ mod tests {
             library: None,
             app_backed: false,
             window: false,
+            surface: warp_station_core::plugin::PluginSurface::Rail,
             error: None,
         };
         let view = InstalledPlugin {
@@ -3512,16 +3474,17 @@ mod tests {
         );
     }
 
-    /// First-party Pomodoro moved to Plugins: the Suite apps section only
-    /// names Notes and SnapIt.
+    /// First-party Pomodoro and SnapIt moved to Plugins: the Suite apps
+    /// section only names Notes.
     #[test]
-    fn suite_apps_description_names_notes_and_snapit_not_pomodoro() {
+    fn suite_apps_description_names_notes_not_pomodoro_or_snapit() {
         let hint = SECTIONS
             .iter()
             .find(|entry| entry.0 == Section::SuiteApps)
             .map(|entry| entry.4)
             .expect("Suite apps is a section");
-        assert_eq!(hint, "Notes and SnapIt");
+        assert_eq!(hint, "Notes");
         assert!(!hint.contains("Pomodoro"), "{hint}");
+        assert!(!hint.contains("SnapIt"), "{hint}");
     }
 }

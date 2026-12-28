@@ -27,7 +27,6 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../src/plugin/process.rs"),
     ),
     ("process.rs", include_str!("../src/process.rs")),
-    ("snapit.rs", include_str!("../src/snapit.rs")),
     ("terminal.rs", include_str!("../src/terminal.rs")),
     ("warp.rs", include_str!("../src/warp.rs")),
     ("warp_notes.rs", include_str!("../src/warp_notes.rs")),

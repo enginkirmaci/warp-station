@@ -8,8 +8,9 @@ on a machine. The approved contracts are [SPEC.md](../SPEC.md) (plugin V1),
 [SPEC-installer-packages.md](../SPEC-installer-packages.md) (Installer-owned
 installation) and
 [SPEC-pomodoro-native-plugin.md](../SPEC-pomodoro-native-plugin.md) (native
-runtime and the Pomodoro migration); this page explains how they fit
-together today.
+runtime and the Pomodoro migration) and
+[SPEC-tools-plugins.md](../SPEC-tools-plugins.md) (the five Tools plugins);
+this page explains how they fit together today.
 
 ## Who owns what
 
@@ -112,7 +113,7 @@ install/uninstall.
 | `~/.warp/packages.json` | The one canonical install state (`schema_version: 1`), written through the shared `warpui_kit_platform::packages` API. No activation state is stored here. |
 | `~/.warp/packages.json.lock` | The sidecar lock held during registry writes. |
 | `~/.warp/station/plugins/<id>/` | The installed copy of each plugin package. Its root is the plugin's working directory. |
-| `~/.warp/station/plugin-data/<id>/` | The plugin's private data directory. Station creates it and never removes it on disable or package removal; native Pomodoro keeps its settings, history and state here. |
+| `~/.warp/station/plugin-data/<id>/` | The plugin's private data directory. Station creates it and never removes it on disable or package removal; native Pomodoro and the first-party tool plugins keep their settings/history/state here. |
 | `~/.warp/station/plugin-cache/<id>/` | Disposable copies of installed native libraries that Station loads instead of locking package files. Cleaned up when the plugin unloads and on startup. |
 | `~/.warp/apps.json` | The suite app executable registry, written by Warp Installer; Station only reads it. |
 
@@ -151,41 +152,48 @@ removal shows up without restarting Station.
   activation switch. A package with a broken manifest, a missing install
   folder, a mismatched record or an executable that does not match
   `plugin.json` stays visible with the reason and never launches.
-  - A healthy plugin with no saved choice is **off**, except Pomodoro.
-  - Enabling a plugin with a missing required package or with no available
-    runtime is refused with the reason and writes nothing. A row that is
-    blocked and off has its switch disabled.
+  - A healthy plugin with no saved choice is **off**, except Pomodoro and the
+    five first-party tool plugins (`formatters`, `clipboard-password`,
+    `nuget-local`, `snapit`, `keep-awake`), which are **on** by default. For
+    those two legacy-gated tools, an existing `clipboard_password` /
+    `nuget_local` section still supplies the fallback switch value when
+    `plugins.enabled.<id>` is absent (see [Retired tool settings](#retired-tool-settings)).
+  - Enabling a plugin with a missing required package, an unsupported platform
+    (`platforms` in `plugin.json`) or no available runtime is refused with the
+    reason and writes nothing. A row that is blocked and off has its switch
+    disabled.
   - The switch writes `plugins.enabled["<id>"] = true|false` in
-    `settings.json`, preserving every unknown key and the legacy Pomodoro
-    flag. The choice survives package removal and is re-applied when the
+    `settings.json`, preserving every unknown key and the legacy Pomodoro and
+    tool flags. The choice survives package removal and is re-applied when the
     package returns.
-  - Enabling adds the rail entry. An executable plugin's process starts when
-    its page is first selected. A native plugin is loaded into Station on
-    activation, initialized and ticked while active, so its background work
-    runs even when its page is not selected. Disabling stops the process or
-    shuts down and unloads the native library, removes the rail entry and parks
-    page polling; re-enabling brings the rail entry back. An executable plugin
-    still waits for its page selection before starting.
+  - A plugin's manifest `surface` decides where its page lives: the rail by
+    default, or the **Tools** section. Enabling adds that entry. An executable
+    plugin's process starts when its page is first selected. A native plugin
+    is loaded into Station on activation, initialized and ticked while active,
+    so its background work runs even when its page is not selected. Disabling
+    stops the process or shuts down and unloads the native library, removes the
+    entry and parks page polling; re-enabling brings it back. An executable
+    plugin still waits for its page selection before starting.
     - A removed or replaced active package's process is stopped or native
-      session shut down, and its rail entry and page disappear on the next
-      refresh (or immediately on the next beat).
+      session shut down, and its rail/Tools entry and page disappear on the
+      next refresh (or immediately on the next beat).
     - If a required package disappears, a plugin that was active becomes
       blocked, its runtime stops and the row shows the missing packages.
     - A native plugin that cannot be loaded, has an unsupported ABI or fails
-      `init` is blocked with the reason and never reaches the rail. A failure
-      after activation (UI/action/tick) shows an error on the page with
+      `init` is blocked with the reason and never reaches the rail or Tools. A
+      failure after activation (UI/action/tick) shows an error on the page with
       **Retry**, which starts a fresh native session; other plugins keep
       running.
   - The Plugins section has **no Remove action**. Removal is
     `warp-installer packages off <package-id>`.
 - **Settings → Suite apps** holds activation for installed app packages that
   Station has a switch for: **Enable warp-notes** when `app:warp-notes` is
-  installed and **Start SnapIt automatically** on Windows when
-  `app:warp-snapit` is installed. A row exists only while its app package is
-  installed. The saved preferences (`warp_notes.enable_warp_notes`,
-  `snapit.auto_start`) survive removal and reapply when the package is
-  installed again. Apps without a Station activation surface stay installed
-  packages with no row. The old **Enable Pomodoro** row is gone.
+  installed. A row exists only while its app package is installed. The saved
+  preference (`warp_notes.enable_warp_notes`) survives removal and reapplies
+  when the package is installed again. Apps without a Station activation
+  surface stay installed packages with no row. The old **Enable Pomodoro**,
+  **Enable Clipboard Password** and **Start SnapIt automatically** rows are
+  gone; SnapIt's auto-start is a switch on its plugin page under Tools.
 - **Add plugin** (in Settings → Plugins) is the one place Station installs
   something. See [Local plugin folders](#local-plugin-folders-add-plugin).
 
@@ -243,6 +251,83 @@ page was selected; the activation preference and plugin data stay. The page is
 not available when the package is missing or blocked; Settings shows the
 reason.
 
+### Tools and the first-party tool plugins
+
+The five former built-in tools are first-party native plugins from this
+repository's `plugins/<id>` crates, installed and updated through Warp
+Installer like Pomodoro:
+
+| Plugin | Manifest | Data under `~/.warp/station/plugin-data/<id>/` |
+| --- | --- | --- |
+| `formatters` | `surface: "tools"` | session-only history/state; no persistent file |
+| `clipboard-password` | `surface: "tools"` | `settings.json`: `{"schema_version":1,"encoded_password":"<base64>"\|null}` |
+| `nuget-local` | `surface: "tools"` | `settings.json`: `watch_folder`, `filter`, `file_copy_delay_ms`, `count_reset_interval_seconds` |
+| `snapit` | `surface: "tools"`, `platforms: ["windows"]`, `requires: ["app:warp-snapit"]` | `settings.json`: `{"schema_version":1,"auto_start":false}`; layouts and engine settings stay in `~/.warp/snapit/` |
+| `keep-awake` | `surface: "tools"`, `platforms: ["windows"]` | `settings.json`: `{"schema_version":1,"enabled":false}` |
+
+- **Tools section.** The rail entry and `WARP_STATION_PAGE=tools` are kept. The
+  list is the active `surface: "tools"` plugins, ordered by the old fixed
+  order — Formatters, Clipboard Password, NuGet Package Manager, SnapIt, Keep
+  Awake — then any other active tool plugins by canonical package id. Rows
+  show the plugin's `name` and `description` (`tool-<plugin-id>` selector; the
+  old dynamic hints now live in each page's `status` block). The first active
+  tool is selected initially; the last choice is kept while it stays active;
+  if it is disabled, removed or blocked, the selection falls back to the first
+  active tool. With no active tool the list says `No tools enabled` and the
+  detail says `No tools enabled — install or enable tool plugins in Settings →
+  Plugins.`. Tool plugins never appear in the rail (`rail_plugins` returns only
+  `surface: "rail"`).
+- **Page cache.** One page entity per tool plugin is kept while Tools is open,
+  so switching tools keeps unsent edits and scroll positions; a plugin that
+  stops being active loses its cached page. A selected native plugin gets a `ui`
+  request on selection (SnapIt re-reads its layouts there). The local poll runs
+  only while Tools is selected and the window is active and visible; the
+  Store's native actor keeps ticking in the background.
+- **Legacy open hook.** `WARP_STATION_TOOLS_OPEN=formatters|nuget|clipboard|snapit|keep-awake`
+  still opens Tools with the matching plugin selected; the old names map
+  `nuget` → `nuget-local` and `clipboard` → `clipboard-password`. If the target
+  is not active, the first active tool is selected.
+
+### Retired tool settings
+
+The old `nuget_local`, `clipboard_password`, `snapit` and `keep_awake` sections
+of `~/.warp/station/settings.json` are optional legacy inputs, like
+`pomodoro`: they are read when a file already carries them, preserved
+(including unknown fields) on save, and never added to a clean file. A clean
+install has no such sections, so the five tool plugins default to enabled.
+
+When `plugins.enabled.<id>` has no entry and the matching section exists, its
+old activation switch applies:
+
+| Plugin | Legacy activation key |
+| --- | --- |
+| `clipboard-password` | `clipboard_password.enable_clipboard_password` |
+| `nuget-local` | `nuget_local.enable_nuget` |
+
+`formatters`, `snapit` and `keep-awake` have no legacy activation switch and
+are enabled by default (subject to package/platform/requirements checks).
+Pomodoro's rule is unchanged.
+
+**One-time seeding.** The first time an installed, healthy, enabled tool plugin
+is about to start and its own `plugin-data/<id>/settings.json` does not exist,
+Station writes the old data into it atomically:
+
+| Plugin | Seeded legacy values | Plugin file shape (`schema_version: 1`) |
+| --- | --- | --- |
+| `formatters` | — (no persisted settings) | — |
+| `clipboard-password` | `clipboard_password.encrypted_password` | `{"schema_version":1,"encoded_password":"<base64>"\|null}` |
+| `nuget-local` | `watch_folder`, `nuget_package_filter`, `file_copy_delay_ms`, `count_reset_interval_seconds` | `{"schema_version":1,"watch_folder":null\|"...","filter":"*.nupkg","file_copy_delay_ms":2000,"count_reset_interval_seconds":60}` |
+| `snapit` | `snapit.auto_start` | `{"schema_version":1,"auto_start":false}` |
+| `keep-awake` | `keep_awake.enabled` | `{"schema_version":1,"enabled":false}` |
+
+Only after the seed is safely on disk does Station clear the consumed data
+fields (leaving the sections and activation bools for the fallback, and
+preserving unknown fields). A write failure leaves the old data in place and
+the plugin starts with its defaults; a plugin that has no legacy section, or
+whose own settings file already exists, is never seeded (user data is never
+overwritten). Seeding happens once; disabling or removing a plugin keeps both
+its data and its activation preference.
+
 ### Legacy and removed behavior
 
 Existing settings keep their meaning:
@@ -263,6 +348,12 @@ Existing settings keep their meaning:
 - The Suite apps **Enable Pomodoro** row (and the old fixed rich Pomodoro page)
   is removed; Pomodoro's activation switch is the row in Plugins and its page
   is rendered from the native screen.
+- The retired `nuget_local`, `clipboard_password`, `snapit` and `keep_awake`
+  sections are optional legacy inputs, not added to a clean file. Their
+  fallback activation, one-time seeding and the removed **Enable Clipboard
+  Password** / **Start SnapIt automatically** rows are described under
+  [Retired tool settings](#retired-tool-settings) and
+  [Tools and the first-party tool plugins](#tools-and-the-first-party-tool-plugins).
 - `WARP_STATION_PAGE=pomodoro` still selects the Pomodoro section on launch,
   but only while the installed `plugin:pomodoro` package is active; otherwise
   Station falls back to Repositories.
@@ -321,7 +412,9 @@ Native library plugin (built from a Cargo cdylib package):
 | Field | Required | Rule |
 | --- | --- | --- |
 | `schema_version` | yes | Only `1` is accepted; any other version is rejected with a clear error. |
-| `id` | yes | Lowercase ASCII slug: `a-z`, `0-9`, single hyphens, no leading/trailing hyphen, at most 40 characters. Bare id; the package registry stores it as `plugin:<id>`. `pomodoro` is reserved for the first-party package. |
+| `id` | yes | Lowercase ASCII slug: `a-z`, `0-9`, single hyphens, no leading/trailing hyphen, at most 40 characters. Bare id; the package registry stores it as `plugin:<id>`. `pomodoro`, `formatters`, `clipboard-password`, `nuget-local`, `snapit` and `keep-awake` are reserved for first-party packages. |
+| `surface` | no | Where an active plugin's page lives: `"rail"` (default) or `"tools"`. Any other value is rejected. |
+| `platforms` | no | Non-empty, duplicate-free array of `linux` and/or `windows`; absent means both. A package that does not support the current platform stays installed and visible with an explicit activation block (`plugin '<id>' is not available on <platform>`) and is not built or published for that platform. |
 | `name` | yes | Trimmed, non-empty display name for the rail and page title. |
 | `description` | no | Defaults to empty; trimmed; shown under the page title. |
 | `version` | yes | Trimmed, non-empty version text. It is displayed and recorded; Station does not use it for update decisions. |
@@ -655,6 +748,7 @@ void warp_plugin_free(WarpPluginBuffer response);
 {"method": "init", "params": {"plugin_id": "pomodoro", "package_dir": "...", "data_dir": "..."}}
 {"method": "ui", "params": {}}
 {"method": "invoke", "params": {"action": "primary", "value": null, "now_ms": 1790000000000}}
+{"method": "invoke", "params": {"action": "run", "value": null, "inputs": {"text": "hello"}, "now_ms": 1790000000000}}
 {"method": "tick", "params": {"now_ms": 1790000000000}}
 {"method": "shutdown", "params": {}}
 ```
@@ -663,7 +757,7 @@ void warp_plugin_free(WarpPluginBuffer response);
 | --- | --- | --- |
 | `init` | `plugin_id`, `package_dir`, `data_dir` strings | `null` — load persisted state; `data_dir` is created by Station. |
 | `ui` | none | `{"blocks": [...]}` — current screen, no side effects. |
-| `invoke` | `action`, optional `value` (number for a field, boolean for a switch, absent/null for a button), `now_ms` | `{"blocks": [...]}` — screen after the interaction. |
+| `invoke` | `action`, optional `value` (number for a field, boolean for a switch, string for an `inputs` commit, absent/null for a button), optional `inputs` (map of every visible input field id to its current text), `now_ms` | `{"blocks": [...]}` — screen after the interaction. The `inputs` map is present only while the screen has an `inputs` block; older plugins never receive it. |
 | `tick` | `now_ms` | `{"blocks": [...]}` — screen after advancing timers to host time. |
 | `shutdown` | none | `null` — save state and release resources. |
 
@@ -685,7 +779,9 @@ not reach the rail.
 
 ### Native screen blocks
 
-The screen is `{"blocks": [...]}`. It uses the four executable-plugin blocks
+The screen is `{"blocks": [...], "header_actions": [...]}`; `header_actions`
+is optional and draws the same action items as an `actions` block beside the
+page title, with the busy indicator. It uses the four executable-plugin blocks
 above (`markdown`, `list`, `status`, `actions`) with the same item types, plus
 these host controls:
 
@@ -696,13 +792,26 @@ these host controls:
 | `fields` | `items`: `{id, label, value, min, max, suffix?}`; numeric values | Labelled numeric inputs (Station's `InputState` pattern); a committed change sends `invoke` with the field id and number. |
 | `switches` | `items`: `{id, label, value}`; boolean values | Kit switch rows; a toggle sends `invoke` with the switch id and boolean. |
 | `section` | `title` (required string), `description?`, `blocks` | A host card/section grouping; one level only. |
+| `inputs` | `items`: `{id, value, kind?, label?, placeholder?, rows?, mask_toggle?}`; `kind` is `text` (default), `multiline` or `password`; `rows` is 1..=20 for `multiline` only (default 6); `mask_toggle` is boolean for `password` only | Text, mono multiline or masked fields (with an optional show/hide button). Enter submits single-line/password and multiline fields; Shift+Enter inserts a newline in `multiline`. The field id is the action and its current text the `value`; the live text of every input also travels in the `inputs` map of any other action. Blur sends nothing and reverts an unsent edit to the plugin's latest value; a background tick never overwrites a focused dirty field; a response replaces the field (even to clear it) unless the user already typed again. Selector `native-input-<id>`. |
+| `choices` | `style`: `segmented` (default) or `list`; `items`: `{id, label, description?, selected?}`; at most one selected | A segmented strip or quiet selection rows. Picking sends `invoke` with the item id and `null`. |
+| `gallery` | `items`: `{id, label, description?, selected?, figure?}`; `figure` is `{width, height, rects:[{x,y,width,height}]}` with finite positive size and at most 64 finite non-negative rects; at most one selected | Proportional preview cards; picking sends `invoke` with the item id and `null`. |
+| `diagram` | `width`, `height`, `rects` (same figure rules) | A large proportional preview of the same geometry. |
+| `log` | `lines`: newest-first strings; `empty?` | A monospace, vertically scrollable box with a height cap; `empty` shows when `lines` is empty. |
+| `rows` | `items`: `{id, title, subtitle?, badge?, tone?, selected?, action?, buttons?: [{id, label, disabled?}]}` | Quiet rows with a one-line title, optional subtitle/badge/selected highlight and small trailing text buttons. Clicking a row with `action` sends `invoke {action, value:null}`; a button sends its own id. |
 
-All interaction ids (`actions`, `fields`, `switches`) share one namespace and
-must be non-empty and unique across the screen. While an `invoke` is in
-flight the interactive controls are disabled; a background tick does not
-overwrite the field the user is currently editing. Values return to
-interactive state after the response or error. `display`/`metrics` are
-presentation only; `fields` values are checked against `min..=max`.
+Actions do not receive the live text until they are clicked or the field is
+submitted (the `inputs` map travels with the `invoke`), so a plugin cannot
+compute an input-dependent `disabled` state while the user types; keep such
+actions enabled and validate blank input inside the action. `disabled` is for
+state the plugin itself owns (for example Copy when no password is stored).
+
+All interaction ids (`header_actions`, `actions`, `fields`, `switches`,
+`inputs`, `choices`, `gallery`, `rows` and row buttons) share one namespace and
+must be non-empty and unique across the screen. While an `invoke` is in flight
+the interactive controls are disabled; a background tick does not overwrite the
+field the user is currently editing. Values return to interactive state after
+the response or error. `display`/`metrics` are presentation only; `fields`
+values are checked against `min..=max`.
 
 ### Effects
 
@@ -715,10 +824,30 @@ validates:
   does not suppress it.
 - `{"type": "alert"}` — play the bundled alert chime at the fixed default
   level through the kit.
+- `{"type": "toast", "message": "...", "kind": "info"|"success"|"error"}` — show
+  an in-app Station notice (the old tool pages' toasts). `kind` defaults to
+  `info`. It is not a desktop notification, ignores the focus gate, and shows
+  even while the page is not selected.
+- `{"type": "hotkey", "action": "<action id>", "enabled": true|false}` — claim
+  or release the system-wide Ctrl+Shift+V for this plugin. While claimed, a
+  trigger sends `invoke {action, value: null}` to that plugin and applies its
+  screen and effects. A plugin session ending (disabled, removed, crashed,
+  quit) or `enabled: false` releases the claim. One plugin can own the binding
+  at a time: a second plugin's claim is rejected with a host error toast, and a
+  registration failure (for example no Hyprland or the key already taken)
+  releases the owner and shows a host error toast. The OS path is kept: Linux's
+  Hyprland bind still runs `warp-station --copy-clipboard-password` (a ping to
+  the running instance's UNIX socket), and Windows uses `RegisterHotKey`. The
+  trigger no longer copies anything itself: the armed plugin action copies and
+  posts its own `toast`, so Clipboard Password's copy must work unfocused (Linux
+  `wl-copy`, Windows raw clipboard write).
 
 The plugin decides when to request effects (Pomodoro gates them on its own
 desktop-notification and alert-sound settings); Station does not invent timer
-events. Effects requested while the page is hidden still execute.
+events. `toast`/`hotkey` requested while the page is hidden still execute.
+Platform actions other than `toast` are not effects: a plugin that writes the
+clipboard, starts the SnapIt engine or toggles Keep Awake does that work itself
+and reports failures on its own screen/toast.
 
 ## Logging and debugging
 
@@ -804,13 +933,18 @@ Useful fixture controls:
   answer so probes can observe busy controls. Any other action id is echoed
   in the next view.
 - Native probes also exercise package updates/removals, activation, session
-  cleanup, timer ticks/effects and the real `plugins/pomodoro` artifact
-  (built into a private test target directory and loaded from a scratch
-  package). The
+  cleanup, timer ticks/effects, the new native blocks/inputs/toast/hotkey
+  effects, and the real `plugins/pomodoro` and `plugins/<tool>` artifacts
+  (built into private test target directories and loaded from scratch
+  packages). The
   app-level probe helpers live in `tests/plugin_probe.rs`,
-  `tests/settings_probe.rs` and `tests/pomodoro_probe.rs`; they build package
-  records directly through `warpui_kit_platform::packages` rather than calling
-  a real Installer for the Station-side scenarios.
+  `tests/tools_probe.rs`, `tests/settings_probe.rs` and
+  `tests/pomodoro_probe.rs`; they build package records directly through
+  `warpui_kit_platform::packages` rather than calling a real Installer for the
+  Station-side scenarios. `tests/fixtures/native_plugin/` also has a
+  `*toolkit*` id mode that renders every new block and emits the new effects;
+  `tools_probe` uses scratch `wl-copy`/`dotnet` scripts on PATH so no probe
+  touches the real clipboard or CLI.
 
 The end-to-end cross-repo contract (fixture channel → `warp-installer
 packages on/off` → Station reads the registry and activation) is covered by

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "keep-awake",
+  "name": "Keep Awake",
+  "description": "Holds the system and the display awake",
+  "version": "1.0.0",
+  "surface": "tools",
+  "platforms": ["windows"],
+  "library": { "windows": "lib/keep_awake.dll" },
+  "abi_version": 1
+}

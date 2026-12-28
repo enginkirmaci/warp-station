@@ -14,7 +14,7 @@
 //! what its requirements are.
 
 use crate::paths::AppPaths;
-use crate::plugin::manifest::{PluginManifest, PluginRuntimeKind};
+use crate::plugin::manifest::{PluginManifest, PluginRuntimeKind, PluginSurface};
 use crate::plugin::native::NativeLaunch;
 use crate::plugin::{PluginError, PluginLaunch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -243,6 +243,8 @@ pub struct PluginPackage {
     pub app_backed: bool,
     /// The manifest's `window` capability.
     pub window: bool,
+    /// Where an active plugin's page lives: the rail or the Tools list.
+    pub surface: PluginSurface,
     /// Why this package cannot be activated, when its record or manifest is
     /// broken. The record's metadata stays in the view so Settings can show the
     /// error row.
@@ -267,6 +269,7 @@ impl PluginPackage {
             library: None,
             app_backed: false,
             window: false,
+            surface: PluginSurface::Rail,
             error: None,
         };
 
@@ -301,6 +304,7 @@ impl PluginPackage {
                     package.description = manifest.description;
                     package.version = manifest.version;
                     package.window = manifest.window;
+                    package.surface = manifest.surface;
                 }
                 return package;
             }
@@ -309,6 +313,7 @@ impl PluginPackage {
         package.description = manifest.description.clone();
         package.version = manifest.version.clone();
         package.window = manifest.window;
+        package.surface = manifest.surface;
         package.runtime = manifest.runtime_kind();
         package.app_backed = package.runtime == PluginRuntimeKind::AppBacked;
         package.requires =
@@ -318,6 +323,10 @@ impl PluginPackage {
                 "plugin.json id '{}' does not match package '{}'",
                 manifest.id, record.id
             ));
+            return package;
+        }
+        if !manifest.is_available_here() {
+            package.error = Some(manifest.unavailable_error().message().to_string());
             return package;
         }
         match package.runtime {
@@ -545,6 +554,7 @@ mod tests {
             library: None,
             app_backed: false,
             window: false,
+            surface: PluginSurface::Rail,
             error: None,
         }
     }
@@ -800,5 +810,122 @@ mod tests {
             err.message().contains("not a native library plugin"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_plugin_for_another_platform_parses_but_blocks_with_the_platform_reason() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roots = PluginRoots {
+            install_root: dir.path().join("plugins"),
+            data_root: dir.path().join("plugin-data"),
+        };
+        let package_dir = roots.package_dir("snapit");
+        fs::create_dir_all(&package_dir).expect("create package dir");
+        let other = if cfg!(target_os = "windows") {
+            "linux"
+        } else {
+            "windows"
+        };
+        let library = if other == "windows" {
+            "lib/snapit.dll"
+        } else {
+            "lib/libsnapit.so"
+        };
+        let manifest = json!({
+            "schema_version": 1,
+            "id": "snapit",
+            "name": "SnapIt",
+            "description": "Snap windows into zone layouts",
+            "version": "1.0.0",
+            "surface": "tools",
+            "platforms": [other],
+            "library": { other: library },
+            "abi_version": 1
+        });
+        fs::write(
+            package_dir.join(PLUGIN_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).expect("manifest JSON"),
+        )
+        .expect("write manifest");
+        let mut record = PackageRecord::new(
+            PackageId::plugin("snapit").expect("plugin id"),
+            "SnapIt",
+            "1.0.0",
+            "linux-x64",
+            warpui_kit_platform::packages::PackageSource::Channel {
+                channel: "stable".into(),
+            },
+        );
+        record.install_dir = Some(package_dir.clone());
+
+        let view = PluginPackage::from_record(&record, &roots);
+
+        let here = if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let error = view.error.as_deref().expect("platform blocker");
+        assert_eq!(error, format!("plugin 'snapit' is not available on {here}"));
+        assert_eq!(view.surface, PluginSurface::Tools);
+        assert_eq!(view.runtime, PluginRuntimeKind::NativeLibrary);
+        assert!(view.library.is_none());
+        let snapshot = PackageSnapshot::at(dir.path().join("packages.json"));
+        assert_eq!(view.activation_blocker(&snapshot).as_deref(), Some(error));
+        assert!(view.native_launch(dir.path().join("plugin-cache")).is_err());
+    }
+
+    #[test]
+    fn a_tools_surface_package_exposes_its_surface() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roots = PluginRoots {
+            install_root: dir.path().join("plugins"),
+            data_root: dir.path().join("plugin-data"),
+        };
+        let package_dir = roots.package_dir("formatters");
+        fs::create_dir_all(&package_dir).expect("create package dir");
+        let platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let library = if platform == "windows" {
+            "lib/formatters.dll"
+        } else {
+            "lib/libformatters.so"
+        };
+        let manifest = json!({
+            "schema_version": 1,
+            "id": "formatters",
+            "name": "Formatters",
+            "description": "Base64 and case conversion",
+            "version": "1.0.0",
+            "surface": "tools",
+            "library": { platform: library },
+            "abi_version": 1
+        });
+        fs::write(
+            package_dir.join(PLUGIN_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).expect("manifest JSON"),
+        )
+        .expect("write manifest");
+        fs::create_dir_all(package_dir.join("lib")).expect("create lib dir");
+        fs::write(package_dir.join(library), b"native library bytes").expect("write library");
+        let mut record = PackageRecord::new(
+            PackageId::plugin("formatters").expect("plugin id"),
+            "Formatters",
+            "1.0.0",
+            "linux-x64",
+            warpui_kit_platform::packages::PackageSource::Channel {
+                channel: "stable".into(),
+            },
+        );
+        record.install_dir = Some(package_dir);
+
+        let view = PluginPackage::from_record(&record, &roots);
+
+        assert!(view.is_healthy(), "{:?}", view.error);
+        assert_eq!(view.surface, PluginSurface::Tools);
+        assert_eq!(view.runtime_kind(), PluginRuntimeKind::NativeLibrary);
     }
 }

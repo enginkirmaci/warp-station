@@ -24,18 +24,20 @@ use crate::theme;
 use crate::ui::{A11y as _, neutral_button, primary_button, status_spinner};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, ElementId, Entity, FontWeight, ScrollHandle, SharedString, Window, div, px,
+    AnyElement, Context, ElementId, Entity, FontWeight, MouseButton, ScrollHandle, SharedString,
+    Window, div, px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::switch::Switch;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use warp_station_core::plugin::{
-    NativeActionValue, NativeBlock, NativeField, NativeMetric, NativeScreen, NativeSwitch,
-    PluginAction, PluginActionKind, PluginBlock, PluginError, PluginListItem, PluginSession,
-    PluginTone, PluginView,
+    NativeActionValue, NativeBlock, NativeChoice, NativeChoiceStyle, NativeField, NativeFigure,
+    NativeGalleryItem, NativeInput, NativeInputKind, NativeMetric, NativeRect, NativeRow,
+    NativeScreen, NativeSwitch, PluginAction, PluginActionKind, PluginBlock, PluginError,
+    PluginListItem, PluginSession, PluginSurface, PluginTone, PluginView,
 };
 use warpui_kit_core::{field, settings as kit_settings, shell};
 
@@ -50,12 +52,17 @@ const BUILT_IN_PLUGIN_IDS: &[&str] = &[crate::store::plugins::POMODORO_PLUGIN_ID
 /// How often the live view is refreshed while the page is on screen.
 const POLL: Duration = Duration::from_secs(1);
 
-/// The active plugins that own a generic rail entry and embedded page.
+/// The active plugins that own a generic rail entry and embedded page. Tool
+/// plugins (`surface: "tools"`) live only in the Tools section, never in the
+/// rail; Pomodoro owns its dedicated rail entry and is rendered separately.
 pub fn rail_plugins(store: &Store) -> Vec<InstalledPlugin> {
     store
         .active_plugins()
         .into_iter()
-        .filter(|plugin| !BUILT_IN_PLUGIN_IDS.contains(&plugin.id()))
+        .filter(|plugin| {
+            plugin.package.surface == warp_station_core::plugin::PluginSurface::Rail
+                && !BUILT_IN_PLUGIN_IDS.contains(&plugin.id())
+        })
         .cloned()
         .collect()
 }
@@ -640,12 +647,25 @@ fn render_view(view: &PluginView, busy: bool, cx: &mut Context<PluginPage>) -> A
 }
 
 fn render_markdown(prefix: &str, block_key: &str, text: &str) -> AnyElement {
+    render_markdown_for(prefix, block_key, text, false)
+}
+
+/// Markdown block with the Tools section's quieter body text for plain-text
+/// notes (the clipboard help, the NuGet watch hint, the Formatters "Recent"
+/// label), matching the pre-plugin tool pages.
+fn render_markdown_for(prefix: &str, block_key: &str, text: &str, quiet: bool) -> AnyElement {
     let selector = format!("{prefix}-block-markdown-{block_key}");
-    div()
+    let mut block = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .w_full()
-        .min_w_0()
+        .min_w_0();
+    if quiet {
+        block = block
+            .text_size(px(theme::font_meta()))
+            .text_color(theme::text_dim());
+    }
+    block
         .child(crate::ui::markdown::text_view_markdown(
             ElementId::Name(format!("{prefix}-markdown-{block_key}").into()),
             SharedString::from(text.to_string()),
@@ -880,6 +900,34 @@ struct NativeFieldState {
     revert_requested: bool,
 }
 
+/// The text entity behind one `inputs` item: a single-line `InputState` or a
+/// multiline `TextareaState`.
+enum NativeInputEntity {
+    Single(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+
+/// One text, multiline or password field's editable state. The plugin owns the
+/// value; the host keeps the user's uncommitted text and sends it with every
+/// invoke until the plugin's answer replaces it.
+struct NativeInputState {
+    input: NativeInputEntity,
+    kind: NativeInputKind,
+    /// The last text the plugin's screen carried for this field.
+    plugin_text: String,
+    /// The user changed the text and no answer has replaced it yet.
+    dirty: bool,
+    /// The text sent with the most recent invoke, so the matching screen
+    /// answer (even an empty one that clears the field) can replace it unless
+    /// the user typed again meanwhile.
+    last_sent: Option<String>,
+    /// Blurred with an unsent edit: revert to the plugin's value once the
+    /// gesture ends inside this page (a button click first collects the live
+    /// text into its invoke, so Run/Save/Start Watch see it). Switching tools
+    /// or sections cancels the revert so the cached page keeps the draft.
+    revert_pending: bool,
+}
+
 /// The generic native screen page: one active native plugin's validated
 /// declarative screen rendered with Station's own controls. The Store owns the
 /// loaded library, the background tick and the effects; this page only renders
@@ -901,6 +949,11 @@ pub struct NativePluginPage {
     seen_generation: u64,
     seen_busy: bool,
     fields: HashMap<String, NativeFieldState>,
+    inputs: HashMap<String, NativeInputState>,
+    /// The fields' texts captured on the page's last mouse-down: a button click
+    /// can blur a field (reverting its unsent edit) before the click handler
+    /// runs, and the action must still receive the text the user typed.
+    click_inputs: Option<BTreeMap<String, String>>,
     scroll: ScrollHandle,
 }
 
@@ -928,6 +981,8 @@ impl NativePluginPage {
             seen_generation,
             seen_busy,
             fields: HashMap::new(),
+            inputs: HashMap::new(),
+            click_inputs: None,
             scroll: ScrollHandle::default(),
         }
     }
@@ -937,11 +992,54 @@ impl NativePluginPage {
         &self.plugin_id
     }
 
+    /// Whether this page belongs to a `surface: "tools"` plugin, which uses
+    /// the Tools section's denser reading-width layout.
+    fn is_tool_surface(&self, cx: &Context<Self>) -> bool {
+        self.store
+            .read(cx)
+            .installed_plugin(&self.plugin_id)
+            .is_some_and(|plugin| plugin.package.surface == PluginSurface::Tools)
+    }
+
     /// The window tells the page when its section is on screen: the poll loop
     /// starts on the rising edge and parks on the falling one.
     pub fn set_section_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            // Leaving the page (another tool, another section) is not a blur
+            // the user sees: the cached page keeps its unsent drafts for when
+            // it comes back. A later in-page gesture or invoke still decides
+            // their fate.
+            self.click_inputs = None;
+            for state in self.inputs.values_mut() {
+                state.revert_pending = false;
+            }
+        }
         self.section_active = active;
         self.refresh_active(cx);
+    }
+
+    /// Revert every field that blurred with an unsent edit. Runs when the
+    /// current in-page gesture ends (mouse up / another field focused) and no
+    /// invoke took the live text.
+    fn apply_pending_reverts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for state in self.inputs.values_mut() {
+            if !std::mem::take(&mut state.revert_pending) {
+                continue;
+            }
+            if state.last_sent.is_some() {
+                continue;
+            }
+            state.dirty = false;
+            let plugin_text = state.plugin_text.clone();
+            match &state.input {
+                NativeInputEntity::Single(input) => {
+                    input.update(cx, |input, cx| input.set_value(plugin_text, window, cx));
+                }
+                NativeInputEntity::Multi(input) => {
+                    input.update(cx, |input, cx| input.set_value(plugin_text, window, cx));
+                }
+            }
+        }
     }
 
     /// The window reports its focus and visibility from the compositor's own
@@ -1037,11 +1135,248 @@ impl NativePluginPage {
         }
         let plugin_id = self.plugin_id.clone();
         let action = action.to_string();
+        // Every invoke carries the current text of the screen's `inputs`
+        // fields, so a button (Run, Save, Start Watch) sees what the user
+        // typed even without pressing Enter in the field first. A screen with
+        // no inputs sends an empty map (no `inputs` parameter on the wire).
+        let pressed = self.click_inputs.take();
+        let mut inputs = BTreeMap::new();
+        for (id, state) in &mut self.inputs {
+            let text = pressed
+                .as_ref()
+                .and_then(|map| map.get(id).cloned())
+                .unwrap_or_else(|| match &state.input {
+                    NativeInputEntity::Single(input) => input.read(cx).value().to_string(),
+                    NativeInputEntity::Multi(input) => input.read(cx).value().to_string(),
+                });
+            state.last_sent = Some(text.clone());
+            state.revert_pending = false;
+            inputs.insert(id.clone(), text);
+        }
         self.store.update(cx, |store, cx| {
-            let _ = store.invoke_native_plugin(&plugin_id, &action, value);
+            let _ = store.invoke_native_plugin_with_inputs(&plugin_id, &action, value, inputs);
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Enter in a text/password/multiline field commits that field's current
+    /// text: the field id is the action and the text is the value.
+    fn commit_input(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        let Some(text) = self.inputs.get(id).map(|state| match &state.input {
+            NativeInputEntity::Single(input) => input.read(cx).value().to_string(),
+            NativeInputEntity::Multi(input) => input.read(cx).value().to_string(),
+        }) else {
+            return;
+        };
+        self.invoke_action(id, NativeActionValue::Text(text), cx);
+    }
+
+    /// Remember every field's live text at the start of a mouse press, before
+    /// a click can blur and revert a dirty field, so the button that receives
+    /// the click still sends what the user typed.
+    fn capture_click_inputs(&mut self, cx: &mut Context<Self>) {
+        let mut captured = BTreeMap::new();
+        for (id, state) in &self.inputs {
+            let text = match &state.input {
+                NativeInputEntity::Single(input) => input.read(cx).value().to_string(),
+                NativeInputEntity::Multi(input) => input.read(cx).value().to_string(),
+            };
+            captured.insert(id.clone(), text);
+        }
+        if !captured.is_empty() {
+            self.click_inputs = Some(captured);
+        }
+    }
+
+    fn input_event(
+        &mut self,
+        id: &str,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                // A real edit invalidates any mouse-down snapshot from a
+                // previous gesture that never completed.
+                self.click_inputs = None;
+                if let Some(state) = self.inputs.get_mut(id) {
+                    state.dirty = true;
+                    state.revert_pending = false;
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } => {
+                let multiline = self
+                    .inputs
+                    .get(id)
+                    .is_some_and(|state| state.kind == NativeInputKind::Multiline);
+                // Shift+Enter is the multiline newline, not a commit.
+                if *shift && multiline {
+                    return;
+                }
+                self.commit_input(id, cx);
+            }
+            InputEvent::Focus => {
+                self.click_inputs = None;
+                if let Some(state) = self.inputs.get_mut(id) {
+                    state.revert_pending = false;
+                }
+                self.apply_pending_reverts(window, cx);
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                // Blur sends no invoke. The field stays dirty until the
+                // current in-page gesture ends: a button click first collects
+                // the live text into its invoke (Run/Save/Start Watch see
+                // what the user typed), and a click on empty page space or
+                // another field reverts it to the plugin's latest value.
+                // Switching tools or sections cancels the revert instead, so
+                // the cached page keeps unsent drafts. A commit already in
+                // flight keeps its text until the answer replaces it.
+                if let Some(state) = self.inputs.get_mut(id) {
+                    if state.last_sent.is_some() {
+                        return;
+                    }
+                    state.dirty = true;
+                    state.revert_pending = true;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Bring every text/password/multiline field in line with the plugin's
+    /// latest screen. Uncommitted text is never overwritten by a tick; the
+    /// answer to an invoke replaces the text that invoke sent (even while the
+    /// field is focused), so a plugin can clear an input after Run/Save.
+    fn sync_inputs(
+        &mut self,
+        screen: &NativeScreen,
+        _busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        collect_native_inputs(&screen.blocks, &mut items);
+        let ids: BTreeSet<String> = items.iter().map(|item| item.id.clone()).collect();
+        self.inputs.retain(|id, _| ids.contains(id));
+        for item in items {
+            self.sync_input(item, window, cx);
+        }
+    }
+
+    fn sync_input(&mut self, item: &NativeInput, window: &mut Window, cx: &mut Context<Self>) {
+        let recreate = match self.inputs.get(&item.id) {
+            Some(state) => state.kind != item.kind,
+            None => true,
+        };
+        if recreate {
+            let plugin_text = item.value.clone();
+            let placeholder = item.placeholder.clone();
+            let kind = item.kind;
+            let entity = match kind {
+                NativeInputKind::Multiline => NativeInputEntity::Multi(cx.new(|cx| {
+                    let mut state = TextareaState::new(window, cx).submit_on_enter(true);
+                    if let Some(placeholder) = placeholder.as_deref() {
+                        state = state.placeholder(placeholder.to_string());
+                    }
+                    if !plugin_text.is_empty() {
+                        state = state.default_value(plugin_text.clone());
+                    }
+                    state
+                })),
+                kind => NativeInputEntity::Single(cx.new(|cx| {
+                    let mut state = InputState::new(window, cx);
+                    if let Some(placeholder) = placeholder.as_deref() {
+                        state = state.placeholder(placeholder.to_string());
+                    }
+                    if !plugin_text.is_empty() {
+                        state = state.default_value(plugin_text.clone());
+                    }
+                    if kind == NativeInputKind::Password {
+                        state = state.masked(true);
+                    }
+                    state
+                })),
+            };
+            let sub_id = item.id.clone();
+            match &entity {
+                NativeInputEntity::Single(input) => {
+                    cx.subscribe_in(
+                        input,
+                        window,
+                        move |page: &mut NativePluginPage,
+                              _: &Entity<InputState>,
+                              event: &InputEvent,
+                              window,
+                              cx: &mut Context<NativePluginPage>| {
+                            page.input_event(&sub_id, event, window, cx);
+                        },
+                    )
+                    .detach();
+                }
+                NativeInputEntity::Multi(input) => {
+                    cx.subscribe_in(
+                        input,
+                        window,
+                        move |page: &mut NativePluginPage,
+                              _: &Entity<TextareaState>,
+                              event: &InputEvent,
+                              window,
+                              cx: &mut Context<NativePluginPage>| {
+                            page.input_event(&sub_id, event, window, cx);
+                        },
+                    )
+                    .detach();
+                }
+            }
+            self.inputs.insert(
+                item.id.clone(),
+                NativeInputState {
+                    input: entity,
+                    kind: item.kind,
+                    plugin_text,
+                    dirty: false,
+                    last_sent: None,
+                    revert_pending: false,
+                },
+            );
+        }
+        let Some(state) = self.inputs.get_mut(&item.id) else {
+            return;
+        };
+        state.plugin_text = item.value.clone();
+        let current = match &state.input {
+            NativeInputEntity::Single(input) => input.read(cx).value().to_string(),
+            NativeInputEntity::Multi(input) => input.read(cx).value().to_string(),
+        };
+        let apply = match state.last_sent.take() {
+            Some(sent) => {
+                if current == sent {
+                    state.dirty = false;
+                    current != state.plugin_text
+                } else {
+                    false
+                }
+            }
+            None => !state.dirty && current != state.plugin_text,
+        };
+        if apply {
+            let next = state.plugin_text.clone();
+            match &state.input {
+                NativeInputEntity::Single(input) => {
+                    input.update(cx, |input, cx| input.set_value(next, window, cx));
+                }
+                NativeInputEntity::Multi(input) => {
+                    input.update(cx, |input, cx| input.set_value(next, window, cx));
+                }
+            }
+        }
     }
 
     fn field_event(&mut self, id: &str, event: &InputEvent, cx: &mut Context<Self>) {
@@ -1243,7 +1578,12 @@ impl NativePluginPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut column = div().flex().flex_col().gap_4().w_full();
+        let is_tool = self.is_tool_surface(cx);
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(if is_tool { px(12.) } else { px(16.) })
+            .w_full();
         for (index, block) in screen.blocks.iter().enumerate() {
             let block_key = index.to_string();
             column = column.child(self.render_native_block(&block_key, block, busy, window, cx));
@@ -1260,7 +1600,9 @@ impl NativePluginPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match block {
-            NativeBlock::Markdown { text } => render_markdown("native", block_key, text),
+            NativeBlock::Markdown { text } => {
+                render_markdown_for("native", block_key, text, self.is_tool_surface(cx))
+            }
             NativeBlock::List { items } => render_list("native", block_key, items, busy, cx),
             NativeBlock::Status { label, tone } => render_status("native", block_key, label, *tone),
             NativeBlock::Actions { items } => render_actions("native", block_key, items, busy, cx),
@@ -1275,6 +1617,24 @@ impl NativePluginPage {
             NativeBlock::Section { .. } => {
                 self.render_native_section(block_key, block, busy, window, cx)
             }
+            NativeBlock::Inputs { items } => {
+                self.render_native_inputs(block_key, items, busy, window, cx)
+            }
+            NativeBlock::Choices { style, items } => {
+                self.render_native_choices(block_key, *style, items, busy, window, cx)
+            }
+            NativeBlock::Gallery { items } => {
+                self.render_native_gallery(block_key, items, busy, cx)
+            }
+            NativeBlock::Diagram {
+                width,
+                height,
+                rects,
+            } => render_native_diagram(block_key, *width, *height, rects),
+            NativeBlock::Log { lines, empty } => {
+                render_native_log(block_key, lines, empty.as_deref())
+            }
+            NativeBlock::Rows { items } => self.render_native_rows(block_key, items, busy, cx),
         }
     }
 
@@ -1314,7 +1674,9 @@ impl NativePluginPage {
                     .child(description.to_string()),
             );
         }
-        let mut column = div().flex().flex_col().gap_4().w_full();
+        let is_tool = self.is_tool_surface(cx);
+        let inner_gap = if is_tool { px(8.) } else { px(16.) };
+        let mut column = div().flex().flex_col().gap(inner_gap).w_full();
         for (index, block) in blocks.iter().enumerate() {
             let child_key = format!("{block_key}-{index}");
             column = column.child(self.render_native_block(&child_key, block, busy, window, cx));
@@ -1323,10 +1685,10 @@ impl NativePluginPage {
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .w_full()
-            .p_4()
+            .p(if is_tool { px(12.) } else { px(16.) })
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(inner_gap)
             .child(header)
             .child(column)
             .into_any_element()
@@ -1389,6 +1751,382 @@ impl NativePluginPage {
         }
         column.into_any_element()
     }
+
+    fn render_native_inputs(
+        &mut self,
+        block_key: &str,
+        items: &[NativeInput],
+        busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let block_selector = format!("native-block-inputs-{block_key}");
+        let mut column = div()
+            .debug_selector(move || block_selector.clone())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3();
+        for item in items {
+            let Some(state) = self.inputs.get(&item.id) else {
+                continue;
+            };
+            let id = item.id.clone();
+            let selector = format!("native-input-{id}");
+            let aria = item
+                .label
+                .clone()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let control: AnyElement = match &state.input {
+                NativeInputEntity::Single(input) => {
+                    let input = input.clone();
+                    let mask_toggle = item.kind == NativeInputKind::Password && item.mask_toggle;
+                    let field_id =
+                        ElementId::Name(SharedString::from(format!("native-input-field-{id}")));
+                    let aria_label = aria.clone();
+                    let selector = selector.clone();
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .child(field::custom(field_id, &input, window, cx, move |input| {
+                            let input = input.aria_label(aria_label.clone());
+                            let input = if mask_toggle {
+                                input.mask_toggle()
+                            } else {
+                                input
+                            };
+                            if busy { input.disabled(true) } else { input }
+                        }))
+                        .into_any_element()
+                }
+                NativeInputEntity::Multi(input) => {
+                    let input = input.clone();
+                    let field_id =
+                        ElementId::Name(SharedString::from(format!("native-input-field-{id}")));
+                    let rows = item.rows.unwrap_or(6) as f32;
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            field::mono_area(field_id, &input, window, cx).min_h(px(rows * 22.0)),
+                        )
+                        .into_any_element()
+                }
+            };
+            let row_selector = format!("native-input-row-{id}");
+            let element = match item.label.clone().filter(|label| !label.is_empty()) {
+                Some(label) => {
+                    let row_id = SharedString::from(row_selector.clone());
+                    div()
+                        .id(row_id)
+                        .debug_selector(move || row_selector.clone())
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(theme::font_meta()))
+                                .text_color(theme::text_muted())
+                                .child(label),
+                        )
+                        .child(control)
+                        .into_any_element()
+                }
+                None => control,
+            };
+            column = column.child(element);
+        }
+        column.into_any_element()
+    }
+
+    fn render_native_choices(
+        &mut self,
+        block_key: &str,
+        style: NativeChoiceStyle,
+        items: &[NativeChoice],
+        busy: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let block_selector = format!("native-block-choices-{block_key}");
+        if style == NativeChoiceStyle::Segmented {
+            let this = cx.entity();
+            let choices = items
+                .iter()
+                .map(|choice| {
+                    kit_settings::Choice::new(
+                        SharedString::from(choice.id.clone()),
+                        SharedString::from(choice.label.clone()),
+                        choice.selected,
+                    )
+                })
+                .collect();
+            let segmented = kit_settings::segmented("native-choice", choices, move |key, _, cx| {
+                this.update(cx, |page: &mut NativePluginPage, cx| {
+                    page.invoke_action(key.as_ref(), NativeActionValue::Null, cx);
+                });
+            });
+            return div()
+                .debug_selector(move || block_selector.clone())
+                .self_start()
+                .when(busy, |d| d.opacity(0.5))
+                .child(segmented)
+                .into_any_element();
+        }
+        let selector = block_selector.clone();
+        let mut card = shell::card()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .py_1();
+        for choice in items {
+            let id = choice.id.clone();
+            let row_selector = format!("native-choice-row-{}", choice.id);
+            let label = choice.label.clone();
+            let selected = choice.selected;
+            let mut row = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2p5()
+                .when(selected, |row| row.bg(theme::accent_soft()))
+                .when(!busy, |row| {
+                    row.cursor_pointer()
+                        .hover(|style| style.bg(theme::raised()))
+                })
+                .when(!busy, |row| {
+                    let id = id.clone();
+                    row.on_click(cx.listener(move |page: &mut NativePluginPage, _, _, cx| {
+                        page.invoke_action(&id, NativeActionValue::Null, cx);
+                    }))
+                })
+                .when(!busy, |row| row.a11y_button(label.clone()))
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .text_color(theme::text())
+                        .child(label.clone()),
+                );
+            if let Some(description) = choice.description.as_ref().filter(|text| !text.is_empty()) {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(description.clone()),
+                );
+            }
+            card = card.child(row);
+        }
+        card.into_any_element()
+    }
+
+    fn render_native_gallery(
+        &mut self,
+        block_key: &str,
+        items: &[NativeGalleryItem],
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let block_selector = format!("native-block-gallery-{block_key}");
+        let mut row = div()
+            .debug_selector(move || block_selector.clone())
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_2();
+        for item in items {
+            let id = item.id.clone();
+            let selector = format!("native-gallery-{}", item.id);
+            let label = item.label.clone();
+            let selected = item.selected;
+            let mut card = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .a11y_toggle(label.clone(), selected)
+                .test_support()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if selected {
+                    theme::accent()
+                } else {
+                    theme::line_strong()
+                })
+                .when(selected, |card| card.bg(theme::accent_soft()))
+                .when(!busy, |card| {
+                    card.cursor_pointer()
+                        .hover(|style| style.bg(theme::raised()))
+                })
+                .when(busy, |card| card.opacity(0.5));
+            if let Some(figure) = &item.figure {
+                card = card.child(render_native_figure(
+                    format!("native-gallery-figure-{}", item.id),
+                    figure,
+                    52.,
+                    30.,
+                    theme::text_muted(),
+                ));
+            }
+            card = card.child(
+                div()
+                    .text_size(px(theme::font_control()))
+                    .text_color(theme::text())
+                    .child(label.clone()),
+            );
+            if let Some(description) = item.description.as_ref().filter(|text| !text.is_empty()) {
+                card = card.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_dim())
+                        .child(description.clone()),
+                );
+            }
+            if !busy {
+                card = card.on_click(cx.listener(move |page: &mut NativePluginPage, _, _, cx| {
+                    page.invoke_action(&id, NativeActionValue::Null, cx);
+                }));
+            }
+            row = row.child(card);
+        }
+        row.into_any_element()
+    }
+
+    fn render_native_rows(
+        &mut self,
+        block_key: &str,
+        items: &[NativeRow],
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let block_selector = format!("native-block-rows-{block_key}");
+        let selector = block_selector.clone();
+        let mut card = shell::card()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .py_1();
+        for (index, row_item) in items.iter().enumerate() {
+            let row_selector = format!("native-row-{}", row_item.id);
+            let title_selector = format!("native-row-title-{}", row_item.id);
+            let action = row_item
+                .action
+                .clone()
+                .filter(|action| !action.trim().is_empty());
+            let clickable = action.is_some() && !busy;
+            let mut row = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2p5()
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(theme::border_light())
+                })
+                .when(row_item.selected, |row| row.bg(theme::raised()))
+                .when(clickable, |row| {
+                    row.cursor_pointer()
+                        .hover(|style| style.bg(theme::raised()))
+                })
+                .child(
+                    div()
+                        .debug_selector(move || title_selector.clone())
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(SharedString::from(theme::code_font()))
+                        .text_color(theme::text())
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(row_item.title.clone()),
+                );
+            if let Some(subtitle) = row_item.subtitle.as_ref().filter(|text| !text.is_empty()) {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(subtitle.clone()),
+                );
+            }
+            if let Some(badge) = row_item.badge.as_ref().filter(|text| !text.is_empty()) {
+                let tone = tone_color(row_item.tone);
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .bg(theme::tint(tone))
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tone)
+                        .child(badge.clone()),
+                );
+            }
+            for button in &row_item.buttons {
+                let button_id = button.id.clone();
+                let enabled = !busy && !button.disabled;
+                let button_selector = format!("native-row-button-{}", button.id);
+                let label = button.label.clone();
+                let element = div()
+                    .id(SharedString::from(format!(
+                        "native-row-button-{}",
+                        button.id
+                    )))
+                    .debug_selector(move || button_selector.clone())
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .px_1p5()
+                    .py_0p5()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(if enabled {
+                        theme::text_muted()
+                    } else {
+                        theme::text_faint()
+                    })
+                    .when(enabled, |div| {
+                        div.cursor_pointer()
+                            .a11y_button(label.clone())
+                            .hover(|style| {
+                                style.bg(theme::hover_bg()).text_color(theme::accent_ink())
+                            })
+                            .on_click(cx.listener(move |page: &mut NativePluginPage, _, _, cx| {
+                                // A row button is its own action; the click must
+                                // not bubble into the row's action too.
+                                cx.stop_propagation();
+                                page.invoke_action(&button_id, NativeActionValue::Null, cx);
+                            }))
+                    })
+                    .child(label);
+                row = row.child(element);
+            }
+            if clickable && let Some(action) = action {
+                row = row
+                    .a11y_button(row_item.title.clone())
+                    .on_click(cx.listener(move |page: &mut NativePluginPage, _, _, cx| {
+                        page.invoke_action(&action, NativeActionValue::Null, cx);
+                    }));
+            }
+            card = card.child(row);
+        }
+        card.into_any_element()
+    }
 }
 
 impl ScreenHost for NativePluginPage {
@@ -1428,6 +2166,7 @@ impl Render for NativePluginPage {
             && let Some(update) = &update
         {
             self.sync_fields(&update.screen, busy, window, cx);
+            self.sync_inputs(&update.screen, busy, window, cx);
         }
         let content: AnyElement = match &status {
             Some(NativePluginStatus::Error { message }) => native_error_state(message, !busy, cx),
@@ -1473,6 +2212,27 @@ impl Render for NativePluginPage {
                     .child("Working…"),
             );
         }
+        let header_actions: Vec<PluginAction> = match (&status, &update) {
+            (Some(NativePluginStatus::Ready), Some(update)) => update.screen.header_actions.clone(),
+            _ => Vec::new(),
+        };
+        if !header_actions.is_empty() {
+            title_row = title_row.child(div().flex_1()).child(
+                div()
+                    .debug_selector(|| "native-header-actions".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(render_actions(
+                        "native",
+                        "header",
+                        &header_actions,
+                        busy,
+                        cx,
+                    )),
+            );
+        }
         let mut head = div()
             .flex_shrink_0()
             .flex()
@@ -1490,27 +2250,44 @@ impl Render for NativePluginPage {
                     .child(description),
             );
         }
-        div()
+        let is_tool = self.is_tool_surface(cx);
+        let mut page = div()
             .id("native-page")
             .debug_selector(|| "native-page".into())
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .p(px(shell::DETAIL_PADDING))
-            .child(head)
-            .child(
-                div()
-                    .id("native-page-body")
-                    .debug_selector(|| "native-page-body".into())
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(content),
-            )
+            .gap(if is_tool { px(12.) } else { px(16.) })
+            .p(px(shell::DETAIL_PADDING));
+        if is_tool {
+            page = page.max_w(px(shell::READING_WIDTH + 2. * shell::DETAIL_PADDING));
+        }
+        page.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|page: &mut NativePluginPage, _, _, cx| {
+                page.capture_click_inputs(cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|page: &mut NativePluginPage, _, window, cx| {
+                page.apply_pending_reverts(window, cx);
+                page.click_inputs = None;
+            }),
+        )
+        .child(head)
+        .child(
+            div()
+                .id("native-page-body")
+                .debug_selector(|| "native-page-body".into())
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(content),
+        )
     }
 }
 
@@ -1522,6 +2299,139 @@ fn collect_native_fields<'a>(blocks: &'a [NativeBlock], out: &mut Vec<&'a Native
             _ => {}
         }
     }
+}
+
+fn collect_native_inputs<'a>(blocks: &'a [NativeBlock], out: &mut Vec<&'a NativeInput>) {
+    for block in blocks {
+        match block {
+            NativeBlock::Inputs { items } => out.extend(items.iter()),
+            NativeBlock::Section { blocks, .. } => collect_native_inputs(blocks, out),
+            _ => {}
+        }
+    }
+}
+
+fn render_native_log(block_key: &str, lines: &[String], empty: Option<&str>) -> AnyElement {
+    let selector = format!("native-block-log-{block_key}");
+    let id = SharedString::from(selector.clone());
+    let mut container = div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .min_h(px(72.))
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .rounded_md()
+        .bg(theme::card())
+        .border_1()
+        .border_color(theme::hairline())
+        .p_2();
+    if lines.is_empty() {
+        let empty_text = empty.unwrap_or_default().to_string();
+        let empty_selector = format!("native-log-empty-{block_key}");
+        container = container.child(
+            div()
+                .id(SharedString::from(empty_selector.clone()))
+                .debug_selector(move || empty_selector.clone())
+                .role(gpui::Role::Status)
+                .aria_label(empty_text.clone())
+                .test_support()
+                .text_size(px(theme::font_body()))
+                .font_family(SharedString::from(theme::code_font()))
+                .text_color(theme::text_faint())
+                .child(empty_text),
+        );
+    } else {
+        for (index, line) in lines.iter().enumerate() {
+            let line_selector = format!("native-log-line-{block_key}-{index}");
+            let line_id = SharedString::from(line_selector.clone());
+            container = container.child(
+                div()
+                    .id(line_id)
+                    .debug_selector(move || line_selector.clone())
+                    .aria_label(line.clone())
+                    .test_support()
+                    .text_size(px(theme::font_meta()))
+                    .font_family(SharedString::from(theme::code_font()))
+                    .text_color(theme::text_dim())
+                    .child(line.clone()),
+            );
+        }
+    }
+    container.into_any_element()
+}
+
+fn render_native_diagram(
+    block_key: &str,
+    width: f64,
+    height: f64,
+    rects: &[NativeRect],
+) -> AnyElement {
+    let figure = NativeFigure {
+        width,
+        height,
+        rects: rects.to_vec(),
+    };
+    render_native_figure(
+        format!("native-diagram-{block_key}"),
+        &figure,
+        720.,
+        400.,
+        theme::accent_ink(),
+    )
+}
+
+fn render_native_figure(
+    selector: String,
+    figure: &NativeFigure,
+    max_width: f32,
+    max_height: f32,
+    line: gpui::Rgba,
+) -> AnyElement {
+    let (frame_width, frame_height) = if figure.width > 0.0 && figure.height > 0.0 {
+        let scale =
+            (f64::from(max_width) / figure.width).min(f64::from(max_height) / figure.height);
+        (
+            (figure.width * scale) as f32,
+            (figure.height * scale) as f32,
+        )
+    } else {
+        (max_width, max_height)
+    };
+    let (sx, sy) = if figure.width > 0.0 && figure.height > 0.0 {
+        (
+            f64::from(frame_width) / figure.width,
+            f64::from(frame_height) / figure.height,
+        )
+    } else {
+        (1.0, 1.0)
+    };
+    let mut frame = div()
+        .debug_selector(move || selector.clone())
+        .relative()
+        .flex_shrink_0()
+        .w(px(frame_width))
+        .h(px(frame_height))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme::line_strong())
+        .bg(theme::well())
+        .overflow_hidden();
+    for rect in &figure.rects {
+        frame = frame.child(
+            div()
+                .absolute()
+                .left(px((rect.x * sx) as f32))
+                .top(px((rect.y * sy) as f32))
+                .w(px(((rect.width * sx) as f32).max(1.)))
+                .h(px(((rect.height * sy) as f32).max(1.)))
+                .bg(line),
+        );
+    }
+    frame.into_any_element()
 }
 
 fn format_native_number(value: f64) -> String {

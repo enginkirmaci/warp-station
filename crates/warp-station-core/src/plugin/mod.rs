@@ -14,13 +14,16 @@ mod process;
 mod ui;
 
 pub use manifest::{
-    MAX_PLUGIN_ID_LEN, NATIVE_PLUGIN_ABI_VERSION, PLUGIN_MANIFEST_FILE,
-    PLUGIN_MANIFEST_SCHEMA_VERSION, PluginManifest, PluginRuntimeKind, RESERVED_PLUGIN_ID,
+    FIRST_PARTY_PLUGIN_IDS, MAX_PLUGIN_ID_LEN, NATIVE_PLUGIN_ABI_VERSION, PLUGIN_MANIFEST_FILE,
+    PLUGIN_MANIFEST_SCHEMA_VERSION, PluginManifest, PluginRuntimeKind, PluginSurface,
+    RESERVED_PLUGIN_ID, is_reserved_plugin_id,
 };
 pub use native::{
-    NATIVE_MAX_RESPONSE_BYTES, NativeActionValue, NativeBlock, NativeEffect, NativeField,
-    NativeLaunch, NativeMetric, NativeScreen, NativeScreenUpdate, NativeSession, NativeSeverity,
-    NativeSwitch, clear_plugin_cache, sweep_plugin_cache,
+    NATIVE_MAX_RESPONSE_BYTES, NativeActionValue, NativeBlock, NativeChoice, NativeChoiceStyle,
+    NativeEffect, NativeField, NativeFigure, NativeGalleryItem, NativeInput, NativeInputKind,
+    NativeLaunch, NativeMetric, NativeRect, NativeRow, NativeRowButton, NativeScreen,
+    NativeScreenUpdate, NativeSession, NativeSeverity, NativeSwitch, NativeToastKind,
+    clear_plugin_cache, sweep_plugin_cache,
 };
 pub use packages::{PackageSnapshot, PluginActivation, PluginPackage, PluginRoots, RegistryState};
 pub use process::{PLUGIN_REQUEST_TIMEOUT, PLUGIN_STOP_GRACE, PluginLaunch, PluginSession};

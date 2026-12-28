@@ -1,0 +1,20 @@
+[package]
+name = "nuget-local"
+version = "1.0.0"
+edition = "2024"
+description = "NuGet Package Manager native plugin for Warp Station"
+license = "GPL-3.0"
+publish = false
+
+# One library target that is both loadable as a native plugin (`cdylib`) and
+# linkable by this crate's unit tests (`rlib`). The plugin is its own Cargo
+# package with its own lockfile; it is not a workspace member of Station.
+[lib]
+name = "nuget_local"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Only JSON and the standard library: no UI toolkit, no host binary, no async
+# runtime and no network dependency.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

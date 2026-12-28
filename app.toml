@@ -16,6 +16,7 @@ surface drives the headless Warp Agent runtime's protocol-4 loopback door
 beside the registered warp-agent GUI on demand without opening a window;
 window actions ensure the host and launch/attach the GUI, and the titlebar
 tile launches/focuses the GUI directly. Also launches warp-notes with
---store/--repo/--root/--note and reads the same ~/.warp/snapit settings
-warp-snapit does. Linux deliverable: warp-station alone.
+--store/--repo/--root/--note and reads the same ~/.warp/snapit layouts
+warp-snapit does; the two settings files are warp-snapit's own. Linux
+deliverable: warp-station alone.
 """

@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use warp_station_core::plugin::{
-    PackageId, PluginAction, PluginActionKind, PluginBlock, PluginListItem, PluginManifest,
-    PluginRuntimeKind, PluginTone, PluginView,
+    FIRST_PARTY_PLUGIN_IDS, PackageId, PluginAction, PluginActionKind, PluginBlock, PluginListItem,
+    PluginManifest, PluginRuntimeKind, PluginSurface, PluginTone, PluginView,
+    is_reserved_plugin_id,
 };
 
 fn test_platform() -> &'static str {
@@ -922,4 +923,139 @@ fn plugin_manifest_rejects_native_manifests_for_local_install() {
     app_backed
         .validate_local_install()
         .expect("app-backed manifests still add locally unless reserved");
+}
+
+#[test]
+fn plugin_manifest_surface_defaults_to_rail_and_accepts_tools() {
+    let default = PluginManifest::parse(&valid_manifest("bin/example").to_string())
+        .expect("default manifest");
+    assert_eq!(default.surface, PluginSurface::Rail);
+
+    let mut raw = valid_manifest("bin/example");
+    raw["surface"] = json!("tools");
+    let tools = PluginManifest::parse(&raw.to_string()).expect("tools surface");
+    assert_eq!(tools.surface, PluginSurface::Tools);
+
+    raw["surface"] = json!("rail");
+    let rail = PluginManifest::parse(&raw.to_string()).expect("rail surface");
+    assert_eq!(rail.surface, PluginSurface::Rail);
+}
+
+#[test]
+fn plugin_manifest_rejects_an_unknown_surface() {
+    let mut raw = valid_manifest("bin/example");
+    raw["surface"] = json!("sidebar");
+    let err = PluginManifest::parse(&raw.to_string()).expect_err("invalid surface");
+    let message = err.to_string();
+    assert!(message.contains("surface"), "{message}");
+    assert!(message.contains("sidebar"), "{message}");
+}
+
+#[test]
+fn plugin_manifest_platforms_default_to_both_and_accept_windows_only() {
+    let default = PluginManifest::parse(&valid_manifest("bin/example").to_string())
+        .expect("default manifest");
+    assert_eq!(default.platforms, ["linux", "windows"]);
+    assert!(default.supports_platform("linux"));
+    assert!(default.supports_platform("windows"));
+    assert!(default.is_available_here());
+
+    let mut raw = valid_manifest("bin/example");
+    raw["platforms"] = json!(["windows"]);
+    let windows = PluginManifest::parse(&raw.to_string()).expect("windows-only manifest");
+    assert_eq!(windows.platforms, ["windows"]);
+    assert!(!windows.supports_platform("linux"));
+}
+
+#[test]
+fn plugin_manifest_rejects_empty_duplicate_or_unknown_platforms() {
+    for (platforms, needle) in [
+        (json!([]), "at least one"),
+        (json!(["linux", "linux"]), "more than once"),
+        (json!(["macos"]), "macos"),
+    ] {
+        let mut raw = valid_manifest("bin/example");
+        raw["platforms"] = platforms;
+        let err = PluginManifest::parse(&raw.to_string()).expect_err("invalid platforms");
+        let message = err.to_string();
+        assert!(
+            message.contains("platforms") || message.contains("platform"),
+            "{message}"
+        );
+        assert!(message.contains(needle), "{message}");
+    }
+}
+
+#[test]
+fn an_executable_manifest_for_another_platform_parses_but_is_unavailable() {
+    let mut raw = valid_manifest("bin/example");
+    raw["executable"] = executable_map(other_platform(), "bin/example");
+    raw["platforms"] = json!([other_platform()]);
+    let manifest = PluginManifest::parse(&raw.to_string()).expect("other-platform manifest");
+    assert_eq!(manifest.platforms, [other_platform()]);
+    assert!(!manifest.is_available_here());
+
+    let err = manifest
+        .executable_path(Path::new("/tmp"))
+        .expect_err("unavailable executable");
+    let message = err.to_string();
+    assert!(message.contains("not available on"), "{message}");
+    assert!(message.contains(test_platform()), "{message}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("example");
+    write_package(&package, &raw);
+    let loaded = PluginManifest::from_package(&package).expect("no runtime file required here");
+    assert!(!loaded.is_available_here());
+
+    let local = app_backed_manifest(&["app:other"]);
+    let manifest = PluginManifest::parse(&local.to_string()).expect("local manifest");
+    manifest
+        .validate_local_install()
+        .expect("non-reserved local manifest");
+}
+
+#[test]
+fn a_native_manifest_for_another_platform_parses_without_a_local_library() {
+    let mut raw = native_manifest();
+    raw["id"] = json!("snapit");
+    raw["platforms"] = json!([other_platform()]);
+    raw["library"] = if other_platform() == "windows" {
+        json!({"windows": "lib/snapit.dll"})
+    } else {
+        json!({"linux": "lib/libsnapit.so"})
+    };
+    let manifest = PluginManifest::parse(&raw.to_string()).expect("other-platform native manifest");
+    assert_eq!(manifest.runtime_kind(), PluginRuntimeKind::NativeLibrary);
+    assert!(!manifest.is_available_here());
+    let err = manifest
+        .library_path(Path::new("/tmp"))
+        .expect_err("unavailable library");
+    assert!(err.to_string().contains("not available on"), "{err}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package = dir.path().join("snapit");
+    write_package(&package, &raw);
+    let loaded = PluginManifest::from_package(&package).expect("no local library required");
+    assert!(!loaded.is_available_here());
+}
+
+#[test]
+fn every_first_party_plugin_id_is_reserved_for_local_install() {
+    assert!(is_reserved_plugin_id("pomodoro"));
+    for id in FIRST_PARTY_PLUGIN_IDS {
+        assert!(is_reserved_plugin_id(id), "{id}");
+        let mut raw = valid_manifest("bin/example");
+        raw["id"] = json!(id);
+        let manifest =
+            PluginManifest::parse(&raw.to_string()).unwrap_or_else(|err| panic!("{id}: {err}"));
+        let err = manifest
+            .validate_local_install()
+            .expect_err("local install must reject a first-party id");
+        assert_eq!(
+            err.to_string(),
+            format!("plugin id '{id}' is reserved for a built-in plugin")
+        );
+    }
+    assert!(!is_reserved_plugin_id("example-plugin"));
 }

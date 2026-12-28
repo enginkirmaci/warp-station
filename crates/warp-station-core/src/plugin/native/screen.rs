@@ -47,6 +47,119 @@ pub struct NativeSwitch {
     pub value: bool,
 }
 
+/// The text kind of one `inputs` item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeInputKind {
+    #[default]
+    Text,
+    Multiline,
+    Password,
+}
+
+/// One text, multiline or password field in a screen's `inputs` block.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeInput {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub value: String,
+    #[serde(default)]
+    pub kind: NativeInputKind,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub rows: Option<u32>,
+    #[serde(default)]
+    pub mask_toggle: bool,
+}
+
+/// How a `choices` block is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeChoiceStyle {
+    #[default]
+    Segmented,
+    List,
+}
+
+/// One option in a `choices` block.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+/// One filled rectangle in a diagram, in the figure's own units.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A proportional preview geometry: the frame size and its filled rectangles.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFigure {
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub rects: Vec<NativeRect>,
+}
+
+/// One selectable thumbnail card in a `gallery` block.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGalleryItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub figure: Option<NativeFigure>,
+}
+
+/// One small trailing button in a `rows` item.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRowButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// One interactive row in a `rows` block.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRow {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub tone: PluginTone,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub buttons: Vec<NativeRowButton>,
+}
+
 /// One block of a native screen. The four process-protocol blocks share its
 /// exact JSON and item types; the remaining blocks are the native host
 /// controls.
@@ -87,6 +200,31 @@ pub enum NativeBlock {
         description: Option<String>,
         blocks: Vec<NativeBlock>,
     },
+    Inputs {
+        items: Vec<NativeInput>,
+    },
+    Choices {
+        #[serde(default)]
+        style: NativeChoiceStyle,
+        items: Vec<NativeChoice>,
+    },
+    Gallery {
+        items: Vec<NativeGalleryItem>,
+    },
+    Diagram {
+        width: f64,
+        height: f64,
+        #[serde(default)]
+        rects: Vec<NativeRect>,
+    },
+    Log {
+        lines: Vec<String>,
+        #[serde(default)]
+        empty: Option<String>,
+    },
+    Rows {
+        items: Vec<NativeRow>,
+    },
 }
 
 /// A validated native plugin screen: an ordered list of closed blocks.
@@ -94,6 +232,9 @@ pub enum NativeBlock {
 #[serde(deny_unknown_fields)]
 pub struct NativeScreen {
     pub blocks: Vec<NativeBlock>,
+    /// Optional buttons drawn in the page header beside the title.
+    #[serde(default)]
+    pub header_actions: Vec<PluginAction>,
 }
 
 impl NativeScreen {
@@ -118,6 +259,9 @@ impl NativeScreen {
 
     fn validate(&self) -> Result<(), PluginError> {
         let mut ids = BTreeSet::new();
+        for action in &self.header_actions {
+            validate_interaction_id("header action", &action.id, &mut ids)?;
+        }
         validate_blocks(&self.blocks, 0, &mut ids)
     }
 }
@@ -134,6 +278,46 @@ pub enum NativeEffect {
         severity: NativeSeverity,
     },
     Alert {},
+    Toast {
+        message: String,
+        #[serde(default)]
+        kind: NativeToastKind,
+    },
+    Hotkey {
+        action: String,
+        enabled: bool,
+    },
+}
+
+/// The in-app toast tone a plugin asks for; omitted means `info`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeToastKind {
+    #[default]
+    Info,
+    Success,
+    Error,
+}
+
+impl NativeEffect {
+    /// The value checks a parsed effect still needs before the host applies
+    /// it (serde checks shape and types only).
+    pub(crate) fn validate(&self) -> Result<(), PluginError> {
+        match self {
+            NativeEffect::Toast { message, .. } => {
+                if message.trim().is_empty() {
+                    return Err(PluginError::new("toast message must not be empty"));
+                }
+            }
+            NativeEffect::Hotkey { action, .. } => {
+                if action.trim().is_empty() {
+                    return Err(PluginError::new("hotkey action must not be empty"));
+                }
+            }
+            NativeEffect::Notify { .. } | NativeEffect::Alert {} => {}
+        }
+        Ok(())
+    }
 }
 
 /// Severity of a notification effect; omitted means `info`.
@@ -194,6 +378,66 @@ fn validate_blocks(
                 }
                 validate_blocks(blocks, depth + 1, ids)?;
             }
+            NativeBlock::Inputs { items } => {
+                for input in items {
+                    validate_interaction_id("input", &input.id, ids)?;
+                    validate_input(input)?;
+                }
+            }
+            NativeBlock::Choices { items, .. } => {
+                let mut selected = 0;
+                for choice in items {
+                    validate_interaction_id("choice", &choice.id, ids)?;
+                    if choice.selected {
+                        selected += 1;
+                    }
+                }
+                if selected > 1 {
+                    return Err(invalid_screen(
+                        "choices block allows at most one selected item",
+                    ));
+                }
+            }
+            NativeBlock::Gallery { items } => {
+                let mut selected = 0;
+                for item in items {
+                    validate_interaction_id("gallery item", &item.id, ids)?;
+                    if item.selected {
+                        selected += 1;
+                    }
+                    if let Some(figure) = &item.figure {
+                        validate_figure(figure)?;
+                    }
+                }
+                if selected > 1 {
+                    return Err(invalid_screen(
+                        "gallery block allows at most one selected item",
+                    ));
+                }
+            }
+            NativeBlock::Diagram {
+                width,
+                height,
+                rects,
+            } => {
+                validate_figure(&NativeFigure {
+                    width: *width,
+                    height: *height,
+                    rects: rects.clone(),
+                })?;
+            }
+            NativeBlock::Log { .. } => {}
+            NativeBlock::Rows { items } => {
+                for row in items {
+                    validate_interaction_id("row", &row.id, ids)?;
+                    if let Some(action) = &row.action {
+                        validate_interaction_id("row action", action, ids)?;
+                    }
+                    for button in &row.buttons {
+                        validate_interaction_id("row button", &button.id, ids)?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -209,8 +453,61 @@ fn validate_interaction_id(
     }
     if !ids.insert(id.to_string()) {
         return Err(invalid_screen(format!(
-            "duplicate action id {id:?}; actions, fields and switches share one namespace"
+            "duplicate interaction id {id:?}; every interaction id shares one namespace"
         )));
+    }
+    Ok(())
+}
+
+fn validate_input(input: &NativeInput) -> Result<(), PluginError> {
+    if let Some(rows) = input.rows {
+        if input.kind != NativeInputKind::Multiline {
+            return Err(invalid_screen(format!(
+                "input {:?} may declare rows only for a multiline input",
+                input.id
+            )));
+        }
+        if !(1..=20).contains(&rows) {
+            return Err(invalid_screen(format!(
+                "input {:?} rows {rows} is outside 1..=20",
+                input.id
+            )));
+        }
+    }
+    if input.mask_toggle && input.kind != NativeInputKind::Password {
+        return Err(invalid_screen(format!(
+            "input {:?} may declare mask_toggle only for a password input",
+            input.id
+        )));
+    }
+    Ok(())
+}
+
+fn validate_figure(figure: &NativeFigure) -> Result<(), PluginError> {
+    if !figure.width.is_finite() || !figure.height.is_finite() {
+        return Err(invalid_screen("figure width and height must be finite"));
+    }
+    if figure.width <= 0.0 || figure.height <= 0.0 {
+        return Err(invalid_screen(
+            "figure width and height must be greater than zero",
+        ));
+    }
+    if figure.rects.len() > 64 {
+        return Err(invalid_screen("figure accepts at most 64 rectangles"));
+    }
+    for rect in &figure.rects {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return Err(invalid_screen("figure rectangles must use finite numbers"));
+        }
+        if rect.x < 0.0 || rect.y < 0.0 || rect.width < 0.0 || rect.height < 0.0 {
+            return Err(invalid_screen(
+                "figure rectangle position and size must not be negative",
+            ));
+        }
     }
     Ok(())
 }
@@ -517,5 +814,205 @@ mod tests {
                 "effect {raw} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_native_screen_parses_the_tools_blocks_and_header_actions() {
+        let raw = serde_json::json!({
+            "header_actions": [
+                {"id": "run", "label": "Run", "kind": "primary"},
+                {"id": "clear", "label": "Clear history"}
+            ],
+            "blocks": [
+                {"type": "choices", "items": [
+                    {"id": "mode-a", "label": "A", "selected": true},
+                    {"id": "mode-b", "label": "B", "description": "second"}
+                ]},
+                {"type": "inputs", "items": [
+                    {"id": "text", "label": "Input", "value": "hello", "kind": "multiline", "placeholder": "Paste", "rows": 6},
+                    {"id": "plain", "value": "p"},
+                    {"id": "password", "value": "", "kind": "password", "mask_toggle": true}
+                ]},
+                {"type": "log", "lines": ["first", "second"], "empty": "Nothing yet"},
+                {"type": "gallery", "items": [
+                    {"id": "layout-0", "label": "Two", "selected": true, "figure": {
+                        "width": 100, "height": 50, "rects": [{"x": 50, "y": 0, "width": 0, "height": 50}]
+                    }},
+                    {"id": "layout-1", "label": "Tall"}
+                ]},
+                {"type": "diagram", "width": 100, "height": 50, "rects": [{"x": 50, "y": 0, "width": 0, "height": 50}]},
+                {"type": "rows", "items": [
+                    {"id": "history-0", "title": "abc", "tone": "success", "action": "history-use-0",
+                     "buttons": [{"id": "history-copy-0", "label": "copy"}]}
+                ]}
+            ]
+        });
+        let screen = NativeScreen::from_value(raw).expect("valid tools screen");
+        assert_eq!(screen.header_actions.len(), 2);
+        assert_eq!(screen.header_actions[0].id, "run");
+        assert_eq!(screen.blocks.len(), 6);
+        match &screen.blocks[0] {
+            NativeBlock::Choices { style, items } => {
+                assert_eq!(*style, NativeChoiceStyle::Segmented);
+                assert_eq!(items.len(), 2);
+                assert!(items[0].selected);
+                assert_eq!(items[1].description.as_deref(), Some("second"));
+            }
+            other => panic!("expected choices, got {other:?}"),
+        }
+        match &screen.blocks[1] {
+            NativeBlock::Inputs { items } => {
+                assert_eq!(items[0].kind, NativeInputKind::Multiline);
+                assert_eq!(items[0].rows, Some(6));
+                assert_eq!(items[1].kind, NativeInputKind::Text);
+                assert_eq!(items[1].rows, None);
+                assert_eq!(items[2].kind, NativeInputKind::Password);
+                assert!(items[2].mask_toggle);
+            }
+            other => panic!("expected inputs, got {other:?}"),
+        }
+        match &screen.blocks[2] {
+            NativeBlock::Log { lines, empty } => {
+                assert_eq!(lines, &["first".to_string(), "second".to_string()]);
+                assert_eq!(empty.as_deref(), Some("Nothing yet"));
+            }
+            other => panic!("expected log, got {other:?}"),
+        }
+        match &screen.blocks[3] {
+            NativeBlock::Gallery { items } => {
+                assert_eq!(items.len(), 2);
+                assert!(items[0].selected);
+                assert!(items[0].figure.is_some());
+                assert!(items[1].figure.is_none());
+            }
+            other => panic!("expected gallery, got {other:?}"),
+        }
+        match &screen.blocks[4] {
+            NativeBlock::Diagram {
+                width,
+                height,
+                rects,
+            } => {
+                assert_eq!((*width, *height), (100.0, 50.0));
+                assert_eq!(rects.len(), 1);
+            }
+            other => panic!("expected diagram, got {other:?}"),
+        }
+        match &screen.blocks[5] {
+            NativeBlock::Rows { items } => {
+                assert_eq!(items[0].action.as_deref(), Some("history-use-0"));
+                assert_eq!(items[0].buttons[0].id, "history-copy-0");
+                assert_eq!(items[0].tone, PluginTone::Success);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        // Defaults: no header actions, empty rows buttons, segmented choices.
+        let bare = NativeScreen::parse(
+            r#"{"blocks":[{"type":"choices","items":[{"id":"a","label":"A"}]},{"type":"diagram","width":1,"height":1},{"type":"log","lines":[]}]}"#,
+        )
+        .expect("defaults");
+        assert!(bare.header_actions.is_empty());
+        assert!(matches!(
+            &bare.blocks[0],
+            NativeBlock::Choices {
+                style: NativeChoiceStyle::Segmented,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_native_screen_rejects_invalid_tools_blocks() {
+        let invalids = [
+            serde_json::json!({"header_actions": [{"id": "", "label": "Run"}], "blocks": []}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x"}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v", "kind": "multiline", "rows": 0}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v", "kind": "multiline", "rows": 21}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v", "kind": "text", "rows": 3}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v", "mask_toggle": true}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v", "kind": "password", "rows": 3}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": 1}]}]}),
+            serde_json::json!({"blocks": [{"type": "choices", "items": [{"id": "a", "label": "A", "selected": true}, {"id": "b", "label": "B", "selected": true}]}]}),
+            serde_json::json!({"blocks": [{"type": "choices", "style": "grid", "items": []}]}),
+            serde_json::json!({"blocks": [{"type": "gallery", "items": [{"id": "a", "label": "A", "selected": true}, {"id": "b", "label": "B", "selected": true}]}]}),
+            serde_json::json!({"blocks": [{"type": "gallery", "items": [{"id": "a", "label": "A", "figure": {"width": 0, "height": 1}}]}]}),
+            serde_json::json!({"blocks": [{"type": "gallery", "items": [{"id": "a", "label": "A", "figure": {"width": 1, "height": 1, "rects": [{"x": -1, "y": 0, "width": 1, "height": 1}]}}]}]}),
+            serde_json::json!({"blocks": [{"type": "diagram", "width": 1, "height": 1, "rects": [{"x": 0, "y": 0, "width": -1, "height": 1}]}]}),
+            serde_json::json!({"blocks": [{"type": "log", "lines": "nope"}]}),
+            serde_json::json!({"blocks": [{"type": "rows", "items": [{"id": "r", "title": "T", "action": " "}]}]}),
+            serde_json::json!({"blocks": [{"type": "rows", "items": [{"id": "r", "title": "T", "buttons": [{"id": "r", "label": "copy"}]}]}]}),
+            serde_json::json!({"blocks": [{"type": "rows", "items": [{"title": "T"}]}]}),
+            serde_json::json!({"blocks": [{"type": "rows", "items": [{"id": "r", "title": "T", "extra": 1}]}]}),
+            serde_json::json!({"blocks": [{"type": "inputs", "items": [{"id": "x", "value": "v"}]}], "header_actions": [{"id": "x", "label": "Run"}]}),
+        ];
+        for raw in invalids {
+            let err = NativeScreen::from_value(raw.clone()).expect_err("invalid tools screen");
+            assert!(
+                err.message().contains("invalid native plugin screen"),
+                "{raw}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn effects_parse_and_validate_the_tools_extensions() {
+        let effects: Vec<NativeEffect> = serde_json::from_value(serde_json::json!([
+            {"type": "toast", "message": "Copied to clipboard"},
+            {"type": "toast", "message": "Saved", "kind": "success"},
+            {"type": "toast", "message": "Failed", "kind": "error"},
+            {"type": "hotkey", "action": "hotkey-copy", "enabled": true},
+            {"type": "hotkey", "action": "hotkey-copy", "enabled": false}
+        ]))
+        .expect("valid effects");
+        assert_eq!(
+            effects[0],
+            NativeEffect::Toast {
+                message: "Copied to clipboard".into(),
+                kind: NativeToastKind::Info,
+            }
+        );
+        assert_eq!(
+            effects[2],
+            NativeEffect::Toast {
+                message: "Failed".into(),
+                kind: NativeToastKind::Error,
+            }
+        );
+        assert_eq!(
+            effects[4],
+            NativeEffect::Hotkey {
+                action: "hotkey-copy".into(),
+                enabled: false,
+            }
+        );
+        for effect in &effects {
+            effect.validate().expect("valid effect values");
+        }
+
+        let invalids = [
+            serde_json::json!([{"type": "toast"}]),
+            serde_json::json!([{"type": "toast", "message": "x", "kind": "loud"}]),
+            serde_json::json!([{"type": "toast", "message": "x", "extra": true}]),
+            serde_json::json!([{"type": "hotkey", "action": "a"}]),
+            serde_json::json!([{"type": "hotkey", "action": "a", "enabled": "yes"}]),
+            serde_json::json!([{"type": "hotkey", "action": "a", "enabled": true, "extra": 1}]),
+        ];
+        for raw in invalids {
+            assert!(
+                serde_json::from_value::<Vec<NativeEffect>>(raw.clone()).is_err(),
+                "effect {raw} must be rejected"
+            );
+        }
+        let blank_toast = NativeEffect::Toast {
+            message: "  ".into(),
+            kind: NativeToastKind::Info,
+        };
+        assert!(blank_toast.validate().is_err());
+        let blank_hotkey = NativeEffect::Hotkey {
+            action: " ".into(),
+            enabled: true,
+        };
+        assert!(blank_hotkey.validate().is_err());
     }
 }

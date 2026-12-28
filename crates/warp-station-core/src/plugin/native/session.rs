@@ -18,6 +18,7 @@
 use crate::plugin::PluginError;
 use crate::plugin::manifest::NATIVE_PLUGIN_ABI_VERSION;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +145,7 @@ enum Command {
     Invoke {
         action: String,
         value: Value,
+        inputs: BTreeMap<String, String>,
         now_ms: u64,
         reply: oneshot::Sender<Result<NativeScreenUpdate, PluginError>>,
     },
@@ -297,10 +299,36 @@ impl NativeSession {
         value: NativeActionValue,
         now_ms: u64,
     ) -> Result<NativeScreenUpdate, PluginError> {
+        self.invoke_with_inputs(action, value, BTreeMap::new(), now_ms)
+            .await
+    }
+
+    /// Send one action with the current text of the screen's `inputs` fields.
+    ///
+    /// `inputs` is carried only for plugins whose screen declares `inputs`
+    /// blocks; an empty map sends no `inputs` parameter at all, so plugins
+    /// written against the original protocol parse the same invoke envelope
+    /// they always did.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty action id, an empty input id, a non-finite
+    /// numeric value, a retired or uninitialized session, or a failed plugin
+    /// response.
+    pub async fn invoke_with_inputs(
+        &self,
+        action: &str,
+        value: NativeActionValue,
+        inputs: BTreeMap<String, String>,
+        now_ms: u64,
+    ) -> Result<NativeScreenUpdate, PluginError> {
         if action.trim().is_empty() {
             return Err(PluginError::new(
                 "native plugin action id must not be empty",
             ));
+        }
+        if inputs.keys().any(|id| id.trim().is_empty()) {
+            return Err(PluginError::new("native plugin input id must not be empty"));
         }
         let value = value.to_json()?;
         let action = action.to_string();
@@ -308,6 +336,7 @@ impl NativeSession {
             .request(|reply| Command::Invoke {
                 action,
                 value,
+                inputs,
                 now_ms,
                 reply,
             })
@@ -671,6 +700,7 @@ fn worker_main(
             Command::Invoke {
                 action,
                 value,
+                inputs,
                 now_ms,
                 reply,
             } => {
@@ -678,7 +708,8 @@ fn worker_main(
                     let _ = reply.send(Err(error));
                     continue;
                 }
-                let request = protocol::invoke_request(&action, &value, now_ms);
+                let request =
+                    protocol::invoke_request_with_inputs(&action, &value, &inputs, now_ms);
                 if !handle_screen(&mut worker, "invoke", request, reply) {
                     break;
                 }

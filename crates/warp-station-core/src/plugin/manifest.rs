@@ -33,6 +33,32 @@ pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// The first-party id reserved for Station's built-in Pomodoro package; local
 /// plugin installation must not use it.
 pub const RESERVED_PLUGIN_ID: &str = "pomodoro";
+/// Every first-party plugin id. Installer packages own these ids; Station's
+/// local Add plugin flow refuses them.
+pub const FIRST_PARTY_PLUGIN_IDS: &[&str] = &[
+    "pomodoro",
+    "formatters",
+    "clipboard-password",
+    "nuget-local",
+    "snapit",
+    "keep-awake",
+];
+/// Where an active plugin's page lives: the rail (default) or the Tools
+/// section's plugin list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginSurface {
+    /// The standard rail entry between Summary and Tools.
+    #[default]
+    Rail,
+    /// Listed and drawn inside the Tools section; no rail entry.
+    Tools,
+}
+
+/// Whether `id` belongs to the first-party plugin set reserved for Installer
+/// packages.
+pub fn is_reserved_plugin_id(id: &str) -> bool {
+    FIRST_PARTY_PLUGIN_IDS.contains(&id)
+}
 /// Longest plugin id accepted, in ASCII bytes.
 pub const MAX_PLUGIN_ID_LEN: usize = 40;
 /// The native plugin ABI version this host understands. Native manifests must
@@ -76,6 +102,13 @@ pub struct PluginManifest {
     /// for a self-contained plugin; non-empty whenever both `executable` and
     /// `library` are absent.
     pub requires: Vec<PackageId>,
+    /// Where an active plugin's page appears. `Tools` plugins are listed in
+    /// the Tools section and take no rail entry.
+    pub surface: PluginSurface,
+    /// The platforms this plugin supports, in manifest order. Absent means
+    /// both Linux and Windows. A manifest whose list does not name the current
+    /// platform parses, but its runtime is unavailable here.
+    pub platforms: Vec<String>,
     pub window: bool,
 }
 
@@ -103,6 +136,10 @@ struct RawManifest {
     abi_version: Option<u32>,
     #[serde(default)]
     requires: Option<Vec<String>>,
+    #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
+    platforms: Option<Vec<String>>,
     #[serde(default)]
     window: bool,
 }
@@ -136,6 +173,11 @@ impl PluginManifest {
         let description = raw.description.unwrap_or_default().trim().to_string();
 
         let requires = validate_requirements(raw.requires, &id)?;
+        let surface = parse_surface(raw.surface)?;
+        let platforms = parse_platforms(raw.platforms)?;
+        let available_here = platform_key()
+            .map(|platform| platforms.iter().any(|entry| entry == platform))
+            .unwrap_or(false);
         if raw.executable.is_some() && raw.library.is_some() {
             return Err(PluginError::new(
                 "plugin.json cannot declare both executable and library",
@@ -149,11 +191,13 @@ impl PluginManifest {
                         "plugin.json abi_version is only allowed with a library",
                     ));
                 }
-                let platform = platform_key()?;
-                if !executable.contains_key(platform) {
-                    return Err(PluginError::new(format!(
-                        "plugin.json has no executable for {platform}"
-                    )));
+                if available_here {
+                    let platform = platform_key()?;
+                    if !executable.contains_key(platform) {
+                        return Err(PluginError::new(format!(
+                            "plugin.json has no executable for {platform}"
+                        )));
+                    }
                 }
                 for (platform, path) in &executable {
                     validate_executable_path(platform, path)?;
@@ -179,11 +223,13 @@ impl PluginManifest {
                         "plugin.json window: true is not allowed for a library plugin",
                     ));
                 }
-                let platform = platform_key()?;
-                if !library.contains_key(platform) {
-                    return Err(PluginError::new(format!(
-                        "plugin.json has no library for {platform}"
-                    )));
+                if available_here {
+                    let platform = platform_key()?;
+                    if !library.contains_key(platform) {
+                        return Err(PluginError::new(format!(
+                            "plugin.json has no library for {platform}"
+                        )));
+                    }
                 }
                 for (platform, path) in &library {
                     validate_library_path(platform, path)?;
@@ -216,6 +262,8 @@ impl PluginManifest {
             library,
             abi_version,
             requires,
+            surface,
+            platforms,
             window: raw.window,
         })
     }
@@ -228,6 +276,11 @@ impl PluginManifest {
     /// [`Self::validate_local_install`].
     pub fn from_package(package_dir: &Path) -> Result<Self, PluginError> {
         let manifest = Self::read_manifest(package_dir)?;
+        if !manifest.is_available_here() {
+            // A package built for another platform declares no runtime file
+            // for this one; resolve it later as an explicit unavailable view.
+            return Ok(manifest);
+        }
         match manifest.runtime_kind() {
             PluginRuntimeKind::Executable => {
                 manifest.executable_path(package_dir)?;
@@ -263,12 +316,36 @@ impl PluginManifest {
                 "native library plugins can only be installed from suite packages",
             ));
         }
-        if self.id == RESERVED_PLUGIN_ID {
+        if is_reserved_plugin_id(&self.id) {
             return Err(PluginError::new(format!(
-                "plugin id '{RESERVED_PLUGIN_ID}' is reserved for a built-in plugin"
+                "plugin id '{}' is reserved for a built-in plugin",
+                self.id
             )));
         }
         Ok(())
+    }
+
+    /// Whether `platform` (`linux` or `windows`) is listed in the manifest's
+    /// `platforms`.
+    pub fn supports_platform(&self, platform: &str) -> bool {
+        self.platforms.iter().any(|entry| entry == platform)
+    }
+
+    /// Whether this manifest declares support for the running platform.
+    pub fn is_available_here(&self) -> bool {
+        platform_key()
+            .map(|platform| self.supports_platform(platform))
+            .unwrap_or(false)
+    }
+
+    /// The clear error for a manifest whose `platforms` does not name this
+    /// platform.
+    pub fn unavailable_error(&self) -> PluginError {
+        let platform = platform_key().unwrap_or("this platform");
+        PluginError::new(format!(
+            "plugin '{}' is not available on {platform}",
+            self.id
+        ))
     }
 
     /// Which runtime source this manifest declares.
@@ -287,6 +364,9 @@ impl PluginManifest {
     /// a regular file, and (on Unix) carry an execute bit. An app-backed
     /// manifest has no executable and returns an error.
     pub fn executable_path(&self, package_dir: &Path) -> Result<PathBuf, PluginError> {
+        if !self.is_available_here() {
+            return Err(self.unavailable_error());
+        }
         let platform = platform_key()?;
         let relative = self.executable.get(platform).ok_or_else(|| {
             PluginError::new(format!("plugin manifest has no executable for {platform}"))
@@ -310,6 +390,9 @@ impl PluginManifest {
     /// name a regular file; no execute bit is required. Executable and
     /// app-backed manifests have no library and return an error.
     pub fn library_path(&self, package_dir: &Path) -> Result<PathBuf, PluginError> {
+        if !self.is_available_here() {
+            return Err(self.unavailable_error());
+        }
         let platform = platform_key()?;
         let relative = self.library.get(platform).ok_or_else(|| {
             PluginError::new(format!("plugin manifest has no library for {platform}"))
@@ -374,6 +457,42 @@ fn platform_key() -> Result<&'static str, PluginError> {
             "plugins are supported on Linux and Windows only",
         ))
     }
+}
+
+fn parse_surface(raw: Option<String>) -> Result<PluginSurface, PluginError> {
+    match raw.as_deref() {
+        None | Some("rail") => Ok(PluginSurface::Rail),
+        Some("tools") => Ok(PluginSurface::Tools),
+        Some(other) => Err(PluginError::new(format!(
+            "plugin.json surface must be \"rail\" or \"tools\", got {other:?}"
+        ))),
+    }
+}
+
+fn parse_platforms(raw: Option<Vec<String>>) -> Result<Vec<String>, PluginError> {
+    let Some(entries) = raw else {
+        return Ok(vec!["linux".to_string(), "windows".to_string()]);
+    };
+    if entries.is_empty() {
+        return Err(PluginError::new(
+            "plugin.json platforms must list at least one of linux, windows",
+        ));
+    }
+    let mut platforms = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry != "linux" && entry != "windows" {
+            return Err(PluginError::new(format!(
+                "plugin.json platform {entry:?} is not supported (expected linux or windows)"
+            )));
+        }
+        if platforms.contains(&entry) {
+            return Err(PluginError::new(format!(
+                "plugin.json platforms lists {entry:?} more than once"
+            )));
+        }
+        platforms.push(entry);
+    }
+    Ok(platforms)
 }
 
 fn required_text(value: Option<String>, field: &str) -> Result<String, PluginError> {

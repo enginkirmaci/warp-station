@@ -1,6 +1,6 @@
 # Spec: Station Plugin Desteği — V1
 
-Durum: onaylandı (2026-12-26)
+Durum: onaylandı (2026-12-26); Tools plugin taşıması ile kısmen değiştirildi (2026-12-27)
 Tarih: 2026-12-26
 Capability map: [spec/capability-map.md](spec/capability-map.md)
 Modüller: `plugin-runtime`, `plugin-ui`, `plugin-settings`, `pomodoro-plugin`
@@ -11,6 +11,14 @@ Modüller: `plugin-runtime`, `plugin-ui`, `plugin-settings`, `pomodoro-plugin`
 > delta'sı ile yürürlüğe girer. Bu spec'in Pomodoro ve plugin runtime'a ilişkin
 > ilgili maddeleri o delta ile değiştirilmiştir; süreç plugin'i sözleşmesi ve
 > diğer yüzeyler bu spec'teki gibi kalır.
+>
+> **Superseded in part (Tools):** [SPEC-tools-plugins.md](SPEC-tools-plugins.md)
+> delta'sı Tools bölümündeki beş aracı (Formatters, Clipboard Password, NuGet
+> Package Manager, SnapIt, Keep Awake) `surface: "tools"` native kütüphane
+> plugin'lerine taşır. Bu spec'teki "SnapIt Tools sayfasında kalır", Suite apps
+> SnapIt satırının kalması ve manifestin `surface`/`platforms` alanlarıyla ilgili
+> ilgili maddeler o delta ile değiştirilmiştir; süreç plugin'i sözleşmesi, rail
+> ve Notes yüzeyleri bu spec'teki gibi kalır.
 
 ## Objective
 
@@ -28,8 +36,9 @@ yoktur. Bu V1, Station'a plugin desteği getirir:
   ayrı bir OS süreci olarak yaşam döngüsünü Station yönetir.
 - Birinci taraf pluginler Station ile gelir. V1'in ilk birinci taraf plugin'i
   Pomodoro'dur ve bugünkü zengin sayfasını, pasif davranışını ve verisini korur.
-- SnapIt bu sürümde Tools sayfasında kalır; Notes ve diğer mevcut yüzeyler
-  değişmez.
+- SnapIt bu spec'in ilk halinde Tools sayfasında kalıyordu; Tools plugin
+  delta'sı ile native `plugin:snapit`'e taşındı (bkz. SPEC-tools-plugins.md).
+  Notes ve diğer mevcut yüzeyler değişmez.
 
 **Hedef kullanıcılar:** Station'ı kullanan geliştiriciler (ek araçlarını tek
 pencerede görmek isteyenler) ve yerel plugin yazarları. Bir plugin yazarı herhangi
@@ -370,7 +379,8 @@ deneyimini, verisini ve ayar tercihini kaybetmeden plugin yönetimine taşımak.
   Tools'tan önce) korur. Devre dışıysa rail'de yoktur; `WARP_STATION_PAGE=pomodoro`
   etkin değilse Repos'a düşer.
 - Ayarlar: Suite apps'tan “Enable Pomodoro” satırı kaldırılır; bölüm açıklaması
-  yalnızca Notes ve SnapIt'i anar. Pomodoro, Plugins bölümünde birinci taraf
+  yalnızca Notes'u anar (SnapIt satırı Tools plugin delta'sı ile kaldırılmıştır).
+  Pomodoro, Plugins bölümünde birinci taraf
   katalog satırı olarak anahtarıyla görünür ve aynı yeni plugin etkinlik durumunu
   yazar.
 - Seçmek `warp-pomodoro`'yu başlatmaz (pasif davranış); Start hâlâ uygulamayı
@@ -391,7 +401,9 @@ deneyimini, verisini ve ayar tercihini kaybetmeden plugin yönetimine taşımak.
 - Plugins bölümündeki anahtar Pomodoro'yu kapatıp açar; rail girişi kalkar/geri
   gelir; kapatma çalışan Pomodoro uygulamasını öldürmez; Start/Open davranışı
   değişmez.
-- Suite apps'ta eski Pomodoro satırı yoktur; Notes ve SnapIt satırları değişmez.
+- Suite apps'ta eski Pomodoro satırı yoktur; Notes satırı değişmez. SnapIt
+  satırı Tools plugin delta'sı ile kaldırılmıştır (auto-start SnapIt plugin
+  sayfasındadır).
 - `pomodoro_probe` ve `settings_probe` güncellenmiş haliyle geçer; mevcut
   selector'lar (`rail-pomodoro`, `pomodoro-page` ve sayfa içi kontroller)
   korunur; rail'de ikinci bir Pomodoro girişi oluşmaz.
@@ -400,7 +412,7 @@ deneyimini, verisini ve ayar tercihini kaybetmeden plugin yönetimine taşımak.
 
 - Rust 1.100 (pinned; edition 2024), rustfmt ve clippy `-D warnings`.
 - GPUI 0.3 + gpui-kit 1.0; `warpui-kit-core`, `warpui-kit-platform`,
-  `warpui-kit-markdown` (`kits-v0.2.224` ailesi). UI `theme` ve `shell`
+  `warpui-kit-markdown` (`kits-v0.2.229` ailesi). UI `theme` ve `shell`
   token'larıyla çizilir.
 - Uygulama kök paket (`warp-station`, `src/`, `tests/`); başsız mantık
   `crates/warp-station-core/` (gpui bağımlılığı yok).
@@ -410,7 +422,7 @@ deneyimini, verisini ve ayar tercihini kaybetmeden plugin yönetimine taşımak.
   üzerinden versioned `settings.json`'a yazılır. Klasör seçimi için GPUI'nin
   mevcut `prompt_for_paths` klasör seçici deseni kullanılır.
 - Platformlar: Linux (Wayland/X11) ve Windows. Pomodoro iki platformda da çalışır;
-  SnapIt yalnızca Windows'ta Tools'ta kalır.
+  SnapIt ve Keep Awake yalnızca Windows'ta (Tools plugin'leri) çalışır.
 
 ## Commands
 
@@ -640,8 +652,9 @@ pub enum PluginBlock {
   `pomodoro.enable_pomodoro=false` tercihi korunur; rail'de tek girişi vardır;
   sayfası, pasif seçim davranışı, Start/Pause/Skip/Reset, “Open Pomodoro”, kapı ve
   veri yolları değişmez; kapatmak çalışan uygulamayı öldürmez.
-- SnapIt Tools sayfasında ve mevcut yüzeylerde regresyon yoktur; tasarım token
-  kapıları geçer; yeni UI'da sabit renk/kopya şekil yoktur.
+- Tools bölümü etkin tool plugin'lerini listeler ve sayfalarını çizer; beş eski
+  araç native plugin olarak davranışlarını korur (bkz. SPEC-tools-plugins.md).
+  Tasarım token kapıları geçer; yeni UI'da sabit renk/kopya şekil yoktur.
 - `cargo test --locked`, core testleri, clippy, fmt, design-token ve version
   komutları geçer; yeni testler plugin akışlarını kapsar; test sayısı düşmez,
   atlanan test yoktur, yeni `#[allow]`/stub eklenmemiştir.
@@ -650,8 +663,8 @@ pub enum PluginBlock {
 
 ## Out of Scope (Deferred)
 
-- SnapIt'ın plugin'e taşınması (Tools sayfası ve auto-start ayarı olduğu gibi
-  kalır).
+- SnapIt'ın plugin'e taşınması — bu madde [SPEC-tools-plugins.md](SPEC-tools-plugins.md)
+  delta'sı ile kapsam içine alınmıştır; SnapIt native plugin olmuştur.
 - Uzak marketplace, URL'den kurulum, otomatik güncelleme veya yerinde sürüm
   yükseltme (V1: kaldır + yeniden ekle).
 - Aynı plugin'ten çoklu instance.

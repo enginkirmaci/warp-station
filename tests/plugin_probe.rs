@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use warp_station::net::NetCommand;
+use warp_station::net::{NetCommand, UiEvent};
 use warp_station::store::Store;
 use warp_station::store::plugins::{NativePluginStatus, plugin_runtime};
 use warp_station::ui::window::MainWindow;
@@ -455,6 +455,163 @@ fn start_plugin(store: &Store, id: &str) {
         .block_on(session.ui())
         .expect("fixture plugin answers ui");
     assert_eq!(view["blocks"][0]["label"], "fixture idle");
+}
+
+/// Tick the Store's once-a-second notices/host-effects drain. Window probes do
+/// not run main.rs's beat timer, so the test drives the host queue itself.
+fn tick_store(cx: &mut gpui::VisualTestContext, store: &gpui::Entity<Store>) {
+    cx.update_entity(store, |s, cx| {
+        s.tick_notices(cx);
+    });
+}
+
+fn wait_accessible_label(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        pump_native(cx);
+        tick_store(cx, store);
+        draw(cx);
+        if has_label_containing(cx, needle) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Scroll the native page body until `selector`'s center sits inside the
+/// visible part of the pane, so probe clicks land on tall screens.
+fn scroll_into_view(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    for _ in 0..16 {
+        let Some(bounds) = cx.debug_bounds(selector) else {
+            draw(cx);
+            continue;
+        };
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let y = bounds.center().y;
+        if y > gpui::px(20.) && y < viewport.height - gpui::px(40.) {
+            return;
+        }
+        let delta = if y >= viewport.height - gpui::px(40.) {
+            gpui::px(-240.)
+        } else {
+            gpui::px(240.)
+        };
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(viewport.width * 0.7, viewport.height / 2.),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), delta)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        draw(cx);
+    }
+    panic!("could not scroll {selector} into view");
+}
+
+fn click_in_scrolling(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    scroll_into_view(cx, selector);
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} renders"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    draw(cx);
+}
+
+fn replace_native_input(cx: &mut gpui::VisualTestContext, selector: &'static str, text: &str) {
+    scroll_into_view(cx, selector);
+    let bounds = wait_native_bounds(cx, selector);
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(text);
+    draw(cx);
+}
+
+fn focus_native_input(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    scroll_into_view(cx, selector);
+    let bounds = wait_native_bounds(cx, selector);
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    draw(cx);
+}
+
+fn wait_store_log(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    id: &str,
+    needle: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        pump_native(cx);
+        let found = cx.update_entity(store, |s, _| {
+            s.native_plugin_update(id)
+                .map(|update| {
+                    common::native_log_lines(&update.screen)
+                        .iter()
+                        .any(|line| line.starts_with(needle))
+                })
+                .unwrap_or(false)
+        });
+        if found {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let logs = cx.update_entity(store, |s, _| {
+                s.native_plugin_update(id)
+                    .map(|update| common::native_log_lines(&update.screen))
+            });
+            panic!("timed out waiting for {id} log {needle:?}; logs: {logs:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn store_log(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    id: &str,
+) -> Vec<String> {
+    let update = cx
+        .update_entity(store, |s, _| s.native_plugin_update(id))
+        .expect("native screen update");
+    common::native_log_lines(&update.screen)
+}
+
+fn diagram_rects(screen: &warp_station_core::plugin::NativeScreen) -> Option<usize> {
+    screen.blocks.iter().find_map(|block| match block {
+        warp_station_core::plugin::NativeBlock::Diagram { rects, .. } => Some(rects.len()),
+        _ => None,
+    })
+}
+
+fn wait_net_command(
+    cx: &mut gpui::VisualTestContext,
+    store: &gpui::Entity<Store>,
+    rx: &mut async_channel::Receiver<NetCommand>,
+    mut matches: impl FnMut(&NetCommand) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        pump_native(cx);
+        tick_store(cx, store);
+        while let Ok(command) = rx.try_recv() {
+            if matches(&command) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// One package's `fixture-mode` file selects the view its fake process sends.
@@ -3998,5 +4155,382 @@ fn a_native_empty_screen_renders_the_empty_state(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("native-page").is_some());
     assert!(cx.debug_bounds("native-error").is_none());
     assert!(cx.debug_bounds("native-loading").is_none());
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+// ---- native screen additions: inputs, choices, gallery, log, rows ----------
+
+#[gpui::test]
+fn native_toolkit_blocks_render_and_drive_their_interactions(cx: &mut TestAppContext) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-toolkit", "Toolkit Fixture", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, _net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-toolkit":true}}}"#,
+    );
+    wait_for_bounds(cx, "rail-plugin-fixture-toolkit");
+    click_in(cx, "rail-plugin-fixture-toolkit");
+    wait_native_bounds(cx, "native-title-fixture-toolkit");
+    wait_native_bounds(cx, "native-header-actions");
+    for selector in [
+        "native-action-toolkit-run",
+        "native-action-toolkit-slow",
+        "native-block-inputs-2",
+        "native-input-row-text",
+        "native-input-text",
+        "native-input-row-note",
+        "native-input-note",
+        "native-input-row-secret",
+        "native-input-secret",
+        "native-block-choices-3",
+        "native-choice-mode-a",
+        "native-choice-mode-b",
+        "native-choice-row-list-a",
+        "native-choice-row-list-b",
+        "native-block-gallery-5",
+        "native-gallery-gallery-0",
+        "native-gallery-gallery-1",
+        "native-diagram-6",
+        "native-block-log-7",
+        "native-log-empty-7",
+        "native-block-rows-8",
+        "native-row-row-0",
+        "native-row-row-1",
+        "native-row-button-row-copy-0",
+        "native-action-toast-info",
+        "native-action-toast-success",
+        "native-action-toast-error",
+        "native-action-hotkey-on",
+        "native-action-hotkey-off",
+        "native-action-clear-inputs",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} renders on the toolkit screen"
+        );
+    }
+    assert!(
+        has_label(cx, "Nothing logged"),
+        "the empty log shows its empty text: {:?}",
+        page_labels(cx)
+    );
+    // The diagram keeps the figure's 2:1 proportion in the large preview.
+    let diagram = cx.debug_bounds("native-diagram-6").expect("diagram");
+    let ratio = f32::from(diagram.size.width) / f32::from(diagram.size.height);
+    assert!(
+        (ratio - 2.0).abs() < 0.05,
+        "diagram keeps its 100x50 proportion (got {ratio})"
+    );
+    // The gallery cards are proportional small figures too.
+    let gallery0 = cx
+        .debug_bounds("native-gallery-gallery-0")
+        .expect("gallery card");
+    assert!(gallery0.size.width > gpui::px(20.) && gallery0.size.height > gpui::px(20.));
+    let update = cx
+        .update_entity(&store, |s, _| s.native_plugin_update("fixture-toolkit"))
+        .expect("toolkit screen");
+    assert_eq!(
+        common::native_input_value(&update.screen, "text").as_deref(),
+        Some("starting")
+    );
+    assert_eq!(update.screen.header_actions.len(), 2);
+    assert_eq!(
+        update.screen.header_actions[0].id, "toolkit-run",
+        "header actions keep their order"
+    );
+
+    // Text input enter commits the field and carries the current text.
+    replace_native_input(cx, "native-input-text", "draft");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    wait_store_log(cx, &store, "fixture-toolkit", "text-submit:draft");
+
+    // A plugin tick that still carries the old plugin value ("draft" here)
+    // must not overwrite dirty text while the user is editing; committing the
+    // field later proves the typed text survived the tick.
+    replace_native_input(cx, "native-input-text", "tick-survivor");
+    cx.update_entity(&store, |s, _| s.tick_native_plugins());
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        // A tick screen came back with the last committed value, not the
+        // unsent edit; the page's next render syncs inputs without touching
+        // the dirty field.
+        (common::native_input_value(&update.screen, "text").as_deref() == Some("draft"))
+            .then_some(())
+    });
+    pump_native(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    wait_store_log(cx, &store, "fixture-toolkit", "text-submit:tick-survivor");
+
+    // Blur reverts an unsent edit to the plugin's latest value; Run then sends
+    // the reverted value in the inputs map.
+    replace_native_input(cx, "native-input-text", "unsent");
+    focus_native_input(cx, "native-input-note");
+    click_in_scrolling(cx, "native-action-toolkit-run");
+    wait_store_log(cx, &store, "fixture-toolkit", "run:tick-survivor||");
+
+    // Multiline Enter commits, Shift+Enter inserts the newline first.
+    focus_native_input(cx, "native-input-note");
+    cx.simulate_input("line1");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("line2");
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    wait_store_log(cx, &store, "fixture-toolkit", "note-submit:line1\nline2");
+
+    // Password input enter commits and the password value travels in the map.
+    focus_native_input(cx, "native-input-secret");
+    cx.simulate_input("s3cret");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    wait_store_log(cx, &store, "fixture-toolkit", "secret-submit:s3cret");
+
+    // A local edit that was never submitted still travels in the inputs map
+    // of a header button (Run): the host builds the map from the live fields.
+    focus_native_input(cx, "native-input-text");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("with-map");
+    draw(cx);
+    click_in(cx, "native-action-toolkit-run");
+    wait_store_log(
+        cx,
+        &store,
+        "fixture-toolkit",
+        "run:with-map|line1\nline2\n|s3cret",
+    );
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        (common::native_input_value(&update.screen, "text").as_deref() == Some("")).then_some(())
+    });
+
+    // Segmented and list choices send their ids as actions.
+    click_in_scrolling(cx, "native-choice-mode-b");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        (common::native_choice_selected(&update.screen, "mode-b") == Some(true)).then_some(())
+    });
+    click_in_scrolling(cx, "native-choice-row-list-b");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        (common::native_choice_selected(&update.screen, "list-b") == Some(true)).then_some(())
+    });
+
+    // Gallery selection updates the selected card and the diagram geometry.
+    click_in_scrolling(cx, "native-gallery-gallery-1");
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        (common::native_gallery_selected(&update.screen) == vec!["gallery-1".to_string()])
+            .then_some(())
+    });
+    wait_for_store(cx, &store, |s| {
+        let update = s.native_plugin_update("fixture-toolkit")?;
+        (diagram_rects(&update.screen) == Some(2)).then_some(())
+    });
+
+    // Rows invoke their action and their trailing button's own id.
+    click_in_scrolling(cx, "native-row-row-1");
+    wait_store_log(cx, &store, "fixture-toolkit", "row-use-1");
+    click_in_scrolling(cx, "native-row-button-row-copy-0");
+    wait_store_log(cx, &store, "fixture-toolkit", "row-copy-0");
+
+    // Body actions carry the current inputs map too: the text field was
+    // cleared by Run, while the note and the password still hold their values.
+    click_in_scrolling(cx, "native-action-toast-info");
+    wait_store_log(
+        cx,
+        &store,
+        "fixture-toolkit",
+        "toast-inputs:|line1\nline2\n|s3cret",
+    );
+
+    // A slow invoke shows busy, rejects a second invoke, and lands once.
+    press_without_waiting(cx, "native-action-toolkit-slow");
+    assert!(
+        cx.debug_bounds("native-busy").is_some(),
+        "an in-flight native action shows the busy state"
+    );
+    let err = cx
+        .update_entity(&store, |s, _| {
+            s.invoke_native_plugin("fixture-toolkit", "toolkit-run", NativeActionValue::Null)
+        })
+        .expect_err("an invoke while busy is rejected");
+    assert!(err.contains("already handling"), "{err}");
+    wait_for_store(cx, &store, |s| {
+        (!s.native_plugin_busy("fixture-toolkit")
+            && common::native_log_lines(&s.native_plugin_update("fixture-toolkit")?.screen)
+                .iter()
+                .any(|line| line == "slow"))
+        .then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let slow_count = store_log(cx, &store, "fixture-toolkit")
+        .iter()
+        .filter(|line| line.as_str() == "slow")
+        .count();
+    assert_eq!(slow_count, 1, "the rejected second press queued nothing");
+    cx.update_entity(&store, |s, _| s.shutdown_plugins());
+}
+
+#[gpui::test]
+fn native_toast_effects_render_and_hotkey_effects_arm_conflict_trigger_and_disarm(
+    cx: &mut TestAppContext,
+) {
+    let home = ScratchHome::new();
+    home.install_native_fixture("fixture-toolkit-a", "Toolkit A", "1.0.0");
+    home.install_native_fixture("fixture-toolkit-b", "Toolkit B", "1.0.0");
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let (store, mut net_rx, cx) = open_probe_window(
+        cx,
+        &home,
+        r#"{"schema_version":1,"plugins":{"enabled":{"fixture-toolkit-a":true,"fixture-toolkit-b":true}}}"#,
+    );
+    for id in ["fixture-toolkit-a", "fixture-toolkit-b"] {
+        wait_for_store(cx, &store, |s| {
+            matches!(s.native_plugin_status(id), Some(NativePluginStatus::Ready)).then_some(())
+        });
+    }
+    wait_for_bounds(cx, "rail-plugin-fixture-toolkit-a");
+
+    // toast effects of every kind land in the app's in-app notice area.
+    for (action, message) in [
+        ("toast-info", "Toolkit info toast"),
+        ("toast-success", "Toolkit success toast"),
+        ("toast-error", "Toolkit error toast"),
+    ] {
+        cx.update_entity(&store, |s, _| {
+            s.invoke_native_plugin("fixture-toolkit-a", action, NativeActionValue::Null)
+                .expect("toast action accepted")
+        });
+        assert!(
+            wait_accessible_label(cx, &store, message, Duration::from_secs(8)),
+            "the {action} toast renders as an accessible notice: {:?}",
+            page_labels(cx)
+        );
+    }
+
+    // The first plugin arms Ctrl+Shift+V for its action.
+    cx.update_entity(&store, |s, _| {
+        s.invoke_native_plugin("fixture-toolkit-a", "hotkey-on", NativeActionValue::Null)
+            .expect("arm action accepted")
+    });
+    assert!(
+        wait_net_command(cx, &store, &mut net_rx, |command| matches!(
+            command,
+            NetCommand::HotkeyArm { plugin_id, action }
+                if plugin_id == "fixture-toolkit-a" && action == "hotkey-action"
+        )),
+        "hotkey-on arms Ctrl+Shift+V for the plugin's action"
+    );
+
+    // A second plugin's arm is rejected with a host error toast and no arm
+    // command; the first owner stays in place.
+    cx.update_entity(&store, |s, _| {
+        s.invoke_native_plugin("fixture-toolkit-b", "hotkey-on", NativeActionValue::Null)
+            .expect("second arm action accepted")
+    });
+    assert!(
+        wait_accessible_label(
+            cx,
+            &store,
+            "Ctrl+Shift+V is already assigned to another plugin",
+            Duration::from_secs(8)
+        ),
+        "a conflicting arm shows the host error toast"
+    );
+    while let Ok(command) = net_rx.try_recv() {
+        assert!(
+            !matches!(command, NetCommand::HotkeyArm { plugin_id, .. } if plugin_id == "fixture-toolkit-b"),
+            "the rejected plugin never gets an arm command"
+        );
+    }
+
+    // A failed OS registration (no Hyprland, key taken) releases the owner and
+    // shows the host error toast; the plugin can retry later.
+    cx.update_entity(&store, |s, cx| {
+        s.on_net_event(
+            UiEvent::NativeHotkeyResult {
+                plugin_id: "fixture-toolkit-a".into(),
+                action: "hotkey-action".into(),
+                ok: false,
+                error: Some("no Hyprland session".into()),
+            },
+            cx,
+        );
+    });
+    assert!(
+        wait_accessible_label(
+            cx,
+            &store,
+            "Ctrl+Shift+V could not be bound: no Hyprland session",
+            Duration::from_secs(8)
+        ),
+        "a registration failure shows a host error toast"
+    );
+    cx.update_entity(&store, |s, _| {
+        s.invoke_native_plugin("fixture-toolkit-a", "hotkey-on", NativeActionValue::Null)
+            .expect("retry arm accepted")
+    });
+    assert!(
+        wait_net_command(cx, &store, &mut net_rx, |command| matches!(
+            command,
+            NetCommand::HotkeyArm { plugin_id, action }
+                if plugin_id == "fixture-toolkit-a" && action == "hotkey-action"
+        )),
+        "after a failure the owner is free to arm again"
+    );
+
+    // A system-wide trigger reaches the armed plugin action, whose screen and
+    // toast effects are applied like any other invoke.
+    cx.update_entity(&store, |s, cx| {
+        s.on_net_event(
+            UiEvent::NativeHotkeyTriggered {
+                plugin_id: "fixture-toolkit-a".into(),
+                action: "hotkey-action".into(),
+            },
+            cx,
+        );
+    });
+    wait_store_log(cx, &store, "fixture-toolkit-a", "hotkey-action");
+    assert!(
+        wait_accessible_label(cx, &store, "Toolkit hotkey fired", Duration::from_secs(8)),
+        "the triggered action's toast renders: {:?}",
+        page_labels(cx)
+    );
+    // A trigger with a missing/unarmed plugin is dropped without panic.
+    cx.update_entity(&store, |s, cx| {
+        s.on_net_event(
+            UiEvent::NativeHotkeyTriggered {
+                plugin_id: "fixture-toolkit-b".into(),
+                action: "hotkey-action".into(),
+            },
+            cx,
+        );
+    });
+    pump_native(cx);
+    assert!(
+        !store_log(cx, &store, "fixture-toolkit-b")
+            .iter()
+            .any(|line| line == "hotkey-action"),
+        "an unarmed plugin is not invoked by the trigger"
+    );
+
+    // Disabling the owner releases the binding immediately.
+    cx.update_entity(&store, |s, _| {
+        s.set_plugin_enabled("fixture-toolkit-a", false)
+            .expect("disable armed plugin")
+    });
+    assert!(
+        wait_net_command(cx, &store, &mut net_rx, |command| matches!(
+            command,
+            NetCommand::HotkeyDisarm { plugin_id } if plugin_id == "fixture-toolkit-a"
+        )),
+        "disabling the owner disarms Ctrl+Shift+V"
+    );
     cx.update_entity(&store, |s, _| s.shutdown_plugins());
 }

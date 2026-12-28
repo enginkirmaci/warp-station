@@ -46,13 +46,9 @@ pub enum NetCommand {
     /// takes. It reports what the filesystem shows only; the store merges it
     /// into the live list when it settles, so status and activity that landed
     /// in the meantime are never rolled back.
-    Scan {
-        settings: ReposSettings,
-    },
+    Scan { settings: ReposSettings },
     /// One status pass over every folder, 4-way parallel, burst-applied.
-    ProbeAll {
-        folders: Vec<PathBuf>,
-    },
+    ProbeAll { folders: Vec<PathBuf> },
     /// The Add-Repositories dialog's deep scan under one root.
     DeepScan {
         root: String,
@@ -69,9 +65,7 @@ pub enum NetCommand {
     },
     /// The Changes tab's shared load: status snapshot + branches + history in
     /// one pass, settled together so the tab paints complete.
-    LoadChanges {
-        folder: PathBuf,
-    },
+    LoadChanges { folder: PathBuf },
     /// The Merge page's per-repository load: the stopped operation, its
     /// unmerged paths and each text conflict's three sides.
     LoadMerge {
@@ -88,10 +82,7 @@ pub enum NetCommand {
     },
     /// One mutation; the net thread reloads the repo's changes and probes its
     /// status after it settles, success or failure.
-    Git {
-        folder: PathBuf,
-        action: GitAction,
-    },
+    Git { folder: PathBuf, action: GitAction },
     /// Puts a captured discard back: the toast's Undo. It rides the same
     /// per-repository lane as git verbs, so it queues behind them.
     RestoreDiscard {
@@ -105,14 +96,9 @@ pub enum NetCommand {
         staged: bool,
     },
     /// The history list's deeper commit cut plus the unpushed set.
-    LoadHistory {
-        folder: PathBuf,
-    },
+    LoadHistory { folder: PathBuf },
     /// One commit's drill-down: files with counts + message body.
-    GetCommitDetails {
-        folder: PathBuf,
-        hash: String,
-    },
+    GetCommitDetails { folder: PathBuf, hash: String },
     /// The New pull request form's prefill: the tip commit's subject and its
     /// message body. `seq` names the form that asked, so a stale answer cannot
     /// seed a form the user reopened.
@@ -129,10 +115,7 @@ pub enum NetCommand {
         path: String,
     },
     /// One stash entry's files with counts, read on demand for the sheet.
-    GetStashDetails {
-        folder: PathBuf,
-        hash: String,
-    },
+    GetStashDetails { folder: PathBuf, hash: String },
     /// The sheet rail's file counts and line totals for the listed stash ids.
     GetStashSummaries {
         folder: PathBuf,
@@ -150,10 +133,7 @@ pub enum NetCommand {
         gh_exe: String,
     },
     /// The Overview tab's repo details.
-    GitHubDetails {
-        folder: PathBuf,
-        gh_exe: String,
-    },
+    GitHubDetails { folder: PathBuf, gh_exe: String },
     /// The closed pull requests or issues, for the tab that shows them.
     GitHubClosed {
         folder: PathBuf,
@@ -247,10 +227,7 @@ pub enum NetCommand {
     },
     /// The repository's recent runs only: the Pipelines follow loop's list
     /// call, one request where the activity pass makes four.
-    GitHubRuns {
-        folder: PathBuf,
-        gh_exe: String,
-    },
+    GitHubRuns { folder: PathBuf, gh_exe: String },
     AzureRuns {
         folder: PathBuf,
         pat: String,
@@ -302,10 +279,7 @@ pub enum NetCommand {
     },
     /// The repository's assignable GitHub logins, for the reviewer field's
     /// completion list.
-    GithubAssignees {
-        folder: PathBuf,
-        gh_exe: String,
-    },
+    GithubAssignees { folder: PathBuf, gh_exe: String },
     /// One AI wand run: the prompt is built here, the turn runs in the
     /// headless Warp Agent runtime over its door (ensuring the companion).
     Wand {
@@ -319,9 +293,7 @@ pub enum NetCommand {
     },
     /// Stops one live wand run (the progress chip's Cancel). The run answers
     /// with its usual WandDone, so the busy flag always clears.
-    CancelWand {
-        id: String,
-    },
+    CancelWand { id: String },
     /// The README tag pass for a new repository (cache-backed) or one forced
     /// run the Status card asked for. Each repository that actually runs
     /// answers with [UiEvent::RepoTagsDone].
@@ -379,31 +351,19 @@ pub enum NetCommand {
         summaries_dir: PathBuf,
     },
     /// Opens a repo as a warp-agent workspace (added when missing).
-    WarpOpen {
-        folder: PathBuf,
-        warp_exe: String,
-    },
+    WarpOpen { folder: PathBuf, warp_exe: String },
     /// Raises the Warp Agent window without a workspace handoff (the titlebar
     /// action). Launches/focuses the registered GUI directly; the headless
     /// companion is not required.
-    WarpAgentWindow {
-        warp_exe: String,
-    },
+    WarpAgentWindow { warp_exe: String },
     /// One repository's worktrees for the Worktrees tab: the kit's listing and
     /// a git probe per checkout.
-    Worktrees {
-        folder: PathBuf,
-    },
+    Worktrees { folder: PathBuf },
     /// The cheap worktree listing (paths and labels only) used while the
     /// Worktrees tab is hidden: no per-checkout status probe runs.
-    WorktreesList {
-        folder: PathBuf,
-    },
+    WorktreesList { folder: PathBuf },
     /// A new chat inside a worktree through the warp-agent door.
-    WorktreeNewChat {
-        folder: String,
-        warp_exe: String,
-    },
+    WorktreeNewChat { folder: String, warp_exe: String },
     /// Removes one worktree's folder and entry; `force` overrides a dirty
     /// checkout.
     WorktreeRemove {
@@ -412,29 +372,17 @@ pub enum NetCommand {
         force: bool,
     },
     /// Drops the worktree entries whose folders are gone.
-    WorktreePrune {
-        folder: PathBuf,
-    },
+    WorktreePrune { folder: PathBuf },
     /// Hands a folder (or any path) to the desktop file manager.
-    OpenFolder {
-        path: String,
-    },
-    /// NuGet Local watch controls; the config is captured from settings at
-    /// press time (the service holds no settings handle).
-    NugetStart {
-        config: warp_station_core::nuget::NugetConfig,
-    },
-    NugetStop,
-    NugetSetFolder {
-        folder: String,
-    },
-    NugetRegister,
+    OpenFolder { path: String },
+    /// Arm Ctrl+Shift+V for one plugin action; the net thread owns the OS
+    /// registration and reports the outcome as `NativeHotkeyResult`.
+    HotkeyArm { plugin_id: String, action: String },
+    /// Disarm Ctrl+Shift+V when `plugin_id` owns the binding.
+    HotkeyDisarm { plugin_id: String },
     /// One prompt-template op from the Settings card; the settled state
     /// returns as [UiEvent::TemplateLoaded] for every op.
-    TemplateIo {
-        id: String,
-        op: TemplateOp,
-    },
+    TemplateIo { id: String, op: TemplateOp },
     /// One cross-repo ripgrep sweep for the titlebar search popup; the hits
     /// return as [UiEvent::CodeSearchSettled] with the dispatching generation.
     CodeSearch {
@@ -1055,13 +1003,18 @@ pub enum UiEvent {
         path: String,
         error: Option<String>,
     },
-    /// A NuGet watch service state change (full snapshot).
-    Nuget(warp_station_core::nuget::NugetSnapshot),
-    /// The system-wide Ctrl+Shift+V fired; the copy already ran on the
-    /// trigger thread (wl-copy / raw SetClipboardData — gpui's Wayland write
-    /// is focus-gated), the store only shows the toast.
-    ClipboardHotkey {
-        message: &'static str,
+    /// The armed global Ctrl+Shift+V fired: the Store invokes the plugin
+    /// action that owns the binding.
+    NativeHotkeyTriggered {
+        plugin_id: String,
+        action: String,
+    },
+    /// The outcome of a hotkey arm request; an error becomes a Store toast.
+    NativeHotkeyResult {
+        plugin_id: String,
+        action: String,
+        ok: bool,
+        error: Option<String>,
     },
     /// A prompt template's settled state after any TemplateIo op: the raw
     /// body plus whether it differs from the built-in default.
@@ -1126,9 +1079,7 @@ impl UiEvent {
             | UiEvent::GitDone { .. }
             | UiEvent::DiscardCaptured { .. } => UiEventGroup::Changes,
             UiEvent::MergeLoaded { .. } | UiEvent::MergeActionDone { .. } => UiEventGroup::Merge,
-            UiEvent::AzureSettled { .. } | UiEvent::GitHubSettled { .. } | UiEvent::Nuget(..) => {
-                UiEventGroup::Activity
-            }
+            UiEvent::AzureSettled { .. } | UiEvent::GitHubSettled { .. } => UiEventGroup::Activity,
             UiEvent::GitHubDetailsLoaded { .. }
             | UiEvent::GitHubClosedLoaded { .. }
             | UiEvent::AzureClosedLoaded { .. }
@@ -1166,7 +1117,8 @@ impl UiEvent {
             | UiEvent::CodeSearchSettled { .. }
             | UiEvent::FocusRequested
             | UiEvent::OpenRepoRequested { .. }
-            | UiEvent::ClipboardHotkey { .. } => UiEventGroup::Misc,
+            | UiEvent::NativeHotkeyTriggered { .. }
+            | UiEvent::NativeHotkeyResult { .. } => UiEventGroup::Misc,
             UiEvent::WarpAvailability { .. }
             | UiEvent::WarpStatus { .. }
             | UiEvent::WorktreesLoaded { .. }
@@ -1190,7 +1142,6 @@ pub fn spawn_net_thread() -> (
     let handle = std::thread::Builder::new()
         .name("net".into())
         .spawn(move || {
-            setup_clipboard_hotkey(evt_tx.clone());
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -1202,47 +1153,12 @@ pub fn spawn_net_thread() -> (
     (handle, cmd_tx, evt_rx)
 }
 
-/// Registers the system-wide Ctrl+Shift+V while the Clipboard Password tool
-/// is enabled; a disabled tool must not hold a global key grab. Hyprland gets
-/// a runtime bind (re-added each launch), Windows a RegisterHotKey thread.
-/// The in-window shortcut in MainWindow stays as the fallback for sessions
-/// where neither grab lands.
-fn setup_clipboard_hotkey(evt_tx: Sender<UiEvent>) {
-    let enabled = warp_station_core::settings::SettingsService::open_readonly()
-        .get()
-        .clipboard_password
-        .enable_clipboard_password;
-    if !enabled {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        if let Err(err) = warp_station_core::hotkey::spawn_ctrl_shift_v(move || {
-            let message = warp_station_core::hotkey::copy_password_to_clipboard();
-            let _ = evt_tx.send_blocking(UiEvent::ClipboardHotkey { message });
-        }) {
-            tracing::warn!("global Ctrl+Shift+V unavailable: {err:#}");
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // the linux trigger is the ping socket in net_main, not this channel
-        let _ = evt_tx;
-        match warp_station_core::hotkey::register_hyprland_bind() {
-            Ok(()) => tracing::info!("global Ctrl+Shift+V bound via Hyprland"),
-            Err(err) => tracing::warn!("global Ctrl+Shift+V unavailable: {err:#}"),
-        }
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = evt_tx;
-    }
-}
-
 /// The ping socket the Hyprland bind's payload process connects to: one
-/// "copy-password" line in, one ClipboardHotkey event out, "ok" back.
+/// "copy-password" line in; while a plugin holds the binding, one
+/// `NativeHotkeyTriggered` event goes to the Store and "ok" back. With no
+/// armed binding the line is answered "off" and nothing is invoked.
 #[cfg(target_os = "linux")]
-async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>) {
+async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>, armed: SharedHotkey) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Some(path) = warp_station_core::hotkey::clipboard_socket_path() else {
         tracing::warn!("XDG_RUNTIME_DIR unset; global Ctrl+Shift+V ping socket disabled");
@@ -1259,19 +1175,31 @@ async fn listen_clipboard_ping(evt_tx: Sender<UiEvent>) {
     };
     while let Ok((mut stream, _)) = listener.accept().await {
         let evt_tx = evt_tx.clone();
+        let armed = armed.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 32];
             if stream.read(&mut buf).await.unwrap_or(0) == 0 {
                 return;
             }
             if buf.starts_with(b"copy-password") {
-                let message = warp_station_core::hotkey::copy_password_to_clipboard().await;
-                let _ = evt_tx.send(UiEvent::ClipboardHotkey { message }).await;
-                let _ = stream.write_all(b"ok\n").await;
+                let binding = armed.lock().expect("hotkey binding lock poisoned").clone();
+                if let Some((plugin_id, action)) = binding {
+                    let _ = evt_tx
+                        .send(UiEvent::NativeHotkeyTriggered { plugin_id, action })
+                        .await;
+                    let _ = stream.write_all(b"ok\n").await;
+                } else {
+                    let _ = stream.write_all(b"off\n").await;
+                }
             }
         });
     }
 }
+
+/// Armed global Ctrl+Shift+V binding: the plugin id and the action id its
+/// trigger invokes. Shared by the net command loop, the Linux ping listener
+/// and the Windows hotkey thread.
+type SharedHotkey = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
 
 /// Reads a repo's workspace off the async threads, as the events the views
 /// take it from. The status walk is shared with the row's status probe, so a
@@ -2061,6 +1989,9 @@ async fn repo_action_loop(
 }
 
 async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
+    let hotkey_armed: SharedHotkey = std::sync::Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    let mut hotkey_thread: Option<warp_station_core::hotkey::HotkeyThread> = None;
     let workspace_reads = WorkspaceReads::default();
     let cmd_rx = spawn_read_intake(cmd_rx, evt_tx.clone(), workspace_reads.clone());
 
@@ -2072,25 +2003,12 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
     // is still running waits, then skips the READMEs the cache by then holds.
     let tag_scan_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
-    // the NuGet watch service outlives its page; its snapshots forward as
-    // UiEvents on the same bridge
-    let (nuget_events, nuget_receiver) =
-        async_channel::unbounded::<warp_station_core::nuget::NugetSnapshot>();
-    let nuget = std::sync::Arc::new(warp_station_core::nuget::NugetService::new(nuget_events));
-    {
-        let evt_tx = evt_tx.clone();
-        tokio::spawn(async move {
-            while let Ok(snapshot) = nuget_receiver.recv().await {
-                let _ = evt_tx.send_blocking(UiEvent::Nuget(snapshot));
-            }
-        });
-    }
-
     #[cfg(target_os = "linux")]
     {
         let evt_tx = evt_tx.clone();
+        let armed = hotkey_armed.clone();
         tokio::spawn(async move {
-            listen_clipboard_ping(evt_tx).await;
+            listen_clipboard_ping(evt_tx, armed).await;
         });
     }
 
@@ -2463,10 +2381,77 @@ async fn net_main(cmd_rx: Receiver<NetCommand>, evt_tx: Sender<UiEvent>) {
                     });
                 });
             }
-            NetCommand::NugetStart { config } => nuget.start(config),
-            NetCommand::NugetStop => nuget.stop(),
-            NetCommand::NugetSetFolder { folder } => nuget.set_folder(folder),
-            NetCommand::NugetRegister => nuget.register_source(),
+            NetCommand::HotkeyArm { plugin_id, action } => {
+                let already_armed = hotkey_armed
+                    .lock()
+                    .expect("hotkey binding lock poisoned")
+                    .is_some();
+                *hotkey_armed.lock().expect("hotkey binding lock poisoned") =
+                    Some((plugin_id.clone(), action.clone()));
+                let result: anyhow::Result<()> = (|| {
+                    if already_armed {
+                        return Ok(());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        warp_station_core::hotkey::register_hyprland_bind()?;
+                    }
+                    #[cfg(windows)]
+                    {
+                        let armed = hotkey_armed.clone();
+                        let events = evt_tx.clone();
+                        hotkey_thread =
+                            Some(warp_station_core::hotkey::spawn_ctrl_shift_v(move || {
+                                let binding =
+                                    armed.lock().expect("hotkey binding lock poisoned").clone();
+                                if let Some((plugin_id, action)) = binding {
+                                    let _ = events.send_blocking(UiEvent::NativeHotkeyTriggered {
+                                        plugin_id,
+                                        action,
+                                    });
+                                }
+                            })?);
+                    }
+                    #[cfg(not(any(target_os = "linux", windows)))]
+                    {
+                        anyhow::bail!("global hotkeys are not supported on this platform");
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    *hotkey_armed.lock().expect("hotkey binding lock poisoned") = None;
+                    #[cfg(windows)]
+                    if let Some(thread) = hotkey_thread.take() {
+                        thread.stop();
+                    }
+                }
+                let _ = evt_tx
+                    .send(UiEvent::NativeHotkeyResult {
+                        plugin_id,
+                        action,
+                        ok: result.is_ok(),
+                        error: result.err().map(|err| format!("{err:#}")),
+                    })
+                    .await;
+            }
+            NetCommand::HotkeyDisarm { plugin_id } => {
+                let owned = hotkey_armed
+                    .lock()
+                    .expect("hotkey binding lock poisoned")
+                    .as_ref()
+                    .is_some_and(|(owner, _)| owner == &plugin_id);
+                if owned {
+                    *hotkey_armed.lock().expect("hotkey binding lock poisoned") = None;
+                    #[cfg(target_os = "linux")]
+                    if let Err(err) = warp_station_core::hotkey::unregister_hyprland_bind() {
+                        tracing::warn!("global Ctrl+Shift+V grip could not be released: {err:#}");
+                    }
+                    #[cfg(windows)]
+                    if let Some(thread) = hotkey_thread.take() {
+                        thread.stop();
+                    }
+                }
+            }
             NetCommand::TemplateIo { id, op } => {
                 // unknown ids are ignored: no file, no event
                 if let Some(template) = warp_station_core::opencode::PROMPT_TEMPLATES

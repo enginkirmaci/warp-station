@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "nuget-local",
+  "name": "NuGet Package Manager",
+  "description": "Watch a folder for .nupkg builds",
+  "version": "1.0.0",
+  "surface": "tools",
+  "library": { "linux": "lib/libnuget_local.so", "windows": "lib/nuget_local.dll" },
+  "abi_version": 1
+}

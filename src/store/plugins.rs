@@ -13,6 +13,7 @@
 use super::Store;
 use crate::notices;
 use gpui::Context;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,9 +25,9 @@ use tokio::sync::oneshot;
 use warp_station_core::paths::AppPaths;
 use warp_station_core::plugin::{
     NativeActionValue, NativeEffect, NativeLaunch, NativeScreenUpdate, NativeSession,
-    NativeSeverity, PLUGIN_MANIFEST_FILE, PackageId, PackageSnapshot, PluginActivation,
-    PluginLaunch, PluginManifest, PluginPackage, PluginRoots, PluginRuntimeKind, PluginSession,
-    RegistryState, clear_plugin_cache, sweep_plugin_cache,
+    NativeSeverity, NativeToastKind, PLUGIN_MANIFEST_FILE, PackageId, PackageSnapshot,
+    PluginActivation, PluginLaunch, PluginManifest, PluginPackage, PluginRoots, PluginRuntimeKind,
+    PluginSession, RegistryState, clear_plugin_cache, sweep_plugin_cache,
 };
 use warp_station_core::settings::AppSettings;
 use warpui_kit_platform::alert;
@@ -187,6 +188,7 @@ enum NativeCommand {
     Invoke {
         action: String,
         value: NativeActionValue,
+        inputs: BTreeMap<String, String>,
         now_ms: u64,
     },
     Ui,
@@ -412,10 +414,21 @@ impl Store {
 
         let mut candidates = Vec::new();
         let mut desired_native = BTreeMap::new();
+        let mut seeded = Vec::new();
         if snapshot.is_ready() {
             for package in snapshot.installed_plugins_in(&roots) {
                 let enabled = enabled_preference(&settings, &package.plugin_id);
                 let blocker = package.activation_blocker(&snapshot);
+                if enabled
+                    && blocker.is_none()
+                    && let Some(section) = seed_tool_plugin_data(
+                        &package,
+                        &roots.data_dir(&package.plugin_id),
+                        &settings,
+                    )
+                {
+                    seeded.push(section);
+                }
                 if package.runtime == PluginRuntimeKind::NativeLibrary
                     && enabled
                     && blocker.is_none()
@@ -432,6 +445,17 @@ impl Store {
                     );
                 }
                 candidates.push((package, enabled));
+            }
+        }
+
+        if !seeded.is_empty() {
+            // The seeds are safely on disk: drop the legacy data they consumed
+            // so a second activation cannot replay them. Failure to save keeps
+            // the old values (the seeds are already the plugin's truth).
+            if let Err(err) = self.try_update_settings(|settings| {
+                clear_consumed_legacy_data(settings, &seeded);
+            }) {
+                tracing::warn!("could not clear seeded legacy tool settings: {err:#}");
             }
         }
 
@@ -483,7 +507,141 @@ impl Store {
         );
         self.plugins.snapshot = snapshot;
         self.plugins.installed = installed;
+        self.sync_native_hotkey();
         changed || sessions_changed || native_changed
+    }
+
+    /// Apply one hotkey host event for `plugin_id`: arm its action on
+    /// Ctrl+Shift+V or release a binding it owns. Returns true when the UI
+    /// needs a repaint (a conflict error toast was queued).
+    pub(crate) fn apply_native_hotkey_event(
+        &mut self,
+        plugin_id: &str,
+        action: &str,
+        enabled: bool,
+    ) -> bool {
+        let Some(bare) = normalize_plugin_id(plugin_id) else {
+            return false;
+        };
+        if enabled {
+            if let Some((owner, armed_action)) = &self.native_hotkey_owner {
+                if owner != bare {
+                    self.notify_error("Ctrl+Shift+V is already assigned to another plugin");
+                    return true;
+                }
+                if armed_action == action {
+                    return false;
+                }
+            }
+            // A stale arm effect from a session that already stopped is
+            // ignored: only a ready native plugin may own the binding.
+            let ready = self
+                .plugins
+                .native
+                .get(bare)
+                .is_some_and(|entry| matches!(entry.status(), NativePluginStatus::Ready));
+            if !ready {
+                return false;
+            }
+            self.native_hotkey_owner = Some((bare.to_string(), action.to_string()));
+            self.send_net(crate::net::NetCommand::HotkeyArm {
+                plugin_id: bare.to_string(),
+                action: action.to_string(),
+            });
+            false
+        } else if self
+            .native_hotkey_owner
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == bare)
+        {
+            self.native_hotkey_owner = None;
+            self.send_net(crate::net::NetCommand::HotkeyDisarm {
+                plugin_id: bare.to_string(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Disarm Ctrl+Shift+V when the plugin that owns it is no longer an active
+    /// ready native session (disabled, removed, failed or quitting).
+    pub(crate) fn sync_native_hotkey(&mut self) {
+        let Some((owner, _)) = self.native_hotkey_owner.clone() else {
+            return;
+        };
+        let ready = self
+            .plugins
+            .native
+            .get(&owner)
+            .is_some_and(|entry| matches!(entry.status(), NativePluginStatus::Ready));
+        if !ready {
+            self.native_hotkey_owner = None;
+            self.send_net(crate::net::NetCommand::HotkeyDisarm { plugin_id: owner });
+        }
+    }
+
+    /// The global Ctrl+Shift+V fired: invoke the armed plugin action through
+    /// the normal serialized worker queue. A busy or stopped session drops it.
+    pub(crate) fn native_hotkey_triggered(&mut self, plugin_id: &str, action: &str) {
+        let Some(bare) = normalize_plugin_id(plugin_id) else {
+            return;
+        };
+        // Only the plugin that owns the armed binding may be invoked by a
+        // trigger; a stale event for a disarmed or different plugin is dropped.
+        let owns = self
+            .native_hotkey_owner
+            .as_ref()
+            .is_some_and(|(owner, armed)| owner == bare && armed == action);
+        if !owns {
+            return;
+        }
+        let ready = self
+            .plugins
+            .native
+            .get(bare)
+            .is_some_and(|entry| matches!(entry.status(), NativePluginStatus::Ready));
+        if !ready {
+            return;
+        }
+        let _ = self.invoke_native_plugin_with_inputs(
+            bare,
+            action,
+            NativeActionValue::Null,
+            BTreeMap::new(),
+        );
+    }
+
+    /// The in-window Ctrl+Shift+V fallback: invoke the action the currently
+    /// armed plugin registered, exactly as a global trigger would.
+    pub fn trigger_native_hotkey(&mut self, cx: &mut Context<Self>) {
+        if let Some((plugin_id, action)) = self.native_hotkey_owner.clone() {
+            self.native_hotkey_triggered(&plugin_id, &action);
+            cx.notify();
+        }
+    }
+
+    /// The net thread's answer to an arm request. A failure releases the
+    /// owner and shows a host error toast.
+    pub(crate) fn native_hotkey_result(
+        &mut self,
+        plugin_id: &str,
+        action: &str,
+        ok: bool,
+        error: Option<String>,
+    ) {
+        if ok {
+            return;
+        }
+        let owned = self
+            .native_hotkey_owner
+            .as_ref()
+            .is_some_and(|(owner, armed)| owner == plugin_id && armed == action);
+        if owned {
+            self.native_hotkey_owner = None;
+        }
+        let message = error.unwrap_or_else(|| "unknown error".to_string());
+        self.notify_error(format!("Ctrl+Shift+V could not be bound: {message}"));
     }
 
     /// The once-a-second beat's package check: Installer install/uninstall
@@ -781,6 +939,19 @@ impl Store {
         action: &str,
         value: NativeActionValue,
     ) -> Result<(), String> {
+        self.invoke_native_plugin_with_inputs(plugin_id, action, value, BTreeMap::new())
+    }
+
+    /// Send one native plugin action together with the current text of the
+    /// screen's `inputs` fields. The map travels only for screens that declare
+    /// `inputs`; the page passes an empty map otherwise.
+    pub fn invoke_native_plugin_with_inputs(
+        &mut self,
+        plugin_id: &str,
+        action: &str,
+        value: NativeActionValue,
+        inputs: BTreeMap<String, String>,
+    ) -> Result<(), String> {
         let bare = normalize_plugin_id(plugin_id)
             .ok_or_else(|| format!("'{plugin_id}' is not a plugin id"))?;
         if action.trim().is_empty() {
@@ -790,6 +961,9 @@ impl Store {
             && !number.is_finite()
         {
             return Err("native plugin action value must be a finite number".into());
+        }
+        if inputs.keys().any(|id| id.trim().is_empty()) {
+            return Err("native plugin input id must not be empty".into());
         }
         let Some(entry) = self.plugins.native.get(bare) else {
             return Err(format!("plugin '{bare}' is not an active native plugin"));
@@ -818,6 +992,7 @@ impl Store {
             .send(NativeCommand::Invoke {
                 action: action.to_string(),
                 value,
+                inputs,
                 now_ms,
             })
             .is_err()
@@ -963,15 +1138,161 @@ impl Store {
 /// plugin is enabled by default, unless an existing file still carries V1's
 /// `pomodoro.enable_pomodoro` value; every other plugin is off until explicitly
 /// enabled. Reading the preference never writes settings.
+/// The five first-party tool plugins that moved out of Station's old Tools
+/// pages. They are enabled on a clean install and seed their own settings from
+/// the retired legacy sections on first activation.
+pub(crate) const TOOL_PLUGIN_IDS: &[&str] = &[
+    "formatters",
+    "clipboard-password",
+    "nuget-local",
+    "snapit",
+    "keep-awake",
+];
+
 fn enabled_preference(settings: &AppSettings, plugin_id: &str) -> bool {
     if let Some(enabled) = settings.plugins.enabled.get(plugin_id) {
         return *enabled;
     }
-    plugin_id == POMODORO_PLUGIN_ID
-        && settings
+    match plugin_id {
+        POMODORO_PLUGIN_ID => settings
             .pomodoro
             .as_ref()
-            .is_none_or(|legacy| legacy.enable_pomodoro)
+            .is_none_or(|legacy| legacy.enable_pomodoro),
+        // The two old Tools gates are the legacy activation switches; when
+        // their section is absent the default is on (lossless move).
+        "clipboard-password" => settings
+            .clipboard_password
+            .as_ref()
+            .is_none_or(|legacy| legacy.enable_clipboard_password),
+        "nuget-local" => settings
+            .nuget_local
+            .as_ref()
+            .is_none_or(|legacy| legacy.enable_nuget),
+        "formatters" | "snapit" | "keep-awake" => true,
+        _ => false,
+    }
+}
+
+/// First-activation seed of a tool plugin's own `<data_dir>/settings.json`
+/// from the retired Station settings sections. Returns the legacy section to
+/// clear once the seed is safely on disk; a missing file, an already-seeded
+/// plugin (file exists) or a write failure returns `None` and leaves the
+/// legacy data untouched so the next refresh can retry or the plugin can use
+/// its defaults. `formatters` has no persisted state and never seeds.
+fn seed_tool_plugin_data(
+    package: &PluginPackage,
+    data_dir: &Path,
+    settings: &AppSettings,
+) -> Option<&'static str> {
+    let id = package.plugin_id.as_str();
+    if !TOOL_PLUGIN_IDS.contains(&id) || id == "formatters" {
+        return None;
+    }
+    let path = data_dir.join("settings.json");
+    if path.exists() {
+        return None;
+    }
+    let (section, document) = match id {
+        "clipboard-password" => {
+            let legacy = settings.clipboard_password.as_ref()?;
+            (
+                "clipboard-password",
+                json!({
+                    "schema_version": 1,
+                    "encoded_password": legacy.encrypted_password,
+                }),
+            )
+        }
+        "nuget-local" => {
+            let legacy = settings.nuget_local.as_ref()?;
+            (
+                "nuget-local",
+                json!({
+                    "schema_version": 1,
+                    "watch_folder": legacy.watch_folder,
+                    "filter": legacy.nuget_package_filter,
+                    "file_copy_delay_ms": legacy.file_copy_delay_ms,
+                    "count_reset_interval_seconds": legacy.count_reset_interval_seconds,
+                }),
+            )
+        }
+        "snapit" => {
+            let legacy = settings.snapit.as_ref()?;
+            (
+                "snapit",
+                json!({"schema_version": 1, "auto_start": legacy.auto_start}),
+            )
+        }
+        "keep-awake" => {
+            let legacy = settings.keep_awake.as_ref()?;
+            (
+                "keep-awake",
+                json!({"schema_version": 1, "enabled": legacy.enabled}),
+            )
+        }
+        _ => return None,
+    };
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        tracing::warn!(
+            "could not prepare plugin data directory {}: {err}",
+            data_dir.display()
+        );
+        return None;
+    }
+    let temp = data_dir.join("settings.json.tmp");
+    let text = match serde_json::to_string_pretty(&document) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!("could not serialize the {id} settings seed: {err}");
+            return None;
+        }
+    };
+    if let Err(err) = std::fs::write(&temp, text) {
+        let _ = std::fs::remove_file(&temp);
+        tracing::warn!("could not write {}: {err}", temp.display());
+        return None;
+    }
+    if let Err(err) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        tracing::warn!("could not replace {}: {err}", path.display());
+        return None;
+    }
+    Some(section)
+}
+
+/// Clear the legacy data fields a first-activation seed consumed, keeping the
+/// retired sections themselves (and the activation switches) for the legacy
+/// fallback. Runs only after every seed was written successfully.
+fn clear_consumed_legacy_data(settings: &mut AppSettings, seeded: &[&'static str]) {
+    for id in seeded {
+        match *id {
+            "clipboard-password" => {
+                if let Some(legacy) = settings.clipboard_password.as_mut() {
+                    legacy.encrypted_password = None;
+                }
+            }
+            "nuget-local" => {
+                if let Some(legacy) = settings.nuget_local.as_mut() {
+                    let defaults = warp_station_core::settings::NugetLocalSettings::default();
+                    legacy.watch_folder = defaults.watch_folder;
+                    legacy.nuget_package_filter = defaults.nuget_package_filter;
+                    legacy.file_copy_delay_ms = defaults.file_copy_delay_ms;
+                    legacy.count_reset_interval_seconds = defaults.count_reset_interval_seconds;
+                }
+            }
+            "snapit" => {
+                if let Some(legacy) = settings.snapit.as_mut() {
+                    legacy.auto_start = false;
+                }
+            }
+            "keep-awake" => {
+                if let Some(legacy) = settings.keep_awake.as_mut() {
+                    legacy.enabled = false;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn activation_for(
@@ -1192,7 +1513,7 @@ async fn run_native_actor(
             return;
         }
     };
-    apply_native_effects(&init_effects);
+    apply_native_effects(&launch.plugin_id, &init_effects);
     let first = match session.ui().await {
         Ok(update) => update,
         Err(error) => {
@@ -1200,7 +1521,7 @@ async fn run_native_actor(
             return;
         }
     };
-    native_apply_screen(&shared, first, false);
+    native_apply_screen(&launch.plugin_id, &shared, first, false);
 
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1211,9 +1532,19 @@ async fn run_native_actor(
             biased;
             command = commands.recv() => {
                 match command {
-                    Some(NativeCommand::Invoke { action, value, now_ms }) => {
-                        match session.invoke(&action, value, now_ms).await {
-                            Ok(update) => native_apply_screen(&shared, update, true),
+                    Some(NativeCommand::Invoke {
+                        action,
+                        value,
+                        inputs,
+                        now_ms,
+                    }) => {
+                        match session
+                            .invoke_with_inputs(&action, value, inputs, now_ms)
+                            .await
+                        {
+                            Ok(update) => {
+                                native_apply_screen(&launch.plugin_id, &shared, update, true)
+                            }
                             Err(error) => {
                                 native_runtime_failed(&session, &launch, &shared, error.message()).await;
                                 return;
@@ -1221,7 +1552,9 @@ async fn run_native_actor(
                         }
                     }
                     Some(NativeCommand::Ui) => match session.ui().await {
-                        Ok(update) => native_apply_screen(&shared, update, false),
+                        Ok(update) => {
+                            native_apply_screen(&launch.plugin_id, &shared, update, false)
+                        }
                         Err(error) => {
                             native_runtime_failed(&session, &launch, &shared, error.message()).await;
                             return;
@@ -1274,16 +1607,17 @@ async fn native_tick_once(
     now_ms: u64,
 ) -> Result<(), warp_station_core::plugin::PluginError> {
     let update = session.tick(now_ms).await?;
-    native_apply_screen(shared, update, false);
+    native_apply_screen(session.plugin_id(), shared, update, false);
     Ok(())
 }
 
 fn native_apply_screen(
+    plugin_id: &str,
     shared: &Arc<Mutex<NativeRuntimeState>>,
     update: NativeScreenUpdate,
     clear_busy: bool,
 ) {
-    apply_native_effects(&update.effects);
+    apply_native_effects(plugin_id, &update.effects);
     let mut state = shared.lock().expect("native plugin state lock poisoned");
     state.view = Some(update);
     state.status = NativePluginStatus::Ready;
@@ -1363,14 +1697,46 @@ fn desktop_notice_for(effect: &NativeEffect) -> Option<DesktopNotice> {
             summary: summary.clone(),
             body: body.clone(),
         }),
-        NativeEffect::Alert {} => None,
+        NativeEffect::Alert {} | NativeEffect::Toast { .. } | NativeEffect::Hotkey { .. } => None,
     }
+}
+
+/// A host-side native effect that belongs to the Store on the UI thread. The
+/// plugin worker runs off that thread, so [`apply_native_effects`] queues these
+/// and the once-a-second beat drains them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NativeHostEvent {
+    /// An in-app toast: the plugin's own feedback, never a desktop notice.
+    Toast {
+        message: String,
+        kind: NativeToastKind,
+    },
+    /// Arm or disarm the global Ctrl+Shift+V for one plugin's action.
+    Hotkey {
+        plugin_id: String,
+        action: String,
+        enabled: bool,
+    },
+}
+
+fn native_host_events() -> &'static Mutex<Vec<NativeHostEvent>> {
+    static EVENTS: OnceLock<Mutex<Vec<NativeHostEvent>>> = OnceLock::new();
+    EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Take the host-side native effects queued since the last Store drain.
+pub(crate) fn take_native_host_events() -> Vec<NativeHostEvent> {
+    let mut queue = native_host_events()
+        .lock()
+        .expect("native host event queue poisoned");
+    std::mem::take(&mut *queue)
 }
 
 /// Apply validated native effects in order. Desktop notifications bypass
 /// Station's general notification gate (the plugin's own setting is the gate);
-/// the alert plays the bundled chime at its fixed default level.
-fn apply_native_effects(effects: &[NativeEffect]) {
+/// the alert plays the bundled chime at its fixed default level. `toast` and
+/// `hotkey` cross to the Store through [`NativeHostEvent`].
+fn apply_native_effects(plugin_id: &str, effects: &[NativeEffect]) {
     for effect in effects {
         match effect {
             NativeEffect::Notify { .. } => {
@@ -1379,6 +1745,25 @@ fn apply_native_effects(effects: &[NativeEffect]) {
                 }
             }
             NativeEffect::Alert {} => alert::play_detached(alert::VOLUME_MAX),
+            NativeEffect::Toast { message, kind } => {
+                native_host_events()
+                    .lock()
+                    .expect("native host event queue poisoned")
+                    .push(NativeHostEvent::Toast {
+                        message: message.clone(),
+                        kind: *kind,
+                    });
+            }
+            NativeEffect::Hotkey { action, enabled } => {
+                native_host_events()
+                    .lock()
+                    .expect("native host event queue poisoned")
+                    .push(NativeHostEvent::Hotkey {
+                        plugin_id: plugin_id.to_string(),
+                        action: action.clone(),
+                        enabled: *enabled,
+                    });
+            }
         }
     }
 }

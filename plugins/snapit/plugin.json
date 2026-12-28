@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "snapit",
+  "name": "SnapIt",
+  "description": "Snap windows into zone layouts",
+  "version": "1.0.0",
+  "surface": "tools",
+  "platforms": ["windows"],
+  "requires": ["app:warp-snapit"],
+  "library": { "windows": "lib/snapit.dll" },
+  "abi_version": 1
+}

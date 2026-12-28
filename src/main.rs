@@ -91,23 +91,6 @@ fn main() {
                 },
             );
 
-            // the companion watches this process (--parent) and exits when Warp Station dies
-            #[cfg(windows)]
-            {
-                if store.read(cx).settings().snapit.auto_start {
-                    if let Err(err) = warp_station_core::snapit::start() {
-                        tracing::warn!("SnapIt auto-start failed: {err}");
-                    }
-                }
-            }
-
-            #[cfg(windows)]
-            if store.read(cx).settings().keep_awake.enabled {
-                if let Err(err) = warp_station_core::keepawake::set_enabled(true) {
-                    tracing::warn!("Keep awake auto-start failed: {err}");
-                }
-            }
-
             // net events → store; the timer-fallback cadence, the burst cap
             // and the gpui-rev caveat live in the pump
             warpui_kit_core::pump::spawn(cx, event_rx, {

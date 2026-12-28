@@ -9,17 +9,13 @@ use crate::theme;
 use crate::ui::A11y;
 use crate::ui::azure_tab::RunVerb;
 use crate::ui::changes::{BranchVerb, ChangesTarget, ChangesVerb};
-use crate::ui::clipboard_password::{ClipboardPasswordDrawer, copy_stored_password};
-use crate::ui::formatters::FormattersDrawer;
 use crate::ui::icon;
-use crate::ui::nuget::NugetDrawer;
 use crate::ui::overview::{self, RepoVerb};
 use crate::ui::plugins::{self, NativePluginPage, PluginPage};
 use crate::ui::pr_issues::ActivityVerb;
 use crate::ui::resize;
 use crate::ui::status_spinner;
 use crate::ui::summary::SummaryPage;
-use crate::ui::windows_tools::{KeepAwakePage, SnapItPage};
 use crate::ui::worktrees::WorktreeVerb;
 use gpui::prelude::*;
 use gpui::{
@@ -30,7 +26,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_station_core::activity::{ActivityItem, ActivityRun};
 use warp_station_core::model::WorktreeRow;
-use warp_station_core::plugin::PluginRuntimeKind;
+use warp_station_core::plugin::{PluginRuntimeKind, PluginSurface};
 use warpui_kit_core::actions::{ActionSpec, Reversibility, Tone};
 use warpui_kit_core::text_menu::{self, TextMenuAnchor};
 use warpui_kit_core::{about, motion, shell};
@@ -47,14 +43,19 @@ enum Section {
     Settings,
 }
 
-/// The Tools section's pages.
-#[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    Formatters,
-    Nuget,
-    ClipboardPassword,
-    SnapIt,
-    KeepAwake,
+/// First-party Tools order; other tool plugins follow by package id.
+const TOOL_PLUGIN_ORDER: &[&str] = &[
+    "formatters",
+    "clipboard-password",
+    "nuget-local",
+    "snapit",
+    "keep-awake",
+];
+
+/// One cached page for a `surface: "tools"` plugin inside the Tools section.
+enum ToolPageEntity {
+    Native(Entity<NativePluginPage>),
+    Process(Entity<PluginPage>),
 }
 
 /// How wide the title bar's search field is.
@@ -728,7 +729,16 @@ const ABOUT_LICENSE: &str = include_str!("../../LICENSE");
 pub struct MainWindow {
     pub store: Entity<Store>,
     section: Section,
-    tool: Tool,
+    /// The tool plugin selected in the Tools list, remembered across section
+    /// switches; `None` means the first active tool (or no tools at all).
+    tool_selected: Option<String>,
+    /// One page per active tool plugin while its page has been opened; the
+    /// cache keeps each page's unsaved field text and scroll position across
+    /// switches. Pages for plugins that stop being active are dropped.
+    tool_pages: std::collections::HashMap<String, ToolPageEntity>,
+    /// The tool whose native `ui` was requested last while Tools is on screen,
+    /// so selecting a tool asks for a fresh screen once, not every frame.
+    tool_ui_requested: Option<String>,
     /// About: which installed member the detail shows. The app you are in
     /// until the user picks another.
     about_selected: warpui_kit_core::about::AppId,
@@ -773,12 +783,6 @@ pub struct MainWindow {
     /// exactly the row the cursor sits on. Rebuilt by every render; the popup
     /// is one screenful at most.
     search_openable: Vec<SearchRow>,
-    /// The tools' pages, built the first time each opens.
-    formatters: Option<Entity<FormattersDrawer>>,
-    nuget_drawer: Option<Entity<NugetDrawer>>,
-    clipboard_drawer: Option<Entity<ClipboardPasswordDrawer>>,
-    snapit_page: Option<Entity<SnapItPage>>,
-    keep_awake_page: Option<Entity<KeepAwakePage>>,
     /// A left press landed on the titlebar background; the first move turns
     /// it into a window drag (Linux/macOS — Windows uses the HTCAPTION path).
     titlebar_should_move: bool,
@@ -876,20 +880,25 @@ impl MainWindow {
         })
         .detach();
         let focus_handle = cx.focus_handle();
-        // E2E hook: WARP_STATION_TOOLS_OPEN=formatters|nuget|clipboard opens
-        // that tool on launch
-        let tool = match std::env::var("WARP_STATION_TOOLS_OPEN").as_deref() {
-            Ok("formatters") => Some(Tool::Formatters),
-            Ok("nuget") => Some(Tool::Nuget),
-            Ok("clipboard") => Some(Tool::ClipboardPassword),
-            _ => None,
-        };
+        // E2E hook: WARP_STATION_TOOLS_OPEN=formatters|nuget|clipboard|snapit|
+        // keep-awake opens that tool plugin on launch. The old names map to the
+        // tool plugin ids (`nuget` -> `nuget-local`, `clipboard` ->
+        // `clipboard-password`).
+        let tool_open: Option<&'static str> =
+            match std::env::var("WARP_STATION_TOOLS_OPEN").as_deref() {
+                Ok("formatters") => Some("formatters"),
+                Ok("nuget") => Some("nuget-local"),
+                Ok("clipboard") => Some("clipboard-password"),
+                Ok("snapit") => Some("snapit"),
+                Ok("keep-awake") => Some("keep-awake"),
+                _ => None,
+            };
         let text_menu = text_menu::install(cx);
         let this = Self {
             store,
             // E2E hook: WARP_STATION_PAGE=settings|summary opens that section
             section: match std::env::var("WARP_STATION_PAGE").as_deref() {
-                _ if tool.is_some() => Section::Tools,
+                _ if tool_open.is_some() => Section::Tools,
                 Ok("settings") => Section::Settings,
                 Ok("summary") => Section::Summary,
                 Ok("pomodoro") => Section::Pomodoro,
@@ -897,7 +906,9 @@ impl MainWindow {
                 Ok("about") => Section::About,
                 _ => Section::Repos,
             },
-            tool: tool.unwrap_or(Tool::Formatters),
+            tool_selected: tool_open.map(str::to_string),
+            tool_pages: std::collections::HashMap::new(),
+            tool_ui_requested: None,
             about_selected: about::AppId::Station,
             // the running app is known without asking any process, so About
             // never draws an empty list while the scan runs
@@ -923,11 +934,6 @@ impl MainWindow {
             global_search,
             search_cursor: 0,
             search_openable: Vec::new(),
-            formatters: None,
-            nuget_drawer: None,
-            clipboard_drawer: None,
-            snapit_page: None,
-            keep_awake_page: None,
             titlebar_should_move: false,
             wand_queue_open: false,
             wand_form_inputs: std::collections::HashMap::new(),
@@ -1012,6 +1018,22 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        // The Tools pages' local poll only runs while Tools is on screen: park
+        // every cached tool page the moment another section draws. (The Store's
+        // native actors keep ticking regardless; this only stops repaint polls.)
+        if self.section != Section::Tools {
+            for page in self.tool_pages.values() {
+                match page {
+                    ToolPageEntity::Native(page) => {
+                        page.update(cx, |page, cx| page.set_section_active(false, cx));
+                    }
+                    ToolPageEntity::Process(page) => {
+                        page.update(cx, |page, cx| page.set_section_active(false, cx));
+                    }
+                }
+            }
+            self.tool_ui_requested = None;
+        }
         // the OS title carries the same activity as the titlebar chip; the
         // store's string changes on the same transition the chip redraws for
         let title = warpui_kit_core::activity::activity_title(
@@ -1145,12 +1167,11 @@ impl Render for MainWindow {
                     }
                 }
                 if modifiers.control && modifiers.shift && key == "v" {
-                    let message = copy_stored_password(&this.store, cx);
-                    let kind = crate::store::NoticeKind::for_copy_message(message);
-                    this.store.update(cx, |s, cx| {
-                        s.notify(kind, message.to_string());
-                        cx.notify();
-                    });
+                    // In-window fallback for sessions where the system-wide
+                    // grab did not land: the armed plugin action runs the same
+                    // way a global trigger would (the plugin copies the secret).
+                    this.store
+                        .update(cx, |store, cx| store.trigger_native_hotkey(cx));
                     cx.stop_propagation();
                     return;
                 }
@@ -1905,6 +1926,7 @@ impl MainWindow {
                 .debug_selector(move || format!("toast-{id}"))
                 .role(gpui::Role::Alert)
                 .aria_label(notice.text.clone())
+                .test_support()
                 .occlude()
                 .max_w(px(420.))
                 .flex()
@@ -3809,79 +3831,72 @@ impl MainWindow {
         }
     }
 
-    /// The Tools section: a row per tool the settings allow, its page beside
-    /// the list. Pages are built the first time they open and keep their state.
-    fn render_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (clipboard_enabled, nuget_enabled) = self.store.read(cx).settings_with(|settings| {
+    /// The Tools section: the active `surface: "tools"` plugins in their list,
+    /// the selected plugin's page beside it. Pages are built on first selection
+    /// and cached per plugin; leaving Tools parks their polls while the Store's
+    /// native actors keep running.
+    fn render_tools(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut tool_plugins: Vec<plugins::InstalledPlugin> = self
+            .store
+            .read(cx)
+            .active_plugins()
+            .into_iter()
+            .filter(|plugin| plugin.package.surface == PluginSurface::Tools)
+            .cloned()
+            .collect();
+        tool_plugins.sort_by_key(|plugin| {
             (
-                settings.clipboard_password.enable_clipboard_password,
-                settings.nuget_local.enable_nuget,
+                TOOL_PLUGIN_ORDER
+                    .iter()
+                    .position(|id| *id == plugin.id())
+                    .unwrap_or(TOOL_PLUGIN_ORDER.len()),
+                plugin.id().to_string(),
             )
         });
-        let watching = self.store.read(cx).nuget.watching;
-        let mut tools = vec![(
-            Tool::Formatters,
-            "tool-formatters",
-            "Formatters",
-            "Base64 and case conversion",
-        )];
-        if clipboard_enabled {
-            tools.push((
-                Tool::ClipboardPassword,
-                "tool-clipboard",
-                "Clipboard Password",
-                "One stored password",
-            ));
-        }
-        if nuget_enabled {
-            tools.push((
-                Tool::Nuget,
-                "tool-nuget",
-                "NuGet Package Manager",
-                if watching {
-                    "Watching for builds"
-                } else {
-                    "Watch is idle"
-                },
-            ));
-        }
-        if cfg!(windows) {
-            tools.push((
-                Tool::SnapIt,
-                "tool-snapit",
-                "SnapIt",
-                if warp_station_core::snapit::is_running() {
-                    "Running"
-                } else {
-                    "Stopped"
-                },
-            ));
-            tools.push((
-                Tool::KeepAwake,
-                "tool-keep-awake",
-                "Keep Awake",
-                if warp_station_core::keepawake::is_enabled() {
-                    "On"
-                } else {
-                    "Off"
-                },
-            ));
-        }
-        // a tool switched off in Settings falls back to the first
-        let active = if tools.iter().any(|tool| tool.0 == self.tool) {
-            self.tool
-        } else {
-            Tool::Formatters
-        };
+        self.tool_pages
+            .retain(|id, _| tool_plugins.iter().any(|plugin| plugin.id() == id));
+        let selected = self
+            .tool_selected
+            .clone()
+            .filter(|id| tool_plugins.iter().any(|plugin| plugin.id() == id))
+            .or_else(|| tool_plugins.first().map(|plugin| plugin.id().to_string()));
+        self.tool_selected = selected.clone();
 
         let mut rows = div().flex().flex_col().pt_1();
-        for (tool, id, label, hint) in tools {
+        if tool_plugins.is_empty() {
             rows = rows.child(
-                shell::list_row(id, tool == active)
-                    .debug_selector(move || id.into())
-                    .a11y_tab(label, tool == active)
+                div()
+                    .id("tools-empty")
+                    .debug_selector(|| "tools-empty".into())
+                    .role(gpui::Role::Status)
+                    .aria_label("No tools enabled")
+                    .test_support()
+                    .px_4()
+                    .py_2p5()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child("No tools enabled"),
+            );
+        }
+        for plugin in &tool_plugins {
+            let id = plugin.id().to_string();
+            let selector = format!("tool-{id}");
+            let label = plugin.name().to_string();
+            let hint = plugin.description().to_string();
+            let is_selected = selected.as_deref() == Some(id.as_str());
+            let click_id = id.clone();
+            rows = rows.child(
+                shell::list_row(SharedString::from(selector.clone()), is_selected)
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .a11y_tab(label.clone(), is_selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tool = tool;
+                        if this.tool_selected.as_deref() != Some(click_id.as_str()) {
+                            this.tool_selected = Some(click_id.clone());
+                            this.tool_ui_requested = None;
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -3918,42 +3933,110 @@ impl MainWindow {
             .child(rows)
             .child(resize::handle(Pane::PageList));
 
-        let store = self.store.clone();
-        let page = match active {
-            Tool::Formatters => self
-                .formatters
-                .get_or_insert_with(|| cx.new(|cx| FormattersDrawer::new(store, window, cx)))
-                .clone()
-                .into_any_element(),
-            Tool::Nuget => self
-                .nuget_drawer
-                .get_or_insert_with(|| cx.new(|cx| NugetDrawer::new(store, window, cx)))
-                .clone()
-                .into_any_element(),
-            Tool::ClipboardPassword => self
-                .clipboard_drawer
-                .get_or_insert_with(|| cx.new(|cx| ClipboardPasswordDrawer::new(store, window, cx)))
-                .clone()
-                .into_any_element(),
-            Tool::SnapIt => self
-                .snapit_page
-                .get_or_insert_with(|| cx.new(|_| SnapItPage::new(store)))
-                .clone()
-                .into_any_element(),
-            Tool::KeepAwake => self
-                .keep_awake_page
-                .get_or_insert_with(|| cx.new(|_| KeepAwakePage::new(store)))
-                .clone()
+        let detail: gpui::AnyElement = match selected {
+            Some(id) => {
+                let plugin = tool_plugins
+                    .iter()
+                    .find(|plugin| plugin.id() == id)
+                    .cloned();
+                let Some(plugin) = plugin else {
+                    return div().into_any_element();
+                };
+                let window_active = self.window_active;
+                let window_visible = self.window_visible;
+                // Only the selected tool's page polls while Tools is on screen.
+                for (page_id, page) in &mut self.tool_pages {
+                    if page_id == &id {
+                        continue;
+                    }
+                    match page {
+                        ToolPageEntity::Native(page) => {
+                            page.update(cx, |page, cx| page.set_section_active(false, cx));
+                        }
+                        ToolPageEntity::Process(page) => {
+                            page.update(cx, |page, cx| page.set_section_active(false, cx));
+                        }
+                    }
+                }
+                if !self.tool_pages.contains_key(&id) {
+                    let store = self.store.clone();
+                    let page = if plugin.package.runtime == PluginRuntimeKind::NativeLibrary {
+                        let page = cx.new(|cx| NativePluginPage::new(store, id.clone(), cx));
+                        page.update(cx, |page, cx| {
+                            page.set_window_state(window_active, window_visible, cx)
+                        });
+                        ToolPageEntity::Native(page)
+                    } else {
+                        let page = cx.new(|cx| PluginPage::new(store, id.clone(), cx));
+                        page.update(cx, |page, cx| {
+                            page.set_window_state(window_active, window_visible, cx)
+                        });
+                        ToolPageEntity::Process(page)
+                    };
+                    self.tool_pages.insert(id.clone(), page);
+                }
+                let native = matches!(
+                    self.tool_pages.get(&id),
+                    Some(ToolPageEntity::Native(_))
+                );
+                let page_element: gpui::AnyElement = match self.tool_pages.get(&id) {
+                    Some(ToolPageEntity::Native(page)) => {
+                        page.update(cx, |page, cx| {
+                            page.set_window_state(window_active, window_visible, cx);
+                            page.set_section_active(true, cx);
+                        });
+                        page.clone().into_any_element()
+                    }
+                    Some(ToolPageEntity::Process(page)) => {
+                        page.update(cx, |page, cx| {
+                            page.set_window_state(window_active, window_visible, cx);
+                            page.set_section_active(true, cx);
+                        });
+                        page.clone().into_any_element()
+                    }
+                    None => div().into_any_element(),
+                };
+                if native && self.tool_ui_requested.as_deref() != Some(id.as_str()) {
+                    let requested = self.store.update(cx, |store, _| {
+                        store.request_native_plugin_ui(&id).is_ok()
+                    });
+                    if requested {
+                        self.tool_ui_requested = Some(id.clone());
+                    }
+                }
+                shell::detail_pane()
+                    .debug_selector(|| "tool-page".into())
+                    .child(page_element)
+                    .into_any_element()
+            }
+            None => shell::detail_pane()
+                .debug_selector(|| "tool-page".into())
+                .child(
+                    div()
+                        .id("tool-page-empty")
+                        .debug_selector(|| "tool-page-empty".into())
+                        .role(gpui::Role::Status)
+                        .aria_label(
+                            "No tools enabled — install or enable tool plugins in Settings → Plugins.",
+                        )
+                        .test_support()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .text_size(px(theme::font_body()))
+                        .text_color(theme::text_dim())
+                        .child(
+                            "No tools enabled — install or enable tool plugins in Settings → Plugins.",
+                        ),
+                )
                 .into_any_element(),
         };
         resize::row(
             &self.store,
             Pane::PageList,
-            shell::panes().child(list).child(
-                shell::detail_pane()
-                    .debug_selector(|| "tool-page".into())
-                    .child(page),
-            ),
+            shell::panes().child(list).child(detail),
         )
         .into_any_element()
     }
@@ -4079,7 +4162,8 @@ impl MainWindow {
             // SnapIt has no window, so "Open controls" lands here.
             about::Action::SnapIt => {
                 self.section = Section::Tools;
-                self.tool = Tool::SnapIt;
+                self.tool_selected = Some("snapit".to_string());
+                self.tool_ui_requested = None;
                 cx.notify();
             }
             about::Action::CopyVersion => {

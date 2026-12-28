@@ -1,0 +1,20 @@
+[package]
+name = "clipboard-password"
+version = "1.0.0"
+edition = "2024"
+description = "Clipboard Password native plugin for Warp Station"
+license = "GPL-3.0"
+publish = false
+
+# One library target that is both loadable as a native plugin (`cdylib`) and
+# linkable by this crate's unit tests (`rlib`). The plugin is its own Cargo
+# package with its own lockfile; it is not a workspace member of Station.
+[lib]
+name = "clipboard_password"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Only the JSON/ABI surface: no UI toolkit, no host binary, no network and no
+# clipboard crate (the platform clipboard call lives in this crate).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

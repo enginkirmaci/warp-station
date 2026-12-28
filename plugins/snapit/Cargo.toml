@@ -1,0 +1,20 @@
+[package]
+name = "snapit"
+version = "1.0.0"
+edition = "2024"
+description = "SnapIt native plugin for Warp Station"
+license = "GPL-3.0"
+publish = false
+
+# One library target that is both loadable as a native plugin (`cdylib`) and
+# linkable by this crate's unit tests (`rlib`). The plugin is its own Cargo
+# package with its own lockfile; it is not a workspace member of Station.
+[lib]
+name = "snapit"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Only JSON and the data/ABI surface: no UI toolkit, no host binary and no
+# third-party process or window helper.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

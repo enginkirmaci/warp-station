@@ -104,7 +104,7 @@ davranışları (belirtilen değişiklikler dışında) korunur.
   paket. **Aktif**: Station'da etkinleştirilmiş ve runtime'ı çalışan/çalışabilen
   kurulu paket. Kurulu ama pasif paket normaldir.
 - **Kanonik paket kimliği**: `<kind>:<id>`.
-  - Uygulamalar: `app:<app-id>` (ör. `app:warp-pomodoro`, `app:warp-notes`).
+  - Uygulamalar: `app:<app-id>` (ör. `app:warp-notes`, `app:warp-snapit`).
   - Plugin'ler: `plugin:<plugin-id>` (ör. `plugin:pomodoro`).
   - Yeni `packages` komutları yalnızca kanonik kimlik kabul eder. Mevcut
     uygulama komutlarındaki `--app <name>` gibi argümanlar uygulama adı olarak
@@ -208,7 +208,7 @@ warp-installer packages on app:warp-notes
 warp-installer packages on plugin:pomodoro --dry-run
 warp-installer packages on app:warp-notes --source local-build
 warp-installer packages off plugin:pomodoro
-warp-installer packages off app:warp-pomodoro --yes
+warp-installer packages off plugin:pomodoro --yes
 ```
 
 - **`packages list`**: her paket için kanonik id, tür, ad, sürüm, kaynak(lar),
@@ -281,32 +281,46 @@ warp-installer packages off app:warp-pomodoro --yes
     "id": "pomodoro",
     "name": "Pomodoro",
     "description": "Focus timer",
-    "version": "1.0.0",
-    "requires": ["app:warp-pomodoro"],
-    "window": true
+    "version": "2.0.0",
+    "library": {
+      "linux": "lib/libpomodoro.so",
+      "windows": "lib/pomodoro.dll"
+    },
+    "abi_version": 1
   }
   ```
+
+  > **Superseded in part:** `plugin:pomodoro` artık native bir pakettir;
+  > `library`/`abi_version` alanları [SPEC-pomodoro-native-plugin.md](SPEC-pomodoro-native-plugin.md)
+  > delta'sı ile eklenmiştir. `requires` alanı diğer paketler için geçerlidir
+  > (ör. `plugin:snapit` → `app:warp-snapit`).
 
   - `requires`: kanonik paket kimliği dizisi; yalnızca `app:` ve `plugin:`
     kimlikleri, kendine bağımlılık yok, tekrar yok. Bağımlılık döngüleri
     Installer tarafından publish/install sırasında reddedilir.
   - `executable`: current platform için en az bir girdi, mevcut V1 kurallarıyla
     (paket içinde, göreli, dosya mevcut, Unix'te çalıştırılabilir) doğrulanır.
-    `executable` yoksa `requires` boş olamaz. İkisi birlikte de olabilir.
-  - `requires` dolu ve `executable` yoksa paket **app-backed** plugin'dir; runtime
-    kodu Station'ın yerleşik adapter'ından gelir (ör. Pomodoro). Station'da
-    böyle bir plugin için adapter yoksa aktivasyon açık bir hatayla reddedilir.
+    `executable` yoksa ve `library` de yoksa `requires` boş olamaz. İkisi
+    birlikte de olabilir.
+  - `requires` dolu ve `executable`/`library` yoksa paket **app-backed**
+    plugin'dir; runtime kodu Station'ın yerleşik adapter'ından gelir. Yerleşik
+    Pomodoro adapter'ı SPEC-pomodoro-native-plugin.md ile kaldırılmıştır;
+    adapter'ı olmayan app-backed paket Station'da aktive edilemez ve açık bir
+    hatayla reddedilir.
   - Id, ad, sürüm, açıklama, `window` ve bilinmeyen alan kuralları V1'deki gibidir.
 - **Birinci taraf plugin paketleri**: suite paket yapılandırması uygulamaların
   yanında plugin paketi girdileri kazanır; her girdi plugin paketinin kaynağını
-  ve `requires` listesini taşır. İlk örnek `plugin:pomodoro` paketidir ve
-  `requires = ["app:warp-pomodoro"]` ile uygulama paketine bağlıdır. Pomodoro
-  plugin paketi executable taşımaz; Station'ın yerleşik Pomodoro adapter'ı
-  çalışır. App paketi Installer tarafından bağımlılık olarak kurulur.
+  ve `requires` listesini taşır. `plugin:pomodoro` birinci taraf native pakettir:
+  `plugins/pomodoro` crate'inden derlenir, `requires = []` taşır ve `library` +
+  `abi_version: 1` içerir (bkz. [SPEC-pomodoro-native-plugin.md](SPEC-pomodoro-native-plugin.md)).
+  `app:warp-pomodoro` app paketi ve Station'ın yerleşik Pomodoro adapter'ı
+  kaldırılmıştır. Tools plugin'leri de aynı mekanizmayla native paketlerdir
+  (bkz. [SPEC-tools-plugins.md](SPEC-tools-plugins.md)).
 - **Tam yaşam döngüsü**:
   - **build/package**: suite kaynağı olarak tanımlı plugin paketleri uygulamalar
     gibi paketlenir (platform arşivi, sürüm, fingerprint, değişen-only build).
-    App-backed birinci taraf plugin paketi manifest-only paket olarak üretilir.
+    Native birinci taraf plugin paketi yalnız `plugin.json` ve geçerli
+    platformun `library` yolundaki derlenmiş kütüphaneyi taşır.
   - **channel publish**: plugin paketleri kanal manifestinin yeni `plugins`
     bölümüne yayınlanır; artifact/digest/boyut/retention kuralları uygulamalarla
     aynıdır, artifact alanı plugin paketleriyle çakışmayacak şekilde ayrılır.
@@ -385,11 +399,15 @@ warp-installer packages off app:warp-pomodoro --yes
     poll'u kaldırır; etkinleştirme tercihi silinmez, paket yokken etkisiz kalır.
     Paket yeniden kurulduğunda kayıtlı tercih yeniden uygulanır. Paket kaldırma
     öncesi Installer çalışan ilgili süreçleri kapatma sözleşmesiyle durdurur.
-- **Birinci taraf Pomodoro**: `plugin:pomodoro` paketi `app:warp-pomodoro`
-  bağımlılığıyla gelir; Installer ikisini birlikte ele alır. Pomodoro'nun Suite
-  apps'tan çıkarılıp Plugins'e taşınması, zengin sayfası, pasif seçim davranışı,
-  "Open Pomodoro" ve veri yolu V1'deki gibi korunur. Etkinleştirme Plugins
-  bölümünden yapılır; runtime, app paketi kurulu değilse açılmaz.
+- **Birinci taraf Pomodoro**: `plugin:pomodoro`, `plugins/pomodoro` crate'inden
+  derlenen native bir pakettir; `requires` listesi boştur ve `app:warp-pomodoro`
+  app paketi ile Station'ın yerleşik Pomodoro adapter'ı kaldırılmıştır (bkz.
+  [SPEC-pomodoro-native-plugin.md](SPEC-pomodoro-native-plugin.md)). Pomodoro'nun
+  rail konumu, Plugins'ten etkinleştirilmesi, `enable_pomodoro` geçişi ve
+  varsayılan etkinliği korunur; sayfa generic native ekran renderer'ıyla
+  çizilir ve timer/veri `~/.warp/station/plugin-data/pomodoro/` altında plugin'e
+  aittir. Ayrı `warp-pomodoro` uygulaması, "Open Pomodoro" ve eski
+  `~/.warp/pomodoro` verisi yoktur.
 - **Değişikliklerin görünmesi**: Station, paket kaydını başlangıçta, pencere
   odağı döndüğünde/Ayarlar bölümleri açıldığında ve çalışırken kısa periyodik
   kontrolde yeniden okur. Installer'ın kurulum/kaldırması Station'ı yeniden
@@ -402,9 +420,9 @@ warp-installer packages off app:warp-pomodoro --yes
     tüketir; `plugins.enabled` aktivasyon haritası olarak kalır.
   - `plugin-settings`: Aktivasyon anahtarları ve **Add plugin** kalır; **Remove**
     Installer'a taşınır; kurulu plugin listesi paket kaydından gelir.
-  - `pomodoro-plugin`: `plugin:pomodoro` + `app:warp-pomodoro` bağımlılığıyla
-    birinci taraf plugin paketi olur; V1 davranışları ve `enable_pomodoro`
-    geçişi korunur.
+  - `pomodoro-plugin`: `plugin:pomodoro`, `app:warp-pomodoro` bağımlılığı
+    olmadan native birinci taraf plugin paketi olur; `enable_pomodoro` geçişi ve
+    varsayılan etkinlik korunur (bkz. SPEC-pomodoro-native-plugin.md).
   - `plugin-ui`: rail ve deklaratif sayfa davranışı aynı kalır; etkin plugin
     kümesi Station aktivasyonundan, kurulu plugin kümesi paket kaydından gelir.
   - Mevcut `tasks/plan.md` ve `tasks/todo.md` bu delta spec'i onaylandıktan sonra
@@ -627,8 +645,8 @@ tools/warp-installer/README.md, docs/agents/delivery.md, docs/agents/settings-sc
 - Plugin paketleri tam yaşam döngüsüne sahiptir: `plugin.json` `requires` ve
   opsiyonel executable kuralları; suite kaynaklı plugin paketleri
   build/package/channel publish/update/suite release'ten geçer; kanal manifesti
-  `plugins` bölümü eski istemcilerle uyumludur; `plugin:pomodoro` →
-  `app:warp-pomodoro` bağımlılığı Installer tarafından kurulur.
+  `plugins` bölümü eski istemcilerle uyumludur; birinci taraf native
+  `plugin:pomodoro` `app:warp-pomodoro` bağımlılığı olmadan kurulur.
 - Station'da Suite apps ve Plugins aktivasyonu paket kaydından beslenir; yeni
   bir Packages bölümü yoktur. Installer `on` aktivasyonu değiştirmez; kurulu
   olmayan paket aktive edilemez; Plugins'teki **Add plugin** kurulumu paket
@@ -638,8 +656,9 @@ tools/warp-installer/README.md, docs/agents/delivery.md, docs/agents/settings-sc
   yenilendiğinde yansır: yeni plugin satırı görünür/pasif kalır, kaldırılan
   aktif plugin'in süreci/rail'i/sayfası temizlenir; kullanıcı aktivasyon tercihi
   ve plugin verisi korunur.
-- Pomodoro'nun zengin sayfası, pasif seçim davranışı, "Open Pomodoro", veri
-  yolu ve `enable_pomodoro` geçişi korunur; Suite apps'ta Pomodoro satırı yoktur.
+- Pomodoro native `plugin:pomodoro` olarak kurulur (`requires` yok); generic
+  native ekranı, `~/.warp/station/plugin-data/pomodoro/` verisi ve
+  `enable_pomodoro` geçişi korunur; Suite apps'ta Pomodoro satırı yoktur.
 - Her iki repoda test, fmt, clippy ve build kapıları geçer; yeni davranışların
   testleri vardır; kit ve engine sürüm satırları ile dokümanlar
   (`settings-schema.md`, delivery/README) günceldir; test sayısı azalmaz.
@@ -660,8 +679,8 @@ tools/warp-installer/README.md, docs/agents/delivery.md, docs/agents/settings-sc
   bundle'lar toplu davranışı korur).
 - Uygulama kurulum kipleri arasında (combined bundle ↔ channel/local) paket
   düzeyinde serbest geçiş; mevcut kip kuralları korunur.
-- Plugin'e ait ayarların Station'da düzenlenmesi veya `warp-pomodoro` gibi
-  uygulamaların kendi davranışlarının değiştirilmesi.
+- Plugin'e ait ayarların Station'da düzenlenmesi veya diğer suite
+  uygulamalarının kendi davranışlarının değiştirilmesi.
 - Yeni platformlar, yeni arşiv biçimleri, paket imzalama/sandbox ekleme.
 
 ### 16. Open Questions

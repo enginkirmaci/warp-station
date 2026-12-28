@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "clipboard-password",
+  "name": "Clipboard Password",
+  "description": "One stored password",
+  "version": "1.0.0",
+  "surface": "tools",
+  "library": {
+    "linux": "lib/libclipboard_password.so",
+    "windows": "lib/clipboard_password.dll"
+  },
+  "abi_version": 1
+}

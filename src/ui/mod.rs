@@ -3,20 +3,17 @@
 pub mod azure_pull;
 pub mod azure_tab;
 pub mod changes;
-pub mod clipboard_password;
 pub mod detail;
 pub mod dialogs;
 pub mod diff_controls;
 pub mod diff_features;
 pub mod file_tree;
 pub mod flow_strip;
-pub mod formatters;
 pub mod issue_detail;
 pub mod launchers;
 pub mod markdown;
 pub mod merge;
 pub mod new_pull;
-pub mod nuget;
 pub mod overview;
 pub mod plugins;
 pub mod pr_issues;
@@ -29,7 +26,6 @@ pub mod settings;
 pub mod summary;
 pub mod web_links;
 pub mod window;
-pub mod windows_tools;
 pub mod worktrees;
 
 pub use warpui_kit_core::{A11y, icon};
@@ -259,86 +255,6 @@ fn trim_branch_label(branch: &str, fits: impl Fn(&str) -> bool) -> String {
         }
     }
     format!("…{}", &branch[cut..])
-}
-
-/// A tool page's title row: its title and a one-line hint.
-pub fn tool_header(title: &'static str, hint: &'static str) -> gpui::AnyElement {
-    let mut header = div().flex().flex_col().gap_0p5().child(
-        div()
-            .text_size(px(theme::font_screen_title()))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::text())
-            .child(title),
-    );
-    if !hint.is_empty() {
-        header = header.child(
-            div()
-                .text_size(px(theme::font_meta()))
-                // the prototype's `.detail-sub` is `t-meta` on `text-2`, not
-                // the quietest ink
-                .text_color(theme::text_dim())
-                .child(hint),
-        );
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .pb_3()
-        .border_b_1()
-        .border_color(theme::border_light())
-        .child(header)
-        .into_any_element()
-}
-
-/// [`tool_header`] with the head's own actions (the design gives every tool
-/// head its buttons: Copy on Clipboard Password, Register source and the
-/// watch toggle on NuGet). The title shrinks and the actions wrap, so a
-/// narrow pane squeezes the words instead of pushing the buttons past the
-/// window edge.
-pub fn tool_header_actions(
-    title: &'static str,
-    hint: impl IntoElement,
-    actions: impl IntoElement,
-) -> gpui::AnyElement {
-    // the design's detail head: title and actions share one row (the title
-    // clips, the actions keep their width) and the hint sits under it
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .pb_3()
-        .border_b_1()
-        .border_color(theme::border_light())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(theme::font_screen_title()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(title),
-                )
-                .child(actions.into_any_element()),
-        )
-        .child(
-            div()
-                .text_size(px(theme::font_meta()))
-                // the prototype's `.detail-sub` is `t-meta` on `text-2`, not
-                // the quietest ink
-                .text_color(theme::text_dim())
-                .child(hint.into_any_element()),
-        )
-        .into_any_element()
 }
 
 /// The head's action cluster. Each action is its own child of this row so

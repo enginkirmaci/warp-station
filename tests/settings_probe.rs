@@ -920,6 +920,11 @@ fn prompt_templates_list_edit_reset(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A per-test dynamic selector for the probe helpers that take `&'static str`.
+fn leaked(selector: &str) -> &'static str {
+    Box::leak(selector.to_string().into_boxed_str())
+}
+
 fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -2072,7 +2077,6 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
         "settings-topic-Terminal",
         "settings-topic-Code search",
         "settings-topic-CLI launchers",
-        "settings-topic-Station tools",
     ] {
         assert!(
             wcx.debug_bounds(topic_selector).is_some(),
@@ -2083,18 +2087,14 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
         wcx.debug_bounds("settings-row-Enable VS Code").is_some(),
         "the VS Code block leads the section"
     );
-    let clipboard = wcx
-        .debug_bounds("settings-row-Enable Clipboard Password")
-        .expect("the Clipboard Password switch renders under Station tools");
-    wcx.simulate_click(
-        gpui::point(clipboard.right() - gpui::px(20.), clipboard.center().y),
-        gpui::Modifiers::default(),
-    );
-    wcx.run_until_parked();
-    let json = std::fs::read_to_string(&scratch).expect("saved settings");
     assert!(
-        json.contains("\"enable_clipboard_password\": true"),
-        "the Clipboard Password switch persisted (got {json})"
+        wcx.debug_bounds("settings-topic-Station tools").is_none(),
+        "the old Station tools topic is gone: tool plugins live in Plugins"
+    );
+    assert!(
+        wcx.debug_bounds("settings-row-Enable Clipboard Password")
+            .is_none(),
+        "the Clipboard Password switch moved to its plugin page"
     );
     if cfg!(windows) {
         assert!(
@@ -2137,20 +2137,19 @@ fn settings_rail_groups_sections_into_families(cx: &mut TestAppContext) {
         "the warp-agent path comes from the app registry, not Settings"
     );
 
-    // Suite apps: the notes store path and SnapIt moved here
+    // Suite apps: the notes store path lives here; SnapIt's auto-start moved
+    // to its own tool plugin page.
     click(&mut wcx, "settings-apps");
     assert!(
         wcx.debug_bounds("settings-field-Notes store path")
             .is_some(),
         "the notes store path lives with warp-notes"
     );
-    if cfg!(windows) {
-        assert!(
-            wcx.debug_bounds("settings-row-Start SnapIt automatically")
-                .is_some(),
-            "SnapIt is a suite app"
-        );
-    }
+    assert!(
+        wcx.debug_bounds("settings-row-Start SnapIt automatically")
+            .is_none(),
+        "SnapIt's auto-start row moved to the plugin page"
+    );
     // The suite-app binary paths come from the app registry now: the section
     // may not offer an executable field for them.
     for removed in [
@@ -2441,12 +2440,11 @@ fn suite_apps_rows_follow_installed_app_packages_and_keep_preferences(cx: &mut T
             .is_none()
     );
     assert!(wcx.debug_bounds("settings-row-Enable Pomodoro").is_none());
-    if cfg!(windows) {
-        assert!(
-            wcx.debug_bounds("settings-row-Start SnapIt automatically")
-                .is_none()
-        );
-    }
+    assert!(
+        wcx.debug_bounds("settings-row-Start SnapIt automatically")
+            .is_none(),
+        "SnapIt's auto-start is no longer a Suite apps row"
+    );
 
     // Installing the app packages while Settings is open brings the rows back.
     register_app_package(&home, "app:warp-notes");
@@ -2470,13 +2468,11 @@ fn suite_apps_rows_follow_installed_app_packages_and_keep_preferences(cx: &mut T
         wcx.debug_bounds("settings-row-Enable Companion").is_none(),
         "an unrelated app package never brings a Suite apps row"
     );
-    if cfg!(windows) {
-        assert!(
-            wcx.debug_bounds("settings-row-Start SnapIt automatically")
-                .is_some(),
-            "the installed SnapIt package brings its switch back"
-        );
-    }
+    assert!(
+        wcx.debug_bounds("settings-row-Start SnapIt automatically")
+            .is_none(),
+        "installing the SnapIt app package never brings the retired row back"
+    );
     assert_eq!(
         settings_json(&scratch)["pomodoro"]["later_pomodoro"],
         7,
@@ -3049,5 +3045,339 @@ fn the_azure_pat_field_is_masked(cx: &mut TestAppContext) {
         "a masked PAT field never puts its token on the clipboard (got {copied:?})"
     );
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The five first-party tool plugins are listed in Plugins and enabled by
+/// default on a clean settings file; the retired tool sections stay absent
+/// from the file and the plugin data directories get no seed.
+#[gpui_kit::gpui::test]
+fn clean_install_lists_all_five_tool_plugins_enabled_and_writes_no_legacy_sections(
+    cx: &mut TestAppContext,
+) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("tools-clean-install");
+    for (id, name) in [
+        ("formatters", "Formatters"),
+        ("clipboard-password", "Clipboard Password"),
+        ("nuget-local", "NuGet Package Manager"),
+        ("snapit", "SnapIt"),
+        ("keep-awake", "Keep Awake"),
+    ] {
+        common::install_tool_plugin_package(
+            &home,
+            id,
+            name,
+            common::native_fixture_library(),
+            serde_json::json!({}),
+            &[],
+        );
+    }
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-plugins");
+
+    for (id, name) in [
+        ("formatters", "Formatters"),
+        ("clipboard-password", "Clipboard Password"),
+        ("nuget-local", "NuGet Package Manager"),
+        ("snapit", "SnapIt"),
+        ("keep-awake", "Keep Awake"),
+    ] {
+        assert!(
+            wcx.debug_bounds(leaked(&format!("settings-row-plugin-{id}")))
+                .is_some(),
+            "the {id} tool plugin is listed in Plugins"
+        );
+        assert!(
+            wcx.debug_bounds(leaked(&format!("switch-Enable {name}")))
+                .is_some(),
+            "the {id} tool plugin has an activation switch"
+        );
+        assert!(
+            wcx.update_entity(&store, |s, _| {
+                s.installed_plugin(id)
+                    .is_some_and(|view| view.enabled && view.is_active())
+            }),
+            "the {id} tool plugin is enabled and active by default on a clean file"
+        );
+    }
+    // A save after the clean start never grows the retired tool sections.
+    wcx.update_entity(&store, |s, _| s.update_settings(|_| {}));
+    let saved = settings_json(&scratch);
+    for retired in ["nuget_local", "clipboard_password", "snapit", "keep_awake"] {
+        assert!(
+            saved.get(retired).is_none(),
+            "a clean file does not gain `{retired}`: {saved}"
+        );
+    }
+    for id in [
+        "formatters",
+        "clipboard-password",
+        "nuget-local",
+        "snapit",
+        "keep-awake",
+    ] {
+        assert!(
+            !home
+                .join(".warp")
+                .join("station")
+                .join("plugin-data")
+                .join(id)
+                .join("settings.json")
+                .exists(),
+            "no legacy data means no seed file for {id}"
+        );
+    }
+    wcx.update_entity(&store, |s, _| s.shutdown_plugins());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The retired tool sections feed activation fallback and first-activation
+/// seeding: the old Clipboard Password / NuGet switches keep a clean upgrade
+/// off, enabling them writes their own settings once and clears only the
+/// consumed legacy data, and SnapIt / Keep Awake seed their state on the first
+/// activation while their legacy data is never replayed over user edits.
+#[gpui_kit::gpui::test]
+fn legacy_tool_settings_fallback_activation_and_seed_the_plugins_once(cx: &mut TestAppContext) {
+    let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+    let home = scratch_home("tools-legacy-seed");
+    for (id, name) in [
+        ("formatters", "Formatters"),
+        ("clipboard-password", "Clipboard Password"),
+        ("nuget-local", "NuGet Package Manager"),
+        ("snapit", "SnapIt"),
+        ("keep-awake", "Keep Awake"),
+    ] {
+        common::install_tool_plugin_package(
+            &home,
+            id,
+            name,
+            common::native_fixture_library(),
+            serde_json::json!({}),
+            &[],
+        );
+    }
+    let scratch = home.join(".warp").join("settings.json");
+    std::fs::write(
+        &scratch,
+        r#"{
+            "schema_version": 1,
+            "clipboard_password": {
+                "enable_clipboard_password": false,
+                "encrypted_password": "OnBhdDEyMw==",
+                "later_clipboard": 1
+            },
+            "nuget_local": {
+                "enable_nuget": false,
+                "watch_folder": "/tmp/old-watches",
+                "nuget_package_filter": "*.snupkg",
+                "file_copy_delay_ms": 1234,
+                "count_reset_interval_seconds": 30,
+                "later_nuget": 2
+            },
+            "snapit": {"auto_start": true, "later_snapit": 3},
+            "keep_awake": {"enabled": true, "later_keep_awake": 4}
+        }"#,
+    )
+    .expect("scratch settings");
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|_cx| {
+        Store::with_settings(
+            net_tx,
+            std::sync::Arc::new(warp_station_core::settings::SettingsService::at(
+                scratch.clone(),
+            )),
+        )
+    });
+    let handle = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(2600.)),
+        |window, cx| SettingsPage::new(store.clone(), window, cx),
+    );
+    let mut wcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "settings-plugins");
+
+    // Legacy switches keep Clipboard Password and NuGet off; the other three
+    // are enabled by default. All five rows still exist.
+    assert!(
+        wcx.update_entity(&store, |s, _| {
+            s.installed_plugin("clipboard-password")
+                .is_some_and(|view| !view.enabled && !view.is_active())
+                && s.installed_plugin("nuget-local")
+                    .is_some_and(|view| !view.enabled && !view.is_active())
+        }),
+        "the legacy off switches keep Clipboard Password and NuGet inactive"
+    );
+    for id in ["formatters", "snapit", "keep-awake"] {
+        assert!(
+            wcx.update_entity(&store, |s, _| {
+                s.installed_plugin(id)
+                    .is_some_and(|view| view.enabled && view.is_active())
+            }),
+            "{id} is enabled by default regardless of the retired section"
+        );
+    }
+    for id in [
+        "formatters",
+        "clipboard-password",
+        "nuget-local",
+        "snapit",
+        "keep-awake",
+    ] {
+        assert!(
+            wcx.debug_bounds(leaked(&format!("settings-row-plugin-{id}")))
+                .is_some(),
+            "{id} appears in Plugins"
+        );
+    }
+
+    let data = |id: &str| {
+        home.join(".warp")
+            .join("station")
+            .join("plugin-data")
+            .join(id)
+            .join("settings.json")
+    };
+    // First activation of SnapIt / Keep Awake seeded their own data from the
+    // legacy sections and cleared only the consumed fields; unknown fields and
+    // the sections themselves remain for the fallback.
+    let snapit: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data("snapit")).expect("snapit seed"))
+            .expect("snapit seed json");
+    assert_eq!(snapit["auto_start"], true);
+    assert_eq!(snapit["schema_version"], 1);
+    let keep_awake: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data("keep-awake")).expect("keep-awake seed"),
+    )
+    .expect("keep-awake seed json");
+    assert_eq!(keep_awake["enabled"], true);
+    let after_seed = settings_json(&scratch);
+    assert_eq!(after_seed["snapit"]["auto_start"], false);
+    assert_eq!(after_seed["snapit"]["later_snapit"], 3);
+    assert_eq!(after_seed["keep_awake"]["enabled"], false);
+    assert_eq!(after_seed["keep_awake"]["later_keep_awake"], 4);
+    // The disabled tools are not seeded; their legacy data stays untouched.
+    assert!(!data("clipboard-password").exists());
+    assert!(!data("nuget-local").exists());
+    assert_eq!(
+        after_seed["clipboard_password"]["encrypted_password"],
+        "OnBhdDEyMw=="
+    );
+    assert_eq!(
+        after_seed["nuget_local"]["watch_folder"],
+        "/tmp/old-watches"
+    );
+
+    // Turning Clipboard Password on seeds its own document from the legacy
+    // encoded password and clears the station-side copy (the activation bool
+    // and unknown neighbours stay).
+    click(&mut wcx, "switch-Enable Clipboard Password");
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    let seeded: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data("clipboard-password")).expect("clipboard seed"),
+    )
+    .expect("clipboard seed json");
+    assert_eq!(seeded["schema_version"], 1);
+    assert_eq!(seeded["encoded_password"], "OnBhdDEyMw==");
+    let after_clipboard = settings_json(&scratch);
+    assert_eq!(
+        after_clipboard["plugins"]["enabled"]["clipboard-password"],
+        true
+    );
+    assert!(after_clipboard["clipboard_password"]["encrypted_password"].is_null());
+    assert_eq!(
+        after_clipboard["clipboard_password"]["enable_clipboard_password"], false,
+        "the legacy switch value is preserved for the fallback"
+    );
+    assert_eq!(after_clipboard["clipboard_password"]["later_clipboard"], 1);
+
+    // Turning NuGet on seeds its watch settings too and resets only the
+    // consumed data fields.
+    click(&mut wcx, "switch-Enable NuGet Package Manager");
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    let seeded_nuget: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data("nuget-local")).expect("nuget seed"))
+            .expect("nuget seed json");
+    assert_eq!(seeded_nuget["schema_version"], 1);
+    assert_eq!(seeded_nuget["watch_folder"], "/tmp/old-watches");
+    assert_eq!(seeded_nuget["filter"], "*.snupkg");
+    assert_eq!(seeded_nuget["file_copy_delay_ms"], 1234);
+    assert_eq!(seeded_nuget["count_reset_interval_seconds"], 30);
+    let after_nuget = settings_json(&scratch);
+    assert_eq!(after_nuget["plugins"]["enabled"]["nuget-local"], true);
+    assert!(after_nuget["nuget_local"]["watch_folder"].is_null());
+    assert_eq!(
+        after_nuget["nuget_local"]["nuget_package_filter"],
+        "*.nupkg"
+    );
+    assert_eq!(after_nuget["nuget_local"]["file_copy_delay_ms"], 2000);
+    assert_eq!(
+        after_nuget["nuget_local"]["count_reset_interval_seconds"],
+        60
+    );
+    assert_eq!(
+        after_nuget["nuget_local"]["enable_nuget"], false,
+        "the legacy NuGet switch value stays for the fallback"
+    );
+    assert_eq!(after_nuget["nuget_local"]["later_nuget"], 2);
+
+    // Seeding happens once: a second activation never overwrites the plugin's
+    // own document with a replayed legacy value.
+    std::fs::write(
+        data("clipboard-password"),
+        r#"{"schema_version":1,"encoded_password":"Y3VzdG9t"}"#,
+    )
+    .expect("user-edited plugin document");
+    wcx.update_entity(&store, |s, _| {
+        s.update_settings(|settings| {
+            if let Some(legacy) = settings.clipboard_password.as_mut() {
+                legacy.encrypted_password = Some("bGVnYWN5".to_string());
+            }
+        });
+    });
+    click(&mut wcx, "switch-Enable Clipboard Password"); // disable
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    click(&mut wcx, "switch-Enable Clipboard Password"); // enable again
+    wcx.run_until_parked();
+    wcx.update(|window, cx| drop(window.draw(cx)));
+    let kept: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data("clipboard-password")).expect("clipboard document"),
+    )
+    .expect("clipboard document json");
+    assert_eq!(
+        kept["encoded_password"], "Y3VzdG9t",
+        "an existing plugin document is never overwritten by a first-activation seed"
+    );
+    assert_eq!(
+        settings_json(&scratch)["clipboard_password"]["encrypted_password"],
+        "bGVnYWN5",
+        "the unconsumed legacy value stays when the seed is skipped"
+    );
+    wcx.update_entity(&store, |s, _| s.shutdown_plugins());
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1,37 +1,8 @@
-//! The system-wide Ctrl+Shift+V for the stored clipboard password. Wayland
-//! clients cannot grab keys, so Hyprland gets a runtime bind that execs this
-//! exe in ping mode; Windows owns the combo via RegisterHotKey. The copy
-//! itself runs on the trigger thread (wl-copy / raw SetClipboardData) because
-//! gpui's Wayland clipboard write is focus-gated and a global hotkey fires
-//! exactly when no Warp Station window has focus.
-
-/// What the hotkey thread finds on disk when it fires.
-enum StoredPassword {
-    /// The Settings switch is off: the grab may still be held from launch,
-    /// but it must copy nothing.
-    Off,
-    /// The switch is on and no password was ever saved.
-    Missing,
-    Ready(String),
-}
-
-/// The stored password decoded from the settings file — the net thread reads
-/// disk directly (it has no store entity), which matches what the store
-/// persists on every save.
-fn stored_password_from_settings() -> StoredPassword {
-    let settings = crate::settings::SettingsService::open_readonly().get();
-    if !settings.clipboard_password.enable_clipboard_password {
-        return StoredPassword::Off;
-    }
-    settings
-        .clipboard_password
-        .encrypted_password
-        .as_deref()
-        .filter(|stored| !stored.is_empty())
-        .and_then(crate::clipboard_password::decode)
-        .map_or(StoredPassword::Missing, StoredPassword::Ready)
-}
-
+//! The system-wide Ctrl+Shift+V registration. Wayland clients cannot grab
+//! keys, so Hyprland gets a runtime bind that execs this exe in ping mode;
+//! Windows owns the combo via RegisterHotKey. The registration only tells the
+//! running Station which plugin asked for the key; copying is the plugin's own
+//! work, so a disabled or missing plugin leaves nothing behind.
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{Read, Write};
@@ -140,32 +111,15 @@ mod linux {
         Ok(())
     }
 
-    /// wl-copy is its own Wayland client, so it takes clipboard ownership no
-    /// matter which window has focus — unlike a gpui write from this process.
-    pub async fn copy_password_to_clipboard() -> &'static str {
-        use tokio::io::AsyncWriteExt;
-        let password = match super::stored_password_from_settings() {
-            super::StoredPassword::Ready(password) => password,
-            super::StoredPassword::Off => return "Clipboard Password is off",
-            super::StoredPassword::Missing => return "No password stored",
+    /// Removes the runtime bind this process added, when Hyprland is present.
+    /// A missing compositor socket is not an error: there is nothing to free.
+    pub fn unregister_hyprland_bind() -> anyhow::Result<()> {
+        let Some(socket) = hyprland_socket_path() else {
+            return Ok(());
         };
-        let child = tokio::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match child {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(password.as_bytes()).await;
-                    // dropping stdin signals EOF; wl-copy then lingers as the
-                    // clipboard owner until something else takes over — tokio
-                    // reaps it when that happens
-                }
-                "Password copied to clipboard"
-            }
-            Err(_) => "Clipboard copy failed (wl-copy not installed)",
-        }
+        let _ = ipc(&socket, "unbind CTRL SHIFT V");
+        let _ = ipc(&socket, "eval hl.unbind(\"CTRL + SHIFT + V\")");
+        Ok(())
     }
 
     fn hyprland_socket_path() -> Option<PathBuf> {
@@ -227,102 +181,64 @@ mod windows {
         lprivate: usize,
     }
 
+    const WM_QUIT: u32 = 0x0012;
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         fn GetMessageW(msg: *mut Msg, hwnd: isize, filter_min: u32, filter_max: u32) -> i32;
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(format: u32, handle: isize) -> isize;
+        fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
-        fn GlobalLock(handle: isize) -> *mut core::ffi::c_void;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn GlobalFree(handle: isize) -> isize;
+        fn GetCurrentThreadId() -> u32;
     }
 
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    const CF_UNICODETEXT: u32 = 13;
+    /// One armed Ctrl+Shift+V registration on its own message-loop thread.
+    /// Stopping it posts WM_QUIT and the thread releases the hotkey before it
+    /// exits; dropping the handle also releases it when the process ends.
+    pub struct HotkeyThread {
+        thread_id: u32,
+        handle: Option<thread::JoinHandle<()>>,
+    }
 
-    /// Any-thread clipboard write: the hotkey fires on a worker thread with
-    /// no window, and SetClipboardData accepts a null-hwnd association.
-    fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: documented FFI — OpenClipboard(0) is the null-hwnd
-        // any-thread form; the closure below hands every allocation either to
-        // SetClipboardData (system-owned) or GlobalFree before CloseClipboard
-        unsafe {
-            if OpenClipboard(0) == 0 {
-                anyhow::bail!("OpenClipboard failed (held by another window?)");
+    impl HotkeyThread {
+        /// Unregisters the hotkey and joins the message-loop thread.
+        pub fn stop(mut self) {
+            // SAFETY: PostThreadMessageW posts WM_QUIT to this thread's queue;
+            // the thread breaks its GetMessageW loop and unregisters its own
+            // hotkey before exiting.
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
-            // every path below must leave the clipboard closed again
-            let outcome = (|| -> anyhow::Result<()> {
-                if EmptyClipboard() == 0 {
-                    anyhow::bail!("EmptyClipboard failed");
-                }
-                let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
-                if handle == 0 {
-                    anyhow::bail!("GlobalAlloc failed");
-                }
-                let locked = GlobalLock(handle);
-                if locked.is_null() {
-                    let _ = GlobalFree(handle);
-                    anyhow::bail!("GlobalLock failed");
-                }
-                std::ptr::copy_nonoverlapping(
-                    wide.as_ptr().cast::<u8>(),
-                    locked.cast(),
-                    wide.len() * 2,
-                );
-                let _ = GlobalUnlock(handle);
-                // on success the system owns `handle`
-                if SetClipboardData(CF_UNICODETEXT, handle) == 0 {
-                    let _ = GlobalFree(handle);
-                    anyhow::bail!("SetClipboardData failed");
-                }
-                Ok(())
-            })();
-            let _ = CloseClipboard();
-            outcome
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 
-    /// Copies the stored password on the hotkey thread and returns the toast
-    /// text — gpui's write_to_clipboard is not used because it must run on
-    /// the UI thread.
-    pub fn copy_password_to_clipboard() -> &'static str {
-        match super::stored_password_from_settings() {
-            super::StoredPassword::Ready(password) => match set_clipboard_text(&password) {
-                Ok(()) => "Password copied to clipboard",
-                Err(err) => {
-                    tracing::warn!("clipboard write failed: {err:#}");
-                    "Clipboard copy failed"
-                }
-            },
-            super::StoredPassword::Off => "Clipboard Password is off",
-            super::StoredPassword::Missing => "No password stored",
-        }
-    }
-
-    /// Owns Ctrl+Shift+V for the process lifetime. A null-hwnd registration
-    /// posts WM_HOTKEY to the registering thread's own queue, so the message
-    /// loop must run on the very thread that called RegisterHotKey.
-    pub fn spawn_ctrl_shift_v(on_hotkey: impl Fn() + Send + 'static) -> anyhow::Result<()> {
-        let (registered_tx, registered_rx) = std::sync::mpsc::channel::<bool>();
-        thread::Builder::new()
+    /// Owns Ctrl+Shift+V until the returned handle is stopped. A null-hwnd
+    /// registration posts WM_HOTKEY to the registering thread's own queue, so
+    /// the message loop must run on the very thread that called RegisterHotKey.
+    pub fn spawn_ctrl_shift_v(
+        on_hotkey: impl Fn() + Send + 'static,
+    ) -> anyhow::Result<HotkeyThread> {
+        let (registered_tx, registered_rx) = std::sync::mpsc::channel::<(bool, u32)>();
+        let handle = thread::Builder::new()
             .name("ctrl-shift-v".into())
             .spawn(move || {
+                // SAFETY: GetCurrentThreadId has no preconditions and names
+                // this thread for the stop path's PostThreadMessageW.
+                let thread_id = unsafe { GetCurrentThreadId() };
                 // SAFETY: documented FFI — a null hwnd registers a
                 // thread-specific hotkey, and the GetMessageW loop below
                 // runs on this same thread as required
                 let taken = unsafe {
                     RegisterHotKey(0, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_V)
                 } == 0;
-                let _ = registered_tx.send(!taken);
+                let _ = registered_tx.send((!taken, thread_id));
                 if taken {
                     return;
                 }
@@ -340,11 +256,22 @@ mod windows {
                         on_hotkey();
                     }
                 }
+                // SAFETY: this thread registered the id and releases it on the
+                // way out; the OS would also clean it up at process exit.
+                unsafe {
+                    UnregisterHotKey(0, HOTKEY_ID);
+                }
             })?;
-        if !registered_rx.recv().unwrap_or(false) {
-            anyhow::bail!("Ctrl+Shift+V is registered by another application");
+        match registered_rx.recv() {
+            Ok((true, thread_id)) => Ok(HotkeyThread {
+                thread_id,
+                handle: Some(handle),
+            }),
+            _ => {
+                let _ = handle.join();
+                anyhow::bail!("Ctrl+Shift+V is registered by another application");
+            }
         }
-        Ok(())
     }
 }
 

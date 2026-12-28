@@ -234,6 +234,10 @@ pub struct Store {
     pub net: async_channel::Sender<NetCommand>,
     settings: Arc<SettingsService>,
     plugins: plugins::PluginState,
+    /// Which plugin owns the system-wide Ctrl+Shift+V: its bare id and the
+    /// action id the trigger invokes. Cleared and disarmed when its session
+    /// stops.
+    native_hotkey_owner: Option<(String, String)>,
     pub repos: Vec<RepoEntry>,
     /// Checked tag-filter chips (OR semantics: a repo matches when it has any).
     pub tag_filters: Vec<String>,
@@ -662,8 +666,6 @@ pub struct Store {
     /// Debounce sequence for persisting the selected row: arrow-key browsing
     /// updates the in-memory selection at once but writes settings once.
     selection_generation: u64,
-    /// Latest NuGet watch service snapshot (watching, count, activity log).
-    pub nuget: Arc<warp_station_core::nuget::NugetSnapshot>,
     /// Distinct tags across the list (filter chip row), recomputed on
     /// reproject so the toolbar does not rescan every render.
     tags_cache: Vec<String>,
@@ -740,6 +742,7 @@ impl Store {
             net,
             settings,
             plugins,
+            native_hotkey_owner: None,
             repos: cached,
             tag_filters: Vec::new(),
             show_archived: app_settings.repos.show_archived.unwrap_or(false),
@@ -906,7 +909,6 @@ impl Store {
             run_id_seq: 0,
             bulk_tag_seq: 0,
             selection_generation: 0,
-            nuget: Arc::new(Default::default()),
             tags_cache: Vec::new(),
             list_version: 0,
             search_generation: 0,
@@ -1167,40 +1169,6 @@ impl Store {
             settings.palette.recent.truncate(limit);
         });
         cx.notify();
-    }
-
-    // ---- NuGet Local watch controls (config captured at press time) ----
-
-    pub fn start_nuget(&mut self) {
-        let section = self.settings().nuget_local;
-        self.send_net(NetCommand::NugetStart {
-            config: warp_station_core::nuget::NugetConfig {
-                enable: section.enable_nuget,
-                watch_folder: section.watch_folder,
-                filter: section.nuget_package_filter,
-                copy_delay: std::time::Duration::from_millis(u64::from(section.file_copy_delay_ms)),
-                count_window: std::time::Duration::from_secs(u64::from(
-                    section.count_reset_interval_seconds,
-                )),
-            },
-        });
-    }
-
-    pub fn stop_nuget(&mut self) {
-        self.send_net(NetCommand::NugetStop);
-    }
-
-    pub fn register_nuget_source(&mut self) {
-        self.send_net(NetCommand::NugetRegister);
-    }
-
-    /// Persists the watch folder and applies it to a running watch.
-    pub fn set_nuget_folder(&mut self, folder: String) {
-        let trimmed = folder.trim().to_string();
-        self.update_settings(|s| {
-            s.nuget_local.watch_folder = (!trimmed.is_empty()).then(|| trimmed.clone());
-        });
-        self.send_net(NetCommand::NugetSetFolder { folder: trimmed });
     }
 
     pub fn kick_scan(&mut self, settings: &AppSettings) {
@@ -2046,10 +2014,6 @@ impl Store {
                 for folder in rechecked {
                     self.kick_github_pass(&[std::path::PathBuf::from(&folder)]);
                 }
-                cx.notify();
-            }
-            UiEvent::Nuget(snapshot) => {
-                self.nuget = Arc::new(snapshot);
                 cx.notify();
             }
             // unreachable through the dispatcher: `group()` and this match
@@ -3029,11 +2993,16 @@ impl Store {
             UiEvent::OpenRepoRequested { path } => {
                 self.request_open_repo(&path, cx);
             }
-            UiEvent::ClipboardHotkey { message } => {
-                // the copy ran on the trigger thread (gpui's Wayland
-                // clipboard write is focus-gated); here we only toast
-                let kind = NoticeKind::for_copy_message(message);
-                self.notify(kind, message.to_string());
+            UiEvent::NativeHotkeyTriggered { plugin_id, action } => {
+                self.native_hotkey_triggered(&plugin_id, &action);
+            }
+            UiEvent::NativeHotkeyResult {
+                plugin_id,
+                action,
+                ok,
+                error,
+            } => {
+                self.native_hotkey_result(&plugin_id, &action, ok, error);
                 cx.notify();
             }
             // unreachable through the dispatcher: `group()` and this match
@@ -4672,9 +4641,48 @@ impl Store {
     /// Once-per-second tick: drops toasts past their kind's ttl, notifying
     /// only when one actually expired (idle windows stay idle).
     pub fn tick_notices(&mut self, cx: &mut Context<Self>) {
+        if self.drain_native_host_events(cx) {
+            cx.notify();
+        }
         if self.notices.tick() {
             cx.notify();
         }
+    }
+
+    /// Apply the host-side native effects the plugin workers queued since the
+    /// last beat: in-app toasts and hotkey arming. Returns true when a toast
+    /// or error notice landed and the window should repaint.
+    fn drain_native_host_events(&mut self, _cx: &mut Context<Self>) -> bool {
+        let events = plugins::take_native_host_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for event in events {
+            match event {
+                plugins::NativeHostEvent::Toast { message, kind } => {
+                    let kind = match kind {
+                        warp_station_core::plugin::NativeToastKind::Info => NoticeKind::Info,
+                        warp_station_core::plugin::NativeToastKind::Success => NoticeKind::Success,
+                        warp_station_core::plugin::NativeToastKind::Error => NoticeKind::Error,
+                    };
+                    let settings = self.settings().notifications;
+                    let focused = self.window_focused;
+                    // In-app only: the plugin's `toast` never becomes a desktop
+                    // notification, so the returned DesktopNotice is dropped.
+                    let _ = self.notices.push(kind, message, focused, &settings);
+                    changed = true;
+                }
+                plugins::NativeHostEvent::Hotkey {
+                    plugin_id,
+                    action,
+                    enabled,
+                } => {
+                    changed |= self.apply_native_hotkey_event(&plugin_id, &action, enabled);
+                }
+            }
+        }
+        changed
     }
 
     // ---- focus --------------------------------------------------------------
@@ -9754,7 +9762,9 @@ mod tests {
 
         let (tx, rx) = async_channel::unbounded();
         let store = Store::with_settings(tx, Arc::new(SettingsService::at(scratch.clone())));
-        store.send_net(NetCommand::NugetStop);
+        store.send_net(NetCommand::HotkeyDisarm {
+            plugin_id: "scratch".into(),
+        });
         assert_eq!(
             store.dropped_net_commands.load(Ordering::Relaxed),
             0,
@@ -9764,8 +9774,12 @@ mod tests {
 
         // the worker thread is gone: the send fails and the drop is counted
         drop(rx);
-        store.send_net(NetCommand::NugetStop);
-        store.send_net(NetCommand::NugetStop);
+        store.send_net(NetCommand::HotkeyDisarm {
+            plugin_id: "scratch".into(),
+        });
+        store.send_net(NetCommand::HotkeyDisarm {
+            plugin_id: "scratch".into(),
+        });
         assert_eq!(
             store.dropped_net_commands.load(Ordering::Relaxed),
             2,

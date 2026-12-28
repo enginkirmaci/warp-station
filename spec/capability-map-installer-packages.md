@@ -1,6 +1,15 @@
 # Capability Map: Installer-Managed Packages (Apps + Plugins)
 
-Durum: onaylandı (2026-12-26)
+Durum: onaylandı (2026-12-26); Pomodoro native plugin ve Tools plugin'leri
+delta'ları ile kısmen değiştirildi (2026-12-27)
+
+> **Superseded in part:** [SPEC-pomodoro-native-plugin.md](../SPEC-pomodoro-native-plugin.md)
+> delta'sı `plugin:pomodoro`'yu `app:warp-pomodoro` bağımlılığı olmayan native
+> bir pakete taşır (`plugins/pomodoro` crate'i; `requires = []`).
+> [SPEC-tools-plugins.md](../SPEC-tools-plugins.md) da beş Tools aracını native
+> plugin yapar; `plugin:snapit` `app:warp-snapit` bağımlılığını korur.
+> Aşağıdaki `plugin:pomodoro` → `app:warp-pomodoro` bağımlılığı varsayımı bu
+> delta'larla değiştirilmiştir.
 
 Amaç: Warp Installer'ı uygulama ve plugin paketlerinin kurulum/kaldırma otoritesi
 yapmak; bu paketleri CLI'dan listeleyip açıp kapatmayı (kurulu/kurulu değil)
@@ -34,9 +43,12 @@ ayrıca `plugin-delivery` sözleşmesine bağlıdır. Döngü yoktur.
   Installer tarafından görülür ve açılıp kapatılabilir.
 - Kapsam beş kaynağı içerir: kanaldaki uygulamalar, kanaldaki plugin'ler, suite
   release paketleri, yerel build'li uygulamalar, Station'a yerel eklenen plugin'ler.
-- Plugin paketleri tam yaşam döngüsüne sahiptir. Birinci taraf plugin paketi
-  gereken uygulama paketine bağımlıdır (ör. `plugin:pomodoro` →
-  `app:warp-pomodoro`); Installer bu bağımlılığı yönetir.
+- Plugin paketleri tam yaşam döngüsüne sahiptir. Birinci taraf plugin paketleri
+  native kütüphane paketleridir; `plugin:pomodoro` ile Formatters, Clipboard
+  Password, NuGet Package Manager ve Keep Awake paketlerinin bağımlılığı yoktur,
+  `plugin:snapit` ise `app:warp-snapit` app paketine bağımlıdır (bkz.
+  SPEC-pomodoro-native-plugin.md, SPEC-tools-plugins.md). Installer bu
+  bağımlılığı yönetir.
 - Aktivasyon yeni bir bölüm değildir: uygulamalar Suite apps'ta, plugin'ler
   Plugins'te etkinleştirilir. Station'da aktivasyon yüzeyi olmayan uygulama
   paketleri yalnızca kurulu/kurulu değil paket olarak kalır.

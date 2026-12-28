@@ -18,7 +18,8 @@ The install bundle, the per-app release assets and the app table are in
 
 ```sh
 cargo run            # debug build
-cargo test           # unit tests, live git parity checks and headless UI probes
+cargo test           # unit tests and headless UI probes
+cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml  # core tests, including live git parity checks
 ```
 
 The first build fetches GPUI and its dependencies and takes a while. It needs
@@ -43,20 +44,43 @@ warp-installer packages off plugin:pomodoro  # remove the installed files and re
 
 - **Plugins.** Settings → Plugins lists each installed `plugin:*` package with
   its version, required packages and an activation switch. A newly installed
-  plugin stays off until you enable it; the first-party Pomodoro is the
-  exception (see below). Enabling adds the rail entry. Executable plugins
-  start their process only when their page is first opened; native plugins are
-  loaded into Station when activated so their work can run in the background.
-  Disabling removes the rail entry and stops/unloads the runtime. Neither
-  action deletes the plugin's data under `~/.warp/station/plugin-data/<id>/`
-  or removes your saved preference. A package that is broken, misses a
-  required package or has no runtime is listed with the reason and cannot be
-  enabled.
+  plugin stays off until you enable it, except the first-party Pomodoro and
+  the five first-party tool plugins (see below). A plugin's manifest says
+  where its page lives: the rail (the default) or the Tools section. Enabling
+  adds that entry. Executable plugins start their process only when their page
+  is first opened; native plugins are loaded into Station when activated so
+  their work can run in the background. Disabling removes the entry and
+  stops/unloads the runtime. Neither action deletes the plugin's data under
+  `~/.warp/station/plugin-data/<id>/` or removes your saved preference. A
+  package that is broken, misses a required package, or is not available on
+  this platform (`platforms` in `plugin.json`) is listed with the reason and
+  cannot be enabled.
 - **Suite apps.** Settings → Suite apps is activation for the installed app
-  packages that Station has a switch for: warp-notes, and SnapIt on Windows. A
-  row exists only while its app package is installed; removing the package
-  hides the row, keeps the saved preference, and reinstalling brings the row
-  back with that preference.
+  packages that Station has a switch for: warp-notes. A row exists only while
+  its app package is installed; removing the package hides the row, keeps the
+  saved preference, and reinstalling brings the row back with that preference.
+  SnapIt's auto-start is no longer here: it is a switch on the SnapIt plugin
+  page under Tools.
+- **Tools.** The Tools section lists the active `surface: "tools"` plugins in
+  the old order — Formatters, Clipboard Password, NuGet Package Manager,
+  SnapIt, Keep Awake — followed by any other active tool plugins by package
+  id, and draws the selected plugin's page beside the list. All five former
+  built-in tools are first-party native plugins from `plugins/<id>` packages
+  in this repository and are enabled by default on a clean install (SnapIt and
+  Keep Awake are Windows-only; SnapIt also requires the `warp-snapit` app
+  package). Their data lives under `~/.warp/station/plugin-data/<id>/`: the
+  Clipboard Password keeps its encoded password there, NuGet Local its watch
+  settings, SnapIt its auto-start switch and Keep Awake its on/off state; the
+  SnapIt engine still reads `~/.warp/snapit/`. On upgrade the retired
+  `clipboard_password`, `nuget_local`, `snapit` and `keep_awake` sections of
+  `settings.json` are only read as fallback activation/preferences and as a
+  one-time seed for a plugin's first own settings file; a clean file never
+  gains them. The old **Enable Clipboard Password** row and the Suite apps
+  **Start SnapIt automatically** row are gone. Ctrl+Shift+V is armed by the
+  Clipboard Password plugin itself while it is active. The
+  `WARP_STATION_TOOLS_OPEN=formatters|nuget|clipboard|snapit|keep-awake` and
+  `WARP_STATION_PAGE=tools` launch hooks still work (the old `nuget` and
+  `clipboard` names map to `nuget-local` and `clipboard-password`).
 - **Pomodoro** is the first-party native `plugin:pomodoro` package built from
   this repository's `plugins/pomodoro` crate. It has no separate app package:
   its DLL/.so is loaded into Station and owns the timer and state. The page is
@@ -143,10 +167,10 @@ native library protocols, and the declarative UI blocks.
   application is retired.
 - **Plugins.** Installed `plugin:*` packages from Warp Installer — or a local
   executable plugin folder added through Settings → Plugins → Add plugin — are
-  activated in Settings → Plugins. Active plugins appear in the rail between
-  Summary and Tools; executable plugins draw the declarative page their process
-  returns and native plugins draw their runtime screen through Station's host
-  controls. See [Install and activate](#install-and-activate) and
+  activated in Settings → Plugins. Active rail plugins appear between Summary
+  and Tools; tool plugins appear in Tools. Executable plugins draw the
+  declarative page their process returns and native plugins draw their runtime
+  screen through Station's host controls. See [Install and activate](#install-and-activate) and
   [docs/plugins.md](docs/plugins.md).
 - **Worktrees** for a repository are listed with their branch, path,
   uncommitted count and distance from upstream; a chat can be started inside
@@ -157,14 +181,14 @@ native library protocols, and the declarative UI blocks.
 
 ## Where it keeps its files
 
-Everything lives under `~/.warp`:
+Its own files live under `~/.warp`; the shared notes store lives at `~/notes`:
 
 | Path | What |
 | --- | --- |
 | `~/.warp/station/settings.json` | this app's versioned settings, including plugin activation (`plugins.enabled`) and the Suite apps switches |
 | `~/.warp/packages.json` | the shared package registry: what Warp Installer has installed (Station writes only a local plugin's `local-plugin` record; activation is never stored here) |
 | `~/.warp/station/plugins/<id>/` | installed plugin package copies |
-| `~/.warp/station/plugin-data/<id>/` | each plugin's private data, kept on disable/removal; native Pomodoro keeps its settings, history and state here |
+| `~/.warp/station/plugin-data/<id>/` | each plugin's private data, kept on disable/removal; native Pomodoro and the tool plugins keep their settings, history/state here |
 | `~/.warp/station/plugin-cache/<id>/` | private copies of native plugin libraries that Station loads; disposable and cleaned up |
 | `~/.warp/apps.json` | the suite app executable registry, written by Warp Installer |
 | `~/.warp/station/cache/` | the repository and model caches (disposable) |

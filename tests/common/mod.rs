@@ -134,6 +134,33 @@ pub fn native_fixture_library() -> &'static Path {
     })
 }
 
+/// One of the real first-party tool plugin cdylibs, built once per probe
+/// process from its own locked package into a private target directory.
+pub fn tool_plugin_library(id: &str) -> PathBuf {
+    use std::sync::Mutex;
+    static LIBRARIES: OnceLock<Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
+    let map = LIBRARIES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().expect("tool plugin library cache poisoned");
+    if let Some(path) = guard.get(id) {
+        return path.clone();
+    }
+    let lib_name = match id {
+        "formatters" => "formatters",
+        "clipboard-password" => "clipboard_password",
+        "nuget-local" => "nuget_local",
+        "snapit" => "snapit",
+        "keep-awake" => "keep_awake",
+        other => panic!("unknown tool plugin id {other}"),
+    };
+    let library = build_test_library(
+        &format!("plugins/{id}/Cargo.toml"),
+        &format!("{id}-plugin-target"),
+        lib_name,
+    );
+    guard.insert(id.to_string(), library.clone());
+    library
+}
+
 /// The real `plugins/pomodoro` cdylib, built once per probe process from its
 /// own locked package into a private target directory.
 pub fn pomodoro_plugin_library() -> &'static Path {
@@ -230,6 +257,82 @@ pub fn install_native_plugin_package(
         version,
         library_source,
     )
+}
+
+/// Install a native tool-surface (`surface: "tools"`) plugin package under
+/// the scratch home and register its `plugin:<id>` record. `extra_manifest`
+/// is merged into the generated manifest (for example `platforms` or
+/// `requires`), and `requires` is also recorded on the package record so the
+/// dependency gate is exercised through the shared registry.
+pub fn install_tool_plugin_package(
+    home: &Path,
+    id: &str,
+    name: &str,
+    library_source: &Path,
+    extra_manifest: serde_json::Value,
+    requires: &[&str],
+) -> PathBuf {
+    let dir = home.join(".warp").join("station").join("plugins").join(id);
+    let relative = Path::new("lib").join(
+        library_source
+            .file_name()
+            .expect("native library source has a file name"),
+    );
+    let library = dir.join(&relative);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("replace existing plugin package dir");
+    }
+    std::fs::create_dir_all(library.parent().expect("library parent"))
+        .expect("create plugin library dir");
+    std::fs::copy(library_source, &library).expect("copy native plugin library");
+    let relative_text = relative.to_string_lossy().replace('\\', "/");
+    let mut library_map = serde_json::Map::new();
+    library_map.insert(
+        native_platform_key().to_string(),
+        serde_json::Value::String(relative_text),
+    );
+    let mut manifest = serde_json::json!({
+        "schema_version": 1,
+        "id": id,
+        "name": name,
+        "description": format!("{name} native plugin"),
+        "version": "1.0.0",
+        "surface": "tools",
+        "library": library_map,
+        "abi_version": 1,
+    });
+    if let (Some(manifest), Some(extra)) = (manifest.as_object_mut(), extra_manifest.as_object()) {
+        for (key, value) in extra {
+            manifest.insert(key.clone(), value.clone());
+        }
+    }
+    std::fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode native plugin manifest"),
+    )
+    .expect("write native plugin.json");
+    let mut record = PackageRecord::new(
+        PackageId::plugin(id).expect("valid plugin id"),
+        name,
+        "1.0.0",
+        native_platform_name(),
+        PackageSource::Channel {
+            channel: "stable".into(),
+        },
+    );
+    record.install_dir = Some(dir.clone());
+    record.files = vec![dir.join("plugin.json"), library];
+    record.requires = requires
+        .iter()
+        .map(|text| PackageId::parse(text).expect("requirement id"))
+        .collect();
+    PackageRegistry::open()
+        .update(|file| {
+            file.insert(record)?;
+            Ok(())
+        })
+        .expect("register native plugin package");
+    dir
 }
 
 /// Remove one native plugin package record and its installed folder. The
@@ -347,6 +450,78 @@ pub fn native_switch_value(screen: &NativeScreen, id: &str) -> Option<bool> {
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.value),
+        _ => None,
+    })
+}
+
+/// The lines of the first `log` block anywhere in the screen.
+pub fn native_log_lines(screen: &NativeScreen) -> Vec<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks
+        .into_iter()
+        .find_map(|block| match block {
+            NativeBlock::Log { lines, .. } => Some(lines.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The text value of the `inputs` item with `id` anywhere in the screen.
+pub fn native_input_value(screen: &NativeScreen, id: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Inputs { items } => items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.value.clone()),
+        _ => None,
+    })
+}
+
+/// The labels of the choices block with `id`s anywhere in the screen, plus
+/// which one is selected.
+pub fn native_choice_selected(screen: &NativeScreen, id: &str) -> Option<bool> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Choices { items, .. } => items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.selected),
+        _ => None,
+    })
+}
+
+/// The ids of the selected gallery items.
+pub fn native_gallery_selected(screen: &NativeScreen) -> Vec<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks
+        .into_iter()
+        .find_map(|block| match block {
+            NativeBlock::Gallery { items } => Some(
+                items
+                    .iter()
+                    .filter(|item| item.selected)
+                    .map(|item| item.id.clone())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The placeholder of the `inputs` item with `id` anywhere in the screen.
+pub fn native_input_placeholder(screen: &NativeScreen, id: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    walk_native_blocks(&screen.blocks, &mut blocks);
+    blocks.into_iter().find_map(|block| match block {
+        NativeBlock::Inputs { items } => items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.placeholder.clone()),
         _ => None,
     })
 }

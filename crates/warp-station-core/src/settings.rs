@@ -11,16 +11,28 @@ use warpui_kit_platform::config::Store;
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct AppSettings {
-    #[serde(default)]
-    pub nuget_local: NugetLocalSettings,
+    /// The retired NuGet Local activation/settings section. Only an input for
+    /// a settings file that already carries it: the native `nuget-local`
+    /// plugin owns the watch settings now, and a clean file does not gain it
+    /// again on save. The tool plugin's first activation seeds its own store
+    /// from this section and clears the consumed data fields here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nuget_local: Option<NugetLocalSettings>,
     #[serde(default)]
     pub repos: ReposSettings,
-    #[serde(default)]
-    pub clipboard_password: ClipboardPasswordSettings,
-    #[serde(default)]
-    pub snapit: SnapitSettings,
-    #[serde(default)]
-    pub keep_awake: KeepAwakeSettings,
+    /// The retired Clipboard Password section, kept only as a seeding input
+    /// for the native `clipboard-password` plugin (and its legacy activation
+    /// switch). Absent on a clean file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_password: Option<ClipboardPasswordSettings>,
+    /// The retired SnapIt section, kept only as a seeding input for the
+    /// native `snapit` plugin. Absent on a clean file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapit: Option<SnapitSettings>,
+    /// The retired Keep Awake section, kept only as a seeding input for the
+    /// native `keep-awake` plugin. Absent on a clean file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<KeepAwakeSettings>,
     #[serde(default)]
     pub opencode: OpencodeSettings,
     #[serde(default)]
@@ -732,8 +744,8 @@ mod tests {
         assert_eq!(s.opencode.model, "x");
         assert_eq!(s.warp_agent.selected_harness(), DEFAULT_HARNESS);
         assert_eq!(s.warp_agent.variant, None);
-        assert!(s.nuget_local.enable_nuget);
-        assert!(!s.keep_awake.enabled);
+        assert!(s.nuget_local.is_none());
+        assert!(s.keep_awake.is_none());
         assert_eq!(s.repos.branch_name_prefix, "users/enginkirmaci");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -931,17 +943,22 @@ mod tests {
     }
 
     #[test]
-    fn snapit_auto_start_round_trips_and_absent_means_off() {
+    fn snapit_legacy_section_round_trips_and_absent_is_none() {
         let absent: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!absent.snapit.auto_start);
+        assert!(absent.snapit.is_none());
+        let clean = serde_json::to_string_pretty(&absent).unwrap();
+        assert!(
+            !clean.contains("\"snapit\""),
+            "a clean file does not gain the retired section"
+        );
         let custom: AppSettings =
             serde_json::from_str(r#"{"snapit": {"auto_start": true}}"#).unwrap();
-        assert!(custom.snapit.auto_start);
+        assert!(custom.snapit.as_ref().is_some_and(|s| s.auto_start));
         let json = serde_json::to_string_pretty(&custom).unwrap();
         assert!(json.contains("\"snapit\""));
         assert!(json.contains("\"auto_start\": true"));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
-        assert!(back.snapit.auto_start);
+        assert!(back.snapit.is_some_and(|s| s.auto_start));
     }
 
     #[test]
