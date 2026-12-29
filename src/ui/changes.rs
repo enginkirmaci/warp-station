@@ -14,6 +14,7 @@ use crate::store::{Pane, PullShortcut, Store};
 use crate::theme;
 use crate::ui::diff_controls;
 use crate::ui::file_tree;
+use crate::ui::markdown;
 use crate::ui::{A11y, icon, resize, status_spinner};
 use gpui::prelude::*;
 use gpui::{
@@ -668,6 +669,9 @@ pub struct ChangesView {
     commit_file: usize,
     /// The rail's folded folders and cursor; the selection stays `commit_file`.
     commit_folded: std::collections::HashSet<String>,
+    /// Whether the commit message's body under the detail head is folded.
+    /// Expanded by default so a description is seen without an extra press.
+    commit_description_collapsed: bool,
     commit_cursor: Option<RailKey>,
     /// The rail's tree, built once per commit hash.
     commit_tree: Option<(String, std::sync::Arc<file_tree::Tree>)>,
@@ -1029,6 +1033,7 @@ impl ChangesView {
             detail_requests: std::collections::HashSet::new(),
             commit_file: 0,
             commit_folded: std::collections::HashSet::new(),
+            commit_description_collapsed: false,
             commit_cursor: None,
             commit_tree: None,
             commit_items_cache: None,
@@ -6240,6 +6245,79 @@ impl ChangesView {
                         ),
                 )
             });
+        let description_section = details
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|body| !body.is_empty())
+            .map(|body| {
+                let collapsed = self.commit_description_collapsed;
+                let view = cx.entity();
+                let mut section = div()
+                    .mt(px(12.))
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("commit-description-toggle")
+                            .debug_selector(|| "commit-description-toggle".into())
+                            .a11y_button("Description")
+                            .aria_expanded(!collapsed)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.commit_description_collapsed =
+                                        !this.commit_description_collapsed;
+                                    cx.notify();
+                                });
+                            })
+                            .child(icon(
+                                if collapsed {
+                                    "icons/icon-chevron-right.svg"
+                                } else {
+                                    "icons/icon-chevron-down.svg"
+                                },
+                                px(theme::icon_tiny()),
+                                theme::text_muted(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(theme::font_body()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_dim())
+                                    .child("Description"),
+                            ),
+                    );
+                if !collapsed {
+                    section = section.child(
+                        div()
+                            .id("commit-description-scroll")
+                            .debug_selector(|| "commit-description-body".into())
+                            .mt(px(8.))
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text())
+                            .child(warpui_kit_core::text_menu::attach(
+                                "commit-description-menu",
+                                markdown::text_view_markdown(
+                                    gpui::ElementId::Name("commit-description-text".into()),
+                                    markdown::plain_text_markdown(body),
+                                ),
+                                warpui_kit_core::text_menu::focus(cx),
+                                Some("Ctrl C".into()),
+                            )),
+                    );
+                }
+                section.into_any_element()
+            });
         let head = div()
             .flex_shrink_0()
             .px_4()
@@ -6263,7 +6341,8 @@ impl ChangesView {
                     ),
             )
             .child(meta)
-            .child(actions_row);
+            .child(actions_row)
+            .children(description_section);
 
         // the files rail: a 240 column's group header over one 34-high row
         // per changed file, selected file on the raised surface

@@ -232,6 +232,91 @@ fn the_selected_file_diff_stays_selectable(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
+fn commit_description_is_collapsible_and_skipped_when_empty(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_station::theme::apply_kit_theme);
+
+    let settings = scratch("description");
+    let (net_tx, _net_rx) = async_channel::unbounded();
+    let store = cx.new(|cx| {
+        let mut store = Store::with_settings(net_tx, Arc::new(SettingsService::at(settings)));
+        store.replace_repos(vec![repo()]);
+        store.select_repo("/probe/alpha", cx);
+        store.set_history(vec![GitCommitInfo {
+            hash: HASH.into(),
+            subject: "feat: describe the change".into(),
+            author: Some("Probe Author".into()),
+            date: chrono::Local::now(),
+        }]);
+        store.open_detail_tab(WorkspaceTab::History, cx);
+        store
+    });
+    store.update(cx, |store, _| {
+        store.commit_details = Some(std::sync::Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: Some("Why this change lands.\n\nRefs #42 and fixes - not a heading.".into()),
+            stats_truncated: false,
+        }));
+        store.commit_file_patches = vec![(format!("{HASH}|{FILE}"), PATCH.into())];
+    });
+
+    let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let changes = cx.new(|cx| ChangesView::new(store.clone(), window, cx));
+        Host { changes }
+    });
+    draw(vcx);
+    draw(vcx);
+
+    assert!(
+        vcx.debug_bounds("commit-description-toggle").is_some(),
+        "a commit with a message body offers a Description header"
+    );
+    let body = vcx
+        .debug_bounds("commit-description-body")
+        .expect("the description starts expanded");
+    let diff = vcx
+        .debug_bounds("commit-diff")
+        .expect("the file diff is still drawn");
+    assert!(
+        body.origin.y + body.size.height <= diff.origin.y + px(1.),
+        "the expanded description stays above the diff: {body:?} vs {diff:?}"
+    );
+
+    click(vcx, "commit-description-toggle");
+    assert!(
+        vcx.debug_bounds("commit-description-body").is_none(),
+        "collapsing hides the description body"
+    );
+    assert!(
+        vcx.debug_bounds("commit-description-toggle").is_some()
+            && vcx.debug_bounds("commit-diff").is_some(),
+        "the header and diff survive collapsing"
+    );
+
+    click(vcx, "commit-description-toggle");
+    assert!(
+        vcx.debug_bounds("commit-description-body").is_some(),
+        "a second press expands the description again"
+    );
+
+    vcx.update_entity(&store, |store, _| {
+        store.commit_details = Some(std::sync::Arc::new(GitCommitDetails {
+            hash: HASH.into(),
+            files: vec![changed_file(FILE, 1, 1)],
+            body: Some("   \n  ".into()),
+            stats_truncated: false,
+        }));
+    });
+    draw(vcx);
+    assert!(
+        vcx.debug_bounds("commit-description-toggle").is_none()
+            && vcx.debug_bounds("commit-description-body").is_none(),
+        "a blank body draws no empty Description section"
+    );
+}
+
+#[gpui_kit::gpui::test]
 fn a_repository_with_no_commits_shows_the_empty_state(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(warp_station::theme::apply_kit_theme);

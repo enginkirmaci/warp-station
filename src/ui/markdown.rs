@@ -75,6 +75,28 @@ pub fn text_view_markdown(id: gpui::ElementId, text: impl Into<SharedString>) ->
     }
 }
 
+/// Renders plain prose (a git commit message body) through a markdown text view
+/// without its punctuation turning into headings, lists, links or math: every
+/// ASCII punctuation mark is backslash-escaped (valid CommonMark for all of
+/// them), and line breaks become hard breaks so wrapped lines and bullet lists
+/// keep their shape.
+pub fn plain_text_markdown(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\r' => continue,
+            '\n' => out.push_str("  \n"),
+            ch if ch.is_ascii_punctuation() => {
+                out.push('\\');
+                out.push(ch);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Like [`render_read_only`], but for a document embedded in a card: the
 /// card already bounds the width, so the engine's readable measure and top
 /// margin only add blank space around the content.
@@ -111,7 +133,7 @@ fn render(editor: &Entity<LiveEditorState>, cx: &gpui::App, in_card: bool) -> An
 
 #[cfg(test)]
 mod tests {
-    use super::text_view_markdown;
+    use super::{plain_text_markdown, text_view_markdown};
 
     /// The `markdown` 1.0.0 compiler bug the guard exists for: a diff of
     /// deleted Markdown spells this out exactly — its empty lines read `-`,
@@ -131,5 +153,12 @@ mod tests {
         assert!(warpui_kit_markdown::renders_as_markdown(
             "# Title\n\n- one\n- two\n\n`code`\n"
         ));
+    }
+
+    #[test]
+    fn plain_text_markdown_neutralizes_markup_and_keeps_line_breaks() {
+        let escaped = plain_text_markdown("#42 heading?\r\n- item *one* $x$");
+        assert_eq!(escaped, "\\#42 heading\\?  \n\\- item \\*one\\* \\$x\\$");
+        assert!(warpui_kit_markdown::renders_as_markdown(&escaped));
     }
 }
