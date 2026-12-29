@@ -2032,8 +2032,7 @@ impl MainWindow {
             .any(|context| context.contains("Input"));
         match key {
             "\\" => {
-                self.repos_page
-                    .update(cx, |page, cx| page.toggle_list(window, cx));
+                self.repos_page.update(cx, |page, cx| page.toggle_list(cx));
                 true
             }
             "t" => self.open_selected_in_tab(cx),
@@ -2444,8 +2443,7 @@ impl MainWindow {
                 self.store.update(cx, |s, cx| s.refresh_panel(cx));
             }
             PaletteAction::ToggleRepoList => {
-                self.repos_page
-                    .update(cx, |page, cx| page.toggle_list(window, cx));
+                self.repos_page.update(cx, |page, cx| page.toggle_list(cx));
             }
             PaletteAction::OpenNotes => self.launch_notes(None, cx),
             PaletteAction::NewRepoTab => {
@@ -3130,7 +3128,7 @@ impl MainWindow {
             });
         // the toggle's glyph and verb follow the pane: an open list offers
         // "hide" (chevron left), a hidden one "show" (chevron right)
-        let list_open = self.repos_page.read(cx).list_visible(window, cx);
+        let list_open = self.repos_page.read(cx).list_visible(cx);
         // the wand's Cancel rides the title bar: a run keeps going when the
         // repo it was kicked for leaves the screen, so its stop control must
         // be reachable from every repo and every section
@@ -3261,9 +3259,8 @@ impl MainWindow {
                         theme::text_muted(),
                     )
                     .into_any_element(),
-                    cx.listener(|this, _, window, cx| {
-                        this.repos_page
-                            .update(cx, |page, cx| page.toggle_list(window, cx));
+                    cx.listener(|this, _, _window, cx| {
+                        this.repos_page.update(cx, |page, cx| page.toggle_list(cx));
                     }),
                 ))
                 .child(shell::bar_separator())

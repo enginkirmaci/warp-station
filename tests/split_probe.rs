@@ -1899,14 +1899,24 @@ fn repositories_heading_and_add_sit_over_the_list_beside_the_repo_tabs(cx: &mut 
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);
     assert!(
-        cx.debug_bounds("repo-tab-lead").is_none(),
-        "the list lead leaves with the list"
+        cx.debug_bounds("repo-tab-lead").is_some(),
+        "opening a repo tab keeps the list and its lead on screen"
     );
+    assert!(cx.debug_bounds("repo-tab-home").is_some());
+    let strip = cx.debug_bounds("repo-tab-strip").expect("the tab strip");
+    assert_eq!(
+        strip.origin.x,
+        lead.origin.x + lead.size.width,
+        "with the list open the tabs still start after the list column"
+    );
+
+    click(cx, "list-toggle");
+    assert!(cx.debug_bounds("repo-tab-lead").is_none());
     assert!(cx.debug_bounds("repo-tab-home").is_none());
     let strip = cx.debug_bounds("repo-tab-strip").expect("the tab strip");
     assert_eq!(
         strip.origin.x, lead.origin.x,
-        "with the list hidden the tabs start at the stage's left edge"
+        "with the list explicitly hidden the tabs start at the stage's left edge"
     );
 }
 
@@ -4392,7 +4402,58 @@ fn active_tab(store: &gpui::Entity<Store>, cx: &mut gpui::VisualTestContext) -> 
 }
 
 #[gpui::test]
-fn a_repo_opens_in_a_tab_with_the_list_out_of_the_way(cx: &mut TestAppContext) {
+fn opening_and_switching_repo_tabs_keeps_the_sidebar_open(cx: &mut TestAppContext) {
+    let (store, cx) = two_repos(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the sidebar starts open"
+    );
+
+    cx.simulate_keystrokes("ctrl-t");
+    draw(cx);
+    assert_eq!(active_tab(&store, cx).as_deref(), Some("/probe/alpha"));
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "opening a repo tab must not close the sidebar"
+    );
+
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.open_repo_tab("/probe/beta", cx);
+        s.open_detail_tab(WorkspaceTab::History, cx);
+        s.show_repo_tab(None, cx);
+        s.show_repo_tab(Some("/probe/alpha".into()), cx);
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "switching tabs, detail tabs and back stays on the user's open sidebar"
+    );
+
+    cx.simulate_resize(gpui::size(gpui::px(1050.), gpui::px(740.)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "a compact window on a wide detail tab keeps the user's open sidebar"
+    );
+
+    click(cx, "list-toggle");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "the explicit toggle still hides the sidebar"
+    );
+    cx.update_entity(&store, |s: &mut Store, cx| {
+        s.open_repo_tab("/probe/beta", cx);
+        s.show_repo_tab(None, cx);
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "an explicit hide holds across tab changes too"
+    );
+}
+
+#[gpui::test]
+fn a_repo_opens_in_a_tab_with_the_list_kept_open(cx: &mut TestAppContext) {
     let (store, cx) = two_repos(cx);
     assert!(cx.debug_bounds("repos-list-pane").is_some());
 
@@ -4404,23 +4465,18 @@ fn a_repo_opens_in_a_tab_with_the_list_out_of_the_way(cx: &mut TestAppContext) {
         "the tab shows"
     );
     assert!(
-        cx.debug_bounds("repos-list-pane").is_none(),
-        "the list leaves"
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "the list stays open inside a repo tab"
     );
     assert!(
-        cx.debug_bounds("refresh-button").is_none(),
-        "the list head's refresh leaves with the list"
+        cx.debug_bounds("refresh-button").is_some(),
+        "so does the list head's refresh"
     );
 
     click(cx, "list-toggle");
     assert!(
-        cx.debug_bounds("repos-list-pane").is_some(),
-        "the list toggle brings the list back inside a tab"
-    );
-    click(cx, "repo-tab-home");
-    assert!(
-        cx.debug_bounds("repos-list-pane").is_some(),
-        "and comes back"
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "the explicit toggle hides the list inside the tab too"
     );
     assert_eq!(cx.read_entity(&store, |s, _| s.repo_tabs.len()), 1);
 }
@@ -4476,7 +4532,6 @@ fn each_view_keeps_its_own_detail_tab(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);
     click(cx, "detail-tab-changes");
-    click(cx, "list-toggle");
     click(cx, "repo-tab-home");
     assert!(
         cx.debug_bounds("detail-tab-overview-panel").is_some(),
@@ -4551,7 +4606,6 @@ fn a_double_click_keeps_a_repo_and_the_middle_click_opens_its_tab(cx: &mut TestA
     );
     assert_eq!(cx.read_entity(&store, |s, _| s.repo_tabs.len()), 1);
 
-    click(cx, "list-toggle");
     click(cx, "repo-tab-home");
     assert_eq!(active_tab(&store, cx), None, "back on the list");
 
@@ -4572,7 +4626,6 @@ fn a_double_click_inside_a_tab_still_keeps_the_repo(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);
     assert_eq!(active_tab(&store, cx).as_deref(), Some("/probe/alpha"));
-    click(cx, "list-toggle");
 
     double_click(cx, "repo-row-1");
     assert_eq!(
@@ -4619,7 +4672,7 @@ fn the_tab_keys_walk_the_strip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_list_toggle_follows_the_view_it_is_on(cx: &mut TestAppContext) {
+fn the_list_toggle_is_one_choice_across_views_and_tabs(cx: &mut TestAppContext) {
     let (_store, cx) = two_repos(cx);
     click(cx, "list-toggle");
     assert!(cx.debug_bounds("repos-list-pane").is_none(), "hidden");
@@ -4629,13 +4682,19 @@ fn the_list_toggle_follows_the_view_it_is_on(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-t");
     draw(cx);
     assert!(
-        cx.debug_bounds("repos-list-pane").is_none(),
-        "a tab hides it"
+        cx.debug_bounds("repos-list-pane").is_some(),
+        "a tab keeps the open list"
     );
     click(cx, "list-toggle");
     assert!(
-        cx.debug_bounds("repos-list-pane").is_some(),
-        "and the toggle brings it back"
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "and hides it inside the tab"
+    );
+    cx.simulate_keystrokes("ctrl-1");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "and the Repositories tab keeps that same hidden choice"
     );
 }
 
@@ -4659,8 +4718,8 @@ fn the_list_toggle_choice_survives_a_restart(cx: &mut TestAppContext) {
         );
     }
     assert_eq!(
-        cx.read_entity(&store, |s, _| s.settings().repos.home_list),
-        warp_station_core::settings::RepoListState::Hidden,
+        cx.read_entity(&store, |s, _| s.settings().repos.repo_list_open),
+        Some(false),
         "the explicit hide is saved"
     );
 
@@ -4674,10 +4733,10 @@ fn the_list_toggle_choice_survives_a_restart(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("repos-list-pane").is_some());
 }
 
-/// A list the user opened inside a repo tab is restored with the tab; the
-/// repo tab's own toggle is separate from the Repositories tab's.
+/// A list the user closed inside a repo tab stays closed on restart, and its
+/// next toggle applies everywhere rather than to a tab-only setting.
 #[gpui::test]
-fn the_repo_tab_list_choice_survives_a_restart(cx: &mut TestAppContext) {
+fn the_list_choice_made_in_a_repo_tab_survives_a_restart(cx: &mut TestAppContext) {
     let scratch = scratch_path("repo-tab-list-restart");
     std::fs::write(&scratch, r#"{"schema_version":1}"#).expect("scratch settings");
     let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
@@ -4687,18 +4746,18 @@ fn the_repo_tab_list_choice_survives_a_restart(cx: &mut TestAppContext) {
         draw(vcx);
         assert_eq!(active_tab(&store, vcx).as_deref(), Some("/probe/alpha"));
         assert!(
-            vcx.debug_bounds("repos-list-pane").is_none(),
-            "a repo tab starts with the list hidden"
+            vcx.debug_bounds("repos-list-pane").is_some(),
+            "a repo tab starts with the list open"
         );
         click(vcx, "list-toggle");
         assert!(
-            vcx.debug_bounds("repos-list-pane").is_some(),
-            "the toggle opens it"
+            vcx.debug_bounds("repos-list-pane").is_none(),
+            "the toggle hides it inside the tab"
         );
     }
     assert!(
-        cx.read_entity(&store, |s, _| s.settings().repos.list_in_tab),
-        "the open repo-tab list is saved"
+        cx.read_entity(&store, |s, _| s.settings().repos.repo_list_open) == Some(false),
+        "the closed choice is saved"
     );
 
     let store = reopened_store(cx, &scratch, vec![entry("alpha", "/probe/alpha")]);
@@ -4709,16 +4768,23 @@ fn the_repo_tab_list_choice_survives_a_restart(cx: &mut TestAppContext) {
         "the repo tab comes back on screen"
     );
     assert!(
+        vcx.debug_bounds("repos-list-pane").is_none(),
+        "and the list left closed inside it stays closed"
+    );
+    click(vcx, "list-toggle");
+    assert!(vcx.debug_bounds("repos-list-pane").is_some());
+    vcx.simulate_keystrokes("ctrl-1");
+    draw(vcx);
+    assert!(
         vcx.debug_bounds("repos-list-pane").is_some(),
-        "so does the list left open inside it"
+        "reopening it inside the tab reopens it on Repositories too"
     );
 }
 
-/// On the Repositories tab a compact window closes the default list on a wide
-/// detail tab, but the toggle must be able to reopen it and that explicit
-/// show must hold across detail tabs.
+/// A compact window never hides the list on its own, on a wide detail tab or
+/// anywhere else; only the user's toggle hides it there.
 #[gpui::test]
-fn a_compact_wide_tab_hides_only_the_default_list(cx: &mut TestAppContext) {
+fn a_compact_wide_tab_never_auto_hides_the_list(cx: &mut TestAppContext) {
     let (_store, cx) = two_repos(cx);
     cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(760.)));
     draw(cx);
@@ -4728,30 +4794,29 @@ fn a_compact_wide_tab_hides_only_the_default_list(cx: &mut TestAppContext) {
     );
     click(cx, "detail-tab-changes");
     assert!(
-        cx.debug_bounds("repos-list-pane").is_none(),
-        "a wide tab on a compact window hides the default list"
-    );
-    click(cx, "list-toggle");
-    assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
-        "the toggle reopens it on a compact wide tab"
+        "a wide tab on a compact window keeps the list open"
     );
     click(cx, "detail-tab-overview");
     click(cx, "detail-tab-changes");
     assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
-        "the explicit show holds across detail tabs"
+        "detail tab switches keep the open list"
     );
     click(cx, "list-toggle");
     assert!(
         cx.debug_bounds("repos-list-pane").is_none(),
-        "a second toggle closes it"
+        "the explicit toggle closes it on a compact wide tab"
+    );
+    click(cx, "detail-tab-overview");
+    assert!(
+        cx.debug_bounds("repos-list-pane").is_none(),
+        "and an explicit hide also holds across detail tabs"
     );
 }
 
-/// A compact window must not take away a list the user asked for inside a
-/// repo tab — not when the tab switches to a wide detail view, and not when
-/// another repo opens in its own tab.
+/// An open list inside a repo tab survives a wide detail view and another
+/// repo opening in its own tab, with no toggle press needed first.
 #[gpui::test]
 fn an_open_list_in_a_repo_tab_survives_a_compact_wide_tab(cx: &mut TestAppContext) {
     let (store, cx) = two_repos(cx);
@@ -4761,13 +4826,8 @@ fn an_open_list_in_a_repo_tab_survives_a_compact_wide_tab(cx: &mut TestAppContex
     draw(cx);
     assert_eq!(active_tab(&store, cx).as_deref(), Some("/probe/alpha"));
     assert!(
-        cx.debug_bounds("repos-list-pane").is_none(),
-        "a repo tab starts with the list hidden"
-    );
-    click(cx, "list-toggle");
-    assert!(
         cx.debug_bounds("repos-list-pane").is_some(),
-        "the toggle opens it"
+        "a repo tab keeps the default open list on a compact window"
     );
     click(cx, "detail-tab-changes");
     assert!(

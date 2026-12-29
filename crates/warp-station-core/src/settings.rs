@@ -169,31 +169,6 @@ impl Default for NugetLocalSettings {
     }
 }
 
-/// The Repositories tab's list toggle, persisted across restarts. `Auto`
-/// keeps the compact default (open, except a wide detail tab on a compact
-/// window closes it on its own); `Shown`/`Hidden` are the user's own choice
-/// and override that default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RepoListState {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
-}
-
-// a hand-edited or newer value must not invalidate the whole settings file
-impl<'de> Deserialize<'de> for RepoListState {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Ok(match value.as_str() {
-            "shown" => Self::Shown,
-            "hidden" => Self::Hidden,
-            _ => Self::Auto,
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct ReposSettings {
@@ -264,13 +239,10 @@ pub struct ReposSettings {
     pub repo_tabs: Option<Vec<String>>,
     /// The list pane's width in layout pixels; None = the shell's default.
     pub list_width: Option<f32>,
-    /// The Repositories tab's list choice: `auto` keeps the compact default,
-    /// `shown`/`hidden` are the user's own toggle and outlive a restart.
-    /// An unknown or absent value reads `auto`.
-    pub home_list: RepoListState,
-    /// Whether the list was left open in a repo tab; the toggle persists it
-    /// so a restart restores the same pane.
-    pub list_in_tab: bool,
+    /// The repository list sidebar's single open/hidden choice, shared by the
+    /// Repositories tab and every repo tab; None = open (the default).
+    /// Absence-meaningful so a fresh file opens the list.
+    pub repo_list_open: Option<bool>,
     /// The toolbar's Archive toggle; None = off. Absence-meaningful like
     /// sort_ascending.
     pub show_archived: Option<bool>,
@@ -335,8 +307,7 @@ impl Default for ReposSettings {
             issue_sort: None,
             repo_tabs: None,
             list_width: None,
-            home_list: RepoListState::Auto,
-            list_in_tab: false,
+            repo_list_open: None,
             show_archived: None,
             selected_repo: None,
             open_tab: None,
@@ -1205,30 +1176,24 @@ mod tests {
     }
 
     #[test]
-    fn repo_list_state_round_trips_and_absent_means_auto() {
+    fn repo_list_open_defaults_open_and_round_trips() {
         let absent: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(absent.repos.home_list, RepoListState::Auto);
-        assert!(!absent.repos.list_in_tab);
+        assert_eq!(absent.repos.repo_list_open, None);
+        assert!(absent.repos.repo_list_open.unwrap_or(true));
 
-        let tuned: AppSettings =
+        // the retired per-view keys are ignored rather than hiding the list
+        let legacy: AppSettings =
             serde_json::from_str(r#"{"repos": {"home_list": "hidden", "list_in_tab": true}}"#)
                 .unwrap();
-        assert_eq!(tuned.repos.home_list, RepoListState::Hidden);
-        assert!(tuned.repos.list_in_tab);
+        assert_eq!(legacy.repos.repo_list_open, None);
 
+        let tuned: AppSettings =
+            serde_json::from_str(r#"{"repos": {"repo_list_open": false}}"#).unwrap();
+        assert_eq!(tuned.repos.repo_list_open, Some(false));
         let json = serde_json::to_string_pretty(&tuned).unwrap();
-        assert!(json.contains("\"home_list\": \"hidden\""), "{json}");
-        assert!(json.contains("\"list_in_tab\": true"), "{json}");
+        assert!(json.contains("\"repo_list_open\": false"), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.repos, tuned.repos);
-
-        let unknown: AppSettings =
-            serde_json::from_str(r#"{"repos": {"home_list": "sideways"}}"#).unwrap();
-        assert_eq!(
-            unknown.repos.home_list,
-            RepoListState::Auto,
-            "a stale string falls back to auto instead of failing the file"
-        );
+        assert_eq!(back.repos.repo_list_open, Some(false));
     }
 
     #[test]

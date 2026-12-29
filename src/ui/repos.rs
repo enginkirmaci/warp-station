@@ -1,8 +1,8 @@
 //! The Repos section: the strip of repo tabs over the list and detail panes.
 //! The list pane's head holds the totals, the list's actions, its scope, tags
-//! and sort. A repo tab hides the list so the detail takes the full width.
-//! Everything reads the store at render time, so filter, sort and status
-//! changes land with the next frame.
+//! and sort. The list's open state is one saved choice across the Repositories
+//! tab and repo tabs alike. Everything reads the store at render time, so
+//! filter, sort and status changes land with the next frame.
 
 use crate::store::{Pane, Store};
 use crate::theme;
@@ -24,7 +24,7 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use std::cell::Cell;
 use std::rc::Rc;
-use warp_station_core::settings::{RepoListState, RepoSortMode};
+use warp_station_core::settings::RepoSortMode;
 use warpui_kit_core::{list_nav, motion, pane_nav, shell};
 
 /// The pane head's running totals over the live (non-archived) list.
@@ -63,13 +63,6 @@ pub struct ReposPage {
     sort_trigger: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     /// The detail head's trigger pair, shared with the views it draws.
     head_triggers: HeadTriggers,
-    /// The Repositories tab's list toggle. `Auto` keeps the default (open,
-    /// except a wide detail tab on a compact window closes it on its own);
-    /// `Shown`/`Hidden` are the user's own choice and override that default.
-    /// Seeded from the settings and written back on every toggle.
-    home_list: RepoListState,
-    /// Ctrl+\\ inside a repo tab: the list is back.
-    list_in_tab: bool,
     /// Keeps the active tab in view when the strip overflows.
     strip_scroll: ScrollHandle,
     strip_active: Option<usize>,
@@ -154,11 +147,6 @@ impl ReposPage {
         })
         .detach();
         store.update(cx, |s, cx| s.ensure_row_selected(cx));
-        // the toggle's last choice outlives the window; a fresh settings file
-        // reads as `Auto` and the repo-tab list as closed
-        let (home_list, list_in_tab) = store
-            .read(cx)
-            .settings_with(|settings| (settings.repos.home_list, settings.repos.list_in_tab));
         Self {
             store,
             dialog: None,
@@ -173,10 +161,8 @@ impl ReposPage {
             tag_trigger: Rc::new(Cell::new(None)),
             sort_trigger: Rc::new(Cell::new(None)),
             head_triggers: HeadTriggers::default(),
-            home_list,
             strip_scroll: ScrollHandle::new(),
             strip_active: None,
-            list_in_tab,
             list_version,
             repo_focus,
             repo_scroll: ScrollHandle::new(),
@@ -344,55 +330,23 @@ impl ReposPage {
         cx.notify();
     }
 
-    /// Ctrl+\\ and the title bar's toggle: the list follows the view it is on.
-    pub fn toggle_list(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.store.read(cx).active_repo_tab.is_some() {
-            self.list_in_tab = !self.list_in_tab;
-            let open = self.list_in_tab;
-            self.store.update(cx, |store, _| {
-                store.update_settings(|settings| settings.repos.list_in_tab = open);
-            });
-        } else {
-            // flip what is on screen, so the toggle can reopen the list the
-            // compact default closed
-            self.home_list = if self.list_visible(window, cx) {
-                RepoListState::Hidden
-            } else {
-                RepoListState::Shown
-            };
-            let state = self.home_list;
-            self.store.update(cx, |store, _| {
-                store.update_settings(|settings| settings.repos.home_list = state);
-            });
-        }
+    /// Ctrl+\\, the palette and the title bar's toggle: the one list choice.
+    pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        let open = !self.list_visible(cx);
+        self.store.update(cx, |store, _| {
+            store.update_settings(|settings| settings.repos.repo_list_open = Some(open));
+        });
         cx.notify();
     }
 
-    /// Whether the list pane draws. A repo tab hides it unless asked back,
-    /// and an asked-for list stays open at every width and on every detail
-    /// tab: the toggle is the only way it opens there, so the compact window's
-    /// default cannot take it away. On the Repositories tab the list is open
-    /// unless the user closed it; a wide tab on a compact window closes it
-    /// only while the choice is still the default. The title bar's toggle
-    /// reads it to pick its glyph and its verb.
-    pub fn list_visible(&self, window: &Window, cx: &App) -> bool {
-        let store = self.store.read(cx);
-        if store.active_repo_tab.is_some() {
-            return self.list_in_tab;
-        }
-        match self.home_list {
-            RepoListState::Shown => true,
-            RepoListState::Hidden => false,
-            RepoListState::Auto => {
-                let wide_tab = matches!(
-                    store.active_detail_tab(),
-                    crate::store::WorkspaceTab::Changes | crate::store::WorkspaceTab::History
-                );
-                let compact =
-                    window.viewport_size().width < px(shell::scaled(shell::COMPACT_WINDOW_WIDTH));
-                !(wide_tab && compact)
-            }
-        }
+    /// Whether the list pane draws. It is open unless the user closed it, and
+    /// only the list toggle changes that: opening, closing or switching repo
+    /// tabs, detail tabs or window widths never hides it on its own. The title
+    /// bar's toggle reads it to pick its glyph and its verb.
+    pub fn list_visible(&self, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .settings_with(|settings| settings.repos.repo_list_open.unwrap_or(true))
     }
 
     pub fn close_repo_menu(&mut self, cx: &mut Context<Self>) {
@@ -846,7 +800,7 @@ impl Render for ReposPage {
         }
         self.ensure_tag_editor(window, cx);
         let list_width = self.store.read(cx).list_width();
-        let list_visible = self.list_visible(window, cx);
+        let list_visible = self.list_visible(cx);
         if list_visible {
             self.pane_nav.register(&self.repo_focus);
         }
